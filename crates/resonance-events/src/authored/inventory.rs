@@ -7,22 +7,15 @@ use symphonia_constants::{EquipmentSlot, TitleLookup};
 const ARTE: Type = Type::Asset("game::artes::Arte");
 const TITLE: Type = Type::Asset("game::titles::Title");
 const RECIPE: Type = Type::Asset("game::recipes::Recipe");
-const SLOT: Type = Type::Enum {
-    name: "game::party::EquipmentSlot",
-    variants: &[
-        variant("Weapon", EquipmentSlot::Weapon as i32, &[]),
-        variant("Body", EquipmentSlot::Body as i32, &[]),
-        variant("Head", EquipmentSlot::Head as i32, &[]),
-        variant("Accessory1", EquipmentSlot::Accessory1 as i32, &[]),
-        variant("Accessory2", EquipmentSlot::Accessory2 as i32, &[]),
-        variant("Arm", EquipmentSlot::Arm as i32, &[]),
-        variant("Narikiri", NARIKIRI_SLOT as i32, &[]),
-    ],
-};
-const EQUIPPED_ITEM: Type = Type::Enum {
-    name: "game::party::EquippedItem",
-    variants: &[variant("Empty", 0, &[]), variant("Item", 1, &[ITEM])],
-};
+field_types! {
+    SLOT: party::EquipmentSlot = enum {
+        Weapon = EquipmentSlot::Weapon as i32, Body = EquipmentSlot::Body as i32,
+        Head = EquipmentSlot::Head as i32, Accessory1 = EquipmentSlot::Accessory1 as i32,
+        Accessory2 = EquipmentSlot::Accessory2 as i32, Arm = EquipmentSlot::Arm as i32,
+        Narikiri = NARIKIRI_SLOT as i32,
+    }
+    EQUIPPED_ITEM: party::EquippedItem = enum { Empty = 0, Item(ITEM) = 1 }
+}
 
 enum EquipmentChange {
     Equip(items::Key),
@@ -35,7 +28,7 @@ fn change_equipment(
     host: &mut NativeHost<'_>,
     character: &NativeValue,
     change: EquipmentChange,
-) -> Result<NativeResult, String> {
+) -> Reply {
     let data = host
         .resources
         .session_data
@@ -85,7 +78,7 @@ fn transfer_item(
     args: &[NativeValue],
     memory: &mut Memory,
     give: bool,
-) -> Result<NativeResult, String> {
+) -> Reply {
     let count = args[1].as_scalar()?;
     if count <= 0 {
         return Err("item count must be positive".into());

@@ -173,36 +173,21 @@ pub(super) fn prepare(
                 }));
             }
             let voice = |line: &resonance_battle::Sound| {
-                resources.voices.absolute(
-                    crate::battle::model::ModelSource::Party(actor.character.clone()),
-                    Some(*line),
-                    &mut resources.sound,
-                )
+                resources
+                    .voices
+                    .absolute(actor.source(), Some(*line), &mut resources.sound)
             };
             normal::voice_or_movement(&event, Some(voice))
         })?;
     }
     let Some(source) = track else { return Ok(()) };
-    if let Some(finish_pose) = source.finish_pose {
-        events.push((
-            attack.end_at,
-            AttackEvent::Land {
-                pose: pose(finish_pose)?,
-                effect: None,
-                settle: None,
-                recovery_pose: None,
-            },
-        ));
-    } else if let Some(pose) = pose(ActionPose {
-        clip: 0,
-        start: 0.,
-        end: None,
-        rate: 0.5,
-        blend: 8,
-        repeat: true,
-    })? {
-        events.push((attack.end_at, AttackEvent::Pose(pose)));
-    }
+    crate::battle::martial::authored::finish_track(
+        events,
+        attack.end_at,
+        source.finish_pose,
+        8,
+        pose,
+    )?;
     resources.shockwaves(&source.shockwaves, events)
 }
 

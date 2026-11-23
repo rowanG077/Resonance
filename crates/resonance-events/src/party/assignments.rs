@@ -4,6 +4,26 @@ use super::{ArteKey, CharacterKey, Member, Party, TechniqueShortcut};
 use resonance_content::input::{ArteBinding, InputChord, Keymap};
 use std::collections::BTreeMap;
 
+type Target<'a> = (&'a CharacterKey, &'a ArteKey);
+
+/// A recording with no explicit caster belongs to the owner of the controls.
+pub(super) fn binding_target<'a>(owner: &'a CharacterKey, binding: &'a ArteBinding) -> Target<'a> {
+    (binding.caster.as_ref().unwrap_or(owner), &binding.technique)
+}
+
+impl TechniqueShortcut {
+    fn as_pair(&self) -> Target<'_> {
+        (&self.character, &self.technique)
+    }
+
+    fn from_target((character, technique): Target<'_>) -> Self {
+        Self {
+            character: character.clone(),
+            technique: technique.clone(),
+        }
+    }
+}
+
 /// Character and battle form definitions specify four starting Tech slots.
 pub(super) fn initial_bindings(shortcuts: &[Option<ArteKey>; 4]) -> Vec<ArteBinding> {
     shortcuts
@@ -61,8 +81,7 @@ impl Member {
         let mut recorded = std::collections::BTreeSet::new();
         let mut chords = std::collections::BTreeSet::new();
         for binding in &self.arte_bindings {
-            let key = &binding.technique;
-            let caster = binding.caster.as_ref().unwrap_or(&self.character);
+            let (caster, key) = binding_target(&self.character, binding);
             let learned = match binding.chord.shortcut_slot() {
                 Some(0..4) => self.techniques.contains(key),
                 _ => roster
@@ -86,16 +105,11 @@ impl Member {
     /// A doll carries its own directional assignments. The wearer's other
     /// bindings keep their controller and can become usable again on unequip.
     pub fn active_bindings(&self) -> impl Iterator<Item = &ArteBinding> {
+        let doll = self.doll_progress.as_ref();
         self.arte_bindings
             .iter()
-            .filter(|binding| {
-                self.doll_progress.is_none() || !matches!(binding.chord.shortcut_slot(), Some(0..4))
-            })
-            .chain(
-                self.doll_progress
-                    .iter()
-                    .flat_map(|doll| &doll.arte_bindings),
-            )
+            .filter(move |b| doll.is_none() || !matches!(b.chord.shortcut_slot(), Some(0..4)))
+            .chain(doll.into_iter().flat_map(|d| &d.arte_bindings))
     }
 
     pub fn recorded_bindings(&self) -> impl Iterator<Item = &ArteBinding> {
@@ -122,8 +136,7 @@ impl Member {
     fn recorded_index(&self, caster: &CharacterKey, technique: &ArteKey) -> Option<usize> {
         self.arte_bindings.iter().position(|binding| {
             !binding.chord.is_logical()
-                && binding.caster.as_ref().unwrap_or(&self.character) == caster
-                && &binding.technique == technique
+                && binding_target(&self.character, binding) == (caster, technique)
         })
     }
 
@@ -145,21 +158,13 @@ impl Member {
     }
 
     pub fn shortcut_ref(&self, slot: usize) -> Option<(&CharacterKey, &ArteKey)> {
-        let binding = self
-            .active_bindings()
-            .find(|b| b.chord.shortcut_slot() == Some(slot))?;
-        Some((
-            binding.caster.as_ref().unwrap_or(&self.character),
-            &binding.technique,
-        ))
+        self.active_bindings()
+            .find(|b| b.chord.shortcut_slot() == Some(slot))
+            .map(|b| binding_target(&self.character, b))
     }
 
     pub fn shortcut(&self, slot: usize) -> Option<TechniqueShortcut> {
-        self.shortcut_ref(slot)
-            .map(|(character, technique)| TechniqueShortcut {
-                character: character.clone(),
-                technique: technique.clone(),
-            })
+        self.shortcut_ref(slot).map(TechniqueShortcut::from_target)
     }
 
     pub fn active_shortcuts(&self) -> [Option<ArteKey>; 4] {
@@ -168,12 +173,6 @@ impl Member {
 
     pub fn assist_shortcuts(&self) -> [Option<TechniqueShortcut>; 2] {
         std::array::from_fn(|i| self.shortcut(4 + i))
-    }
-
-    fn directional_bindings(&mut self) -> &mut Vec<ArteBinding> {
-        self.doll_progress
-            .as_mut()
-            .map_or(&mut self.arte_bindings, |d| &mut d.arte_bindings)
     }
 
     pub fn set_active_shortcuts(&mut self, shortcuts: [Option<ArteKey>; 4]) {
@@ -205,17 +204,14 @@ pub(super) fn fill_empty(bindings: &mut Vec<ArteBinding>, technique: &ArteKey) {
 }
 
 impl Party {
-    fn active_caster(&self, character: &CharacterKey, technique: &ArteKey) -> Option<&Member> {
+    fn active_caster(&self, (character, technique): Target<'_>) -> Option<&Member> {
         self.member(character)
             .filter(|m| self.formation.contains(character) && m.active_arte(technique))
     }
 
     /// A command stays on its owner's controls while the caster is absent or in another form.
     pub fn active_binding_caster(&self, owner: &Member, binding: &ArteBinding) -> Option<&Member> {
-        self.active_caster(
-            binding.caster.as_ref().unwrap_or(&owner.character),
-            &binding.technique,
-        )
+        self.active_caster(binding_target(&owner.character, binding))
     }
 
     pub fn assign_technique(
@@ -229,9 +225,7 @@ impl Party {
         let assist = slot >= 4;
         if let Some(target) = &shortcut
             && (!assist && target.character != owner.character
-                || self
-                    .active_caster(&target.character, &target.technique)
-                    .is_none())
+                || self.active_caster(target.as_pair()).is_none())
         {
             return Err(self.arte_binding_labels(member)["tech_combo_learn"].clone());
         }
@@ -265,22 +259,22 @@ impl Party {
         member: usize,
         chord: &InputChord,
     ) -> Option<TechniqueShortcut> {
-        self.checked_binding_target(member, chord).ok().flatten()
+        self.checked_binding_target(member, chord)
+            .ok()
+            .flatten()
+            .map(TechniqueShortcut::from_target)
     }
 
     fn checked_binding_target(
         &self,
         member: usize,
         chord: &InputChord,
-    ) -> Result<Option<TechniqueShortcut>, &'static str> {
+    ) -> Result<Option<Target<'_>>, &'static str> {
         let owner = self.members.get(member).ok_or("tech_combo_retry")?;
         let keymap = &self.settings.preferences.keymap;
         Ok(owner
             .recording_for_chord(chord, keymap)?
-            .map(|binding| TechniqueShortcut {
-                character: binding.caster.as_ref().unwrap_or(&owner.character).clone(),
-                technique: binding.technique.clone(),
-            }))
+            .map(|b| binding_target(&owner.character, b)))
     }
 
     pub fn assign_arte_binding(
@@ -316,19 +310,19 @@ impl Party {
         let keymap = &self.settings.preferences.keymap;
         chord.validate_with_labels(keymap, labels)?;
         let chord = chord.normalized(keymap);
-        if self
-            .active_caster(&target.character, &target.technique)
-            .is_none()
-        {
+        if self.active_caster(target.as_pair()).is_none() {
             return Err(labels["tech_combo_learn"].clone());
         }
         let current = self
             .checked_binding_target(member, &chord)
             .map_err(|key| labels[key].clone())?;
-        if previous.is_some() && current != previous {
+        if previous
+            .as_ref()
+            .is_some_and(|p| current != Some(p.as_pair()))
+        {
             return Err(labels["tech_combo_retry"].clone());
         }
-        if current.as_ref() == Some(&target) {
+        if current == Some(target.as_pair()) {
             return Ok(false);
         }
         if current.is_some() && previous.is_none() {

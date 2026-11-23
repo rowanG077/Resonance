@@ -45,7 +45,7 @@ menu_record! {
 
 // A shortcut can name an off-roster member. Battle actor order is independent
 // of field formation and its stats use the encounter's equipment snapshot.
-pub(super) fn resolve_actor<'a>(h: &'a impl read::Read, a: &[i32]) -> Result<&'a Member, String> {
+pub(super) fn resolve_actor<'a>(h: &'a impl read::Read, a: &[i32]) -> Reply<&'a Member> {
     let slot = a[1] as usize;
     let party = h.party()?;
     match a[0] {
@@ -53,9 +53,7 @@ pub(super) fn resolve_actor<'a>(h: &'a impl read::Read, a: &[i32]) -> Result<&'a
         1 => party.members.get(slot),
         2 => {
             let page = h.roster()?;
-            if !page.battle() {
-                return Err("not a battle roster".into());
-            }
+            reject!(!page.battle(), "not a battle roster");
             return page.target_member(slot).script();
         }
         _ => None,
@@ -63,7 +61,7 @@ pub(super) fn resolve_actor<'a>(h: &'a impl read::Read, a: &[i32]) -> Result<&'a
     .ok_or_else(|| "invalid party actor".into())
 }
 
-fn actor_stats(h: &impl read::Read, a: &[i32], member: &Member) -> Result<Stats, String> {
+fn actor_stats(h: &impl read::Read, a: &[i32], member: &Member) -> Reply<Stats> {
     if a[0] == 2 {
         return h
             .roster()?
@@ -133,13 +131,13 @@ pub(super) fn stats(value: Stats) -> Reply {
     values(stat_fields(value)?)
 }
 
-fn asset<T: Resource>(key: &ResourceKey<T>) -> Result<NativeResult, String> {
+fn asset<T: Resource>(key: &ResourceKey<T>) -> Reply {
     Ok(NativeResult::Resource(ResourceLibrary::asset(key)))
 }
 
 /// The saved words include the VM's temporary prefix. Reading any portion of
 /// a resource cell as an integer must fail just as it would in the field VM.
-fn story_global(progress: &SavedProgress, index: i32) -> Result<i32, String> {
+fn story_global(progress: &SavedProgress, index: i32) -> Reply<i32> {
     let address = symphonia_script::scenario::global_address(i64::from(index))
         .ok_or("invalid story global index")?;
     if progress.script_assets.iter().any(|cell| {
@@ -155,22 +153,21 @@ fn story_global(progress: &SavedProgress, index: i32) -> Result<i32, String> {
 }
 
 pub(super) trait PartyRead: read::Read {
-    fn game_key<T: Resource>(&self, value: &NativeValue) -> Result<ResourceKey<T>, String> {
+    fn game_key<T: Resource>(&self, value: &NativeValue) -> Reply<ResourceKey<T>> {
         let asset = value
             .asset_ref()
             .ok_or("menu resource requires a full key")?;
-        if asset.family != T::FAMILY {
-            return Err(format!("expected {}", T::FAMILY));
-        }
+        reject!(asset.family != T::FAMILY, format!("expected {}", T::FAMILY));
         ResourceKey::new(asset.key.clone()).script()
     }
 
-    fn game_character(&self, value: &NativeValue) -> Result<&Member, String> {
+    fn game_character(&self, value: &NativeValue) -> Reply<&Member> {
         let key = self.game_key::<characters::Entry>(value)?;
         let party = self.party()?;
-        if !party.formation.contains(&key) {
-            return Err(format!("{key} is not in the formation"));
-        }
+        reject!(
+            !party.formation.contains(&key),
+            format!("{key} is not in the formation")
+        );
         Ok(&party.members[party.member_index(&key)?])
     }
 }
@@ -187,12 +184,12 @@ menu_reads! {
     };
     party::position(character: CHARACTER) -> I32 => values |h| {
         let key = h.game_key::<characters::Entry>(character)?;
-        scalar(h.party()?.formation.iter().position(|k| k == &key).map_or(-1, |i| i as i32))
+        index_of(&h.party()?.formation, &key)
     };
     party::member(actor: [ACTOR]) -> MEMBER => |h, t| {
         let who = resolve_actor(h, actor)?;
         let party = h.party()?;
-        values(member(h, t, party, who)?)
+        member(h, t, party, who)?
     };
     party::stats(actor: [ACTOR]) -> STATS => |h| {
         stats(actor_stats(h, actor, resolve_actor(h, actor)?)?)
@@ -204,10 +201,7 @@ menu_reads! {
         let session = h.session()?;
         let thrust = offers_thrust(session, m).script()?;
         let stats = actor_stats(h, actor, m)?;
-        let mut equipped = [0; 7];
-        for (slot, item) in equipped.iter_mut().enumerate() {
-            *item = items::optional_id(data, m.equipped(slot))?;
-        }
+        let equipped = indexed::<7, _>(|slot| items::optional_id(data, m.equipped(slot)))?;
     } -> Equipment {
         offers_thrust: Bool = thrust,
         doll: Bool = m.narikiri_doll.is_some(),
@@ -226,98 +220,64 @@ menu_reads! {
         active = party.formation.len().min(crate::menu::VISIBLE_PARTY) as i32,
     };
     party::inventory_at(index: usize) -> ITEM => |h| {
-        asset(
-            h.party()?
-                .items
-                .keys()
-                .nth(index)
-                .ok_or("invalid inventory index")?,
-        )
+        asset(h.party()?.items.keys().nth(index).ok_or("invalid inventory index")?)
     };
 }
 
 impl Host<'_> {
-    pub(super) fn live_party(&self) -> Result<&Party, String> {
+    pub(super) fn live_party(&self) -> Reply<&Party> {
         self.menu
             .has_party()
             .then(|| self.menu.party())
             .ok_or_else(|| "no menu party".into())
     }
 
-    pub(super) fn saved(&self) -> Result<&SavedProgress, String> {
-        Ok(self
-            .menu
-            .checkpoint
-            .as_ref()
-            .ok_or("menu has no active checkpoint")?
-            .progress())
+    pub(super) fn saved(&self) -> Reply<&SavedProgress> {
+        self.menu
+            .progress()
+            .ok_or_else(|| "menu has no active checkpoint".into())
     }
 
-    fn staged_party(&mut self) -> Result<&mut Party, String> {
-        self.stage_party()?;
-        Ok(&mut self
-            .menu
-            .checkpoint
-            .as_mut()
-            .ok_or("missing party checkpoint")?
-            .progress_mut()
-            .party)
+    fn staged_party(&mut self) -> Reply<&mut Party> {
+        let menu = self.stage_party()?;
+        let cp = menu.checkpoint.as_mut().ok_or("missing party checkpoint")?;
+        menu.party_changed = true;
+        Ok(&mut cp.progress_mut().party)
     }
 }
 
 menu_api! {
     story::flag(id) -> Bool => |h| {
         let id = u16::try_from(id).map_err(|_| "invalid event flag")?;
-        scalar(h.saved()?.event_flags.contains(&id))
+        h.saved()?.event_flags.contains(&id)
     };
     story::named_flag(name: Type::String) -> Bool => values |h| {
-        scalar(
-            h.live_party()?
-                .travel
-                .named_flags
-                .contains(h.string(name)?),
-        )
+        h.live_party()?.travel.named_flags.contains(h.string(name)?)
     };
-    story::global(index) -> I32 => |h| {
-        scalar(story_global(h.saved()?, index)?)
-    };
+    story::global(index) -> I32 => |h| { story_global(h.saved()?, index)? };
     story::synopsis(id) -> I32 => |h| {
         let id = u8::try_from(id)
             .ok()
             .filter(|id| *id <= 200)
             .ok_or("invalid synopsis record")?;
-        scalar(
-            h.saved()?
-                .event_records
-                .get(&id)
-                .map_or(0, |record| record.value),
-        )
+        h.saved()?.event_records.get(&id).map_or(0, |record| record.value)
     };
     party::exchange(first: usize, second: usize) -> Bool => |h| {
         let count = h.saved()?.party.formation.len();
-        if first == second || first >= count || second >= count {
-            return scalar(false);
-        }
+        reject!(first == second || first >= count || second >= count);
         h.staged_party()?.formation.swap(first, second);
-        h.menu.party_changed = true;
-        scalar(true)
+        true
     };
     party::set_leader(position: usize) -> Bool => |h| {
         let party = &h.saved()?.party;
         let Some(who) = party.formation.get(position) else {
             return scalar(false);
         };
-        if party.leader_locked || !party.member(who).is_some_and(Member::can_lead_field)
-        {
-            return scalar(false);
-        }
+        reject!(party.leader_locked || !party.member(who).is_some_and(Member::can_lead_field));
         h.staged_party()?.field_leader = Some(who.clone());
-        h.menu.party_changed = true;
-        scalar(true)
+        true
     };
-    party::selecting() -> Bool => |h| {
-        scalar(matches!(h.menu.page(), Page::Character | Page::Party))
-    };
+    party::selecting() -> Bool => |h| { matches!(h.menu.page(), Page::Character | Page::Party) };
 }
 
 #[cfg(test)]

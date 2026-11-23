@@ -1,44 +1,60 @@
 //! Clustered light shafts and a contracting flash with inward rays.
-use super::{palette, particle};
+use super::{Source, Visit, palette, particle};
 use crate::{
     effect::{Fade, SpriteOrientation},
     world::random,
 };
-use resonance_content::effect::sprite::STREAK_SPRITE;
+use resonance_content::effect::{VerticalAnchor, sprite::STREAK_SPRITE};
+
+impl Source {
+    pub(super) fn streak(
+        self,
+        color: u16,
+        lifetime: u32,
+        size: [f32; 2],
+        rotation: [f32; 3],
+    ) -> crate::effect::BillboardEffect {
+        let mut p = self.particle(color, lifetime);
+        p.recipe = STREAK_SPRITE;
+        p.orientation = SpriteOrientation::World;
+        p.size = size;
+        p.rotation = rotation;
+        p
+    }
+
+    fn spray_spark(self, color: u16, recipe: u16) -> crate::effect::BillboardEffect {
+        let mut p = self.particle(color, 36);
+        p.recipe = recipe;
+        p.field_fog = false;
+        p.size = [75.; 2];
+        p.rgba[3] = 200;
+        if recipe == crate::effect::STAR_SPRITE {
+            p.rotation[2] = 45.;
+        }
+        p
+    }
+}
 
 pub(super) fn awakening(
+    Visit { src, rng, out }: Visit<'_>,
     phase: &mut u8,
     size: &mut f32,
-    center: [f32; 3],
-    born: u32,
-    clock: u32,
-    rng: &mut u32,
-    out: &mut super::Births,
+    variation: u32,
 ) {
     use crate::effect::{BillboardEffect, STAR_SPRITE};
     const CHARGE_LIMIT: f32 = 700.;
     const CHARGE_STEP: f32 = 50.;
-    let variation = random(rng) % 4;
-    let mut star = particle(center, born, 2, 5);
+    let mut star = src.glow(2, 5, 20. + variation as f32, 255, -48.);
     star.recipe = STAR_SPRITE;
-    star.size = [20. + variation as f32; 2];
     star.rotation[2] = 45.;
-    star.fade = Fade::Linear(-48.);
     out.push(star);
-    let glow = |color, size, alpha, lifetime, fade| {
-        let mut p = particle(center, born, color, lifetime);
-        p.size = [size; 2];
-        p.rgba[3] = alpha;
-        p.fade = Fade::Linear(fade);
-        p
-    };
     let spark = |position| {
         let mut p = BillboardEffect::rising_spark(
             position,
             8.,
             -(1. + variation as f32 / 32.),
-            born,
-            clock,
+            src.born,
+            src.clock,
         );
         p.palette = Some(0);
         p.fade = Fade::Linear(-4.);
@@ -46,31 +62,26 @@ pub(super) fn awakening(
     };
     if *phase == 1 {
         if *size < CHARGE_LIMIT {
-            out.push(glow(26, *size, 32, 3, -9.));
+            out.push(src.glow(26, 3, *size, 32, -9.));
             *size += CHARGE_STEP;
         } else {
-            out.push(glow(26, *size, 255, 121, -2.));
+            out.push(src.glow(26, 121, *size, 255, -2.));
             *phase = 2;
         }
         let spread = (*size as u32 / 2).max(1);
         for _ in 0..20 {
             let position = std::array::from_fn(|i| {
-                center[i] + (random(rng) % spread) as f32 - (spread / 2) as f32
+                src.center[i] + (random(rng) % spread) as f32 - (spread / 2) as f32
             });
             out.push(spark(position));
         }
     }
     if *phase >= 1 {
-        out.push(glow(
-            26,
-            80. + 20. * (clock as f32).to_radians().sin(),
-            32,
-            2,
-            0.,
-        ));
-        out.push(glow(2, 50. + (random(rng) % 16) as f32, 143, 5, 0.));
-        if clock.is_multiple_of(4) {
-            let mut position = center;
+        let pulse = 80. + 20. * (src.clock as f32).to_radians().sin();
+        out.push(src.glow(26, 2, pulse, 32, 0.));
+        out.push(src.glow(2, 5, 50. + (random(rng) % 16) as f32, 143, 0.));
+        if src.clock.is_multiple_of(4) {
+            let mut position = src.center;
             for value in &mut position[..2] {
                 *value += (random(rng) % 16) as f32 - 7.;
             }
@@ -79,23 +90,14 @@ pub(super) fn awakening(
     }
 }
 
-pub(super) fn flash_sparks(
-    center: [f32; 3],
-    born: u32,
-    camera: [f32; 3],
-    rng: &mut u32,
-    out: &mut super::Births,
-) {
+pub(super) fn flash_sparks(Visit { src, rng, out }: Visit<'_>) {
     for _ in 0..8 {
         let angle = (random(rng) % 360) as f32;
         for offset in [0., 90., 270., 180.] {
-            let mut spark = particle(center, born, 72, 36);
-            spark.recipe = crate::effect::SEAL_SPARK_SPRITE;
-            spark.field_fog = false;
-            spark.size = [75.; 2];
-            spark.rgba[3] = 200;
+            let mut spark = src.spray_spark(72, crate::effect::SEAL_SPARK_SPRITE);
             let speed = (9 + random(rng) % 5) as f32;
-            spark.velocity = screen_radial(camera.map(|v| -v), angle + offset).map(|v| v * speed);
+            spark.velocity =
+                screen_radial(src.camera.map(|v| -v), angle + offset).map(|v| v * speed);
             out.push(spark);
         }
     }
@@ -107,72 +109,59 @@ fn screen_radial(camera: [f32; 3], angle: f32) -> [f32; 3] {
     super::rotated(radial, axis, angle)
 }
 
-#[derive(Debug, Clone, Default)]
-pub(super) struct ChargedRay {
-    pub palette: u16,
-    pub size: f32,
-    pub variation: u32,
-    pub interval: u32,
-    pub direction: [f32; 3],
-    pub radius: f32,
-    pub radius_variation: u32,
-    pub growth: f32,
+parameters! {
+    ChargedRay {
+        0 => palette: u16 => PALETTE_GROUP,
+        1 => size: f32,
+        2 => variation: u32 => AT_LEAST_ONE,
+        3 => interval: u32 => AT_LEAST_ONE,
+        [4, 5, 6] => direction: [f32; 3],
+        7 => radius: f32,
+        8 => radius_variation: u32 => AT_LEAST_ONE,
+        9 => growth: f32 => hundredths,
+    }
 }
 impl ChargedRay {
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "Keep independent timing and mutable emission state explicit at the call site"
-    )]
     pub fn emit(
         &mut self,
+        Visit { src, rng, out }: Visit<'_>,
         phase: &mut u8,
-        (owner, center): (i32, [f32; 3]),
-        born: u32,
-        clock: u32,
-        speed: f32,
-        rng: &mut u32,
-        out: &mut super::Births,
     ) -> Result<(), String> {
-        random(rng);
-        if clock.is_multiple_of(2) {
+        let speed = src.speed;
+        if src.clock.is_multiple_of(2) {
             return Ok(());
         }
         if *phase == 0 {
-            self.direction = std::array::from_fn(|i| self.direction[i] - center[i]);
+            self.direction = std::array::from_fn(|i| self.direction[i] - src.center[i]);
             *phase = 1;
         }
         if *phase <= 2 && speed <= 0. {
             return Err("charging ray needs positive particle speed".into());
         }
-        if *phase == 1 && clock.is_multiple_of(self.interval) {
+        if *phase == 1 && src.clock.is_multiple_of(self.interval) {
             let color = self.palette + (random(rng) % 4) as u16;
             let size = self.size + (random(rng) % self.variation) as f32;
             let radial = screen_radial(self.direction, (random(rng) % 360) as f32);
             let radius = self.radius + (random(rng) % self.radius_variation) as f32;
-            let mut p = particle(center, born, color, (radius / speed) as u32 + 1);
+            let mut p = src.particle(color, (radius / speed) as u32 + 1);
             p.field_fog = false;
             p.size = [size; 2];
-            p.position = std::array::from_fn(|i| center[i] + radial[i] * radius);
+            p.position = std::array::from_fn(|i| src.center[i] + radial[i] * radius);
             p.velocity = radial.map(|v| -v * speed);
             out.push(p);
         } else if *phase == 2 {
             use crate::effect::{ELECTRIC_ARC_SPRITE, ORB_SPRITE};
-            let distance = self.direction.iter().map(|v| v * v).sum::<f32>().sqrt();
-            let velocity = super::normalized(self.direction).map(|v| v * speed);
+            let (velocity, ticks) = super::travel(self.direction, speed);
             for (recipe, scale) in [(ORB_SPRITE, 1.), (ELECTRIC_ARC_SPRITE, 0.5)] {
-                let mut p = particle(center, born, self.palette, (distance / speed) as u32 + 1);
+                let mut p = src.particle(self.palette, ticks + 1);
                 p.recipe = recipe;
-                p.owner = Some(owner);
+                p.owner = Some(src.owner);
                 p.field_fog = false;
                 p.size = [self.size * scale; 2];
                 p.size_delta = self.growth;
                 p.velocity = velocity;
                 if recipe == ELECTRIC_ARC_SPRITE {
-                    p.angular_velocity[2] = if random(rng).is_multiple_of(2) {
-                        -100.
-                    } else {
-                        100.
-                    };
+                    p.angular_velocity[2] = super::signed(rng, 100.);
                 }
                 out.push(p);
             }
@@ -204,62 +193,40 @@ pub(super) fn impact_spheres(
     out.push(glow);
 }
 
-pub(super) fn spray(
-    center: [f32; 3],
-    born: u32,
-    camera: [f32; 3],
-    color: u16,
-    rng: &mut u32,
-    out: &mut super::Births,
-) {
+pub(super) fn spray(Visit { src, rng, out }: Visit<'_>, color: u16) {
     use crate::effect::{ORB_SPRITE, SEAL_SPARK_SPRITE, STAR_SPRITE};
-    random(rng);
-    let mut p = particle(center, born, color, 36);
-    p.recipe = [STAR_SPRITE, SEAL_SPARK_SPRITE, ORB_SPRITE][random(rng) as usize % 3];
-    p.field_fog = false;
-    p.size = [75.; 2];
-    p.rgba[3] = 200;
+
+    let recipe = [STAR_SPRITE, SEAL_SPARK_SPRITE, ORB_SPRITE][random(rng) as usize % 3];
+    let mut p = src.spray_spark(color, recipe);
     let speed = (9 + random(rng) % 5) as f32;
-    if p.recipe == STAR_SPRITE {
-        p.rotation[2] = 45.;
-    }
-    p.angular_velocity[2] = if random(rng).is_multiple_of(2) {
-        -3.
-    } else {
-        3.
-    };
-    p.velocity = screen_radial(camera.map(|v| -v), (random(rng) % 360) as f32).map(|v| v * speed);
+    p.angular_velocity[2] = super::signed(rng, 3.);
+    p.velocity =
+        screen_radial(src.camera.map(|v| -v), (random(rng) % 360) as f32).map(|v| v * speed);
     out.push(p);
 }
 
-#[derive(Debug, Clone, Default)]
-pub(super) struct SoftBurst {
-    pub count: u32,
-    pub lifetime: u32,
-    pub lifetime_variation: u32,
-    pub size: f32,
-    pub size_variation: u32,
-    pub speed_variation: u32,
-    pub growth_variation: u32,
+parameters! {
+    SoftBurst {
+        0 => count: u32 => COUNT,
+        1 => lifetime: u32 => duration,
+        2 => lifetime_variation: u32 => AT_LEAST_ONE,
+        3 => size: f32,
+        4 => size_variation: u32 => AT_LEAST_ONE,
+        5 => speed_variation: u32 => AT_LEAST_ONE,
+        6 => growth_variation: u32 => AT_LEAST_ONE,
+    }
 }
 impl SoftBurst {
-    pub fn emit(
-        &self,
-        center: [f32; 3],
-        born: u32,
-        camera: [f32; 3],
-        speed: f32,
-        rng: &mut u32,
-        out: &mut super::Births,
-    ) {
+    pub fn emit(&self, Visit { src, rng, out }: Visit<'_>) {
+        let speed = src.speed;
         for _ in 0..self.count {
             let bright = random(rng) % 3 != 2;
             let lifetime = self.lifetime + random(rng) % self.lifetime_variation;
             let size = self.size + (random(rng) % self.size_variation) as f32;
             let speed = (speed + (random(rng) % self.speed_variation) as f32) / 100.;
             let growth = (random(rng) % self.growth_variation / 100) as f32;
-            let radial = screen_radial(camera.map(|v| -v), (random(rng) % 360) as f32);
-            let mut p = particle(center, born, if bright { 93 } else { 32 }, lifetime);
+            let radial = screen_radial(src.camera.map(|v| -v), (random(rng) % 360) as f32);
+            let mut p = src.particle(if bright { 93 } else { 32 }, lifetime);
             p.recipe = crate::effect::GLOW_SPRITE;
             p.field_fog = false;
             p.blend = Some(if bright {
@@ -276,30 +243,22 @@ impl SoftBurst {
     }
 }
 
-#[derive(Debug, Clone, Default)]
-pub(super) struct Explosion {
-    pub palette: u16,
-    pub size: f32,
-    pub variation: u32,
-    pub count: u32,
-    pub color_group: i32,
+parameters! {
+    Explosion {
+        0 => palette: u16 => PALETTE_INDEX,
+        1 => size: f32,
+        2 => variation: u32 => NONNEGATIVE,
+        3 => count: u32 => COUNT,
+        4 => color_group: i32,
+    }
 }
 impl Explosion {
-    pub fn emit(
-        &self,
-        center: [f32; 3],
-        born: u32,
-        actor: &crate::Actor,
-        rng: &mut u32,
-        out: &mut super::Births,
-    ) {
+    pub fn emit(&self, Visit { src, rng, out }: Visit<'_>, actor: &crate::Actor) {
         use crate::effect::{SEAL_SPARK_SPRITE, STAR_SPRITE};
-        let mut glow = particle(center, born, self.palette, 181);
+        let size = actor.heading + (random(rng) % 10) as f32;
+        let mut glow = src.glow(self.palette, 181, size, 200, -2.);
         glow.field_fog = false;
-        glow.size = [actor.heading + (random(rng) % 10) as f32; 2];
-        glow.rgba[3] = 200;
         glow.size_delta = 10.;
-        glow.fade = Fade::Linear(-2.);
         out.push(glow);
         for _ in 0..self.count {
             let star = random(rng).is_multiple_of(2);
@@ -308,44 +267,28 @@ impl Explosion {
             } else {
                 self.palette
             };
-            let mut p = particle(center, born, color, 61);
+            let size = self.size + super::stream::spread(rng, self.variation) as f32;
+            let mut p = src.glow(color, 61, size, 255, -5.);
             p.recipe = if star { STAR_SPRITE } else { SEAL_SPARK_SPRITE };
             p.field_fog = false;
-            p.size = [self.size + super::stream::spread(rng, self.variation) as f32; 2];
-            p.fade = Fade::Linear(-5.);
             if star {
                 p.rotation[2] = 45.;
             }
-            p.angular_velocity[2] = if random(rng).is_multiple_of(2) {
-                -3.
-            } else {
-                3.
-            };
-            let mut direction = [1., 0., 0.];
-            for axis in [[1., 0., 0.], [0., 1., 0.], [0., 0., 1.]] {
-                direction = super::rotated(direction, axis, (random(rng) % 360) as f32);
-            }
+            p.angular_velocity[2] = super::signed(rng, 3.);
+            let direction = super::random_rotation([1., 0., 0.], rng);
             p.velocity = direction.map(|v| v * actor.movement_speed());
             out.push(p);
         }
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(super) fn aura(
-    center: [f32; 3],
-    born: u32,
-    age: u32,
-    camera: [f32; 3],
-    color: i32,
-    offset: f32,
-    rng: &mut u32,
-    out: &mut super::Births,
-) {
+pub(super) fn aura(Visit { src, rng, out }: Visit<'_>, color: i32, offset: f32) {
+    let center = src.center;
+    let age = src.age;
     const GROWTH: f32 = 3.;
     const SPARK_THRESHOLD: f32 = 100.;
-    random(rng);
-    let mut glow = particle(center, born, palette(color, rng), 6);
+
+    let mut glow = src.particle(palette(color, rng), 6);
     glow.size = [age as f32 * GROWTH; 2];
     glow.rgba[3] = 70;
     glow.fade = Fade::Linear(-5.);
@@ -361,10 +304,10 @@ pub(super) fn aura(
     }
     let size = (25 + random(rng) % (age * 3 / 40).max(1)) as f32;
     let angle = (random(rng) % 360) as f32;
-    let axis = super::normalized(camera);
+    let axis = super::normalized(src.camera);
     let direction = super::rotated([axis[1], -axis[0], -axis[2]], axis, -angle);
-    let mut spark = particle(center, born, 0, 63);
-    let horizontal = super::normalized([camera[0], camera[1], 0.]);
+    let mut spark = src.particle(0, 63);
+    let horizontal = super::normalized([src.camera[0], src.camera[1], 0.]);
     spark.position = std::array::from_fn(|i| center[i] - horizontal[i] * offset);
     spark.palette = None;
     spark.size = [size; 2];
@@ -374,15 +317,7 @@ pub(super) fn aura(
     out.push(spark);
 }
 
-pub(super) fn crown(
-    center: [f32; 3],
-    born: u32,
-    color: u16,
-    radius: f32,
-    spread: f32,
-    rng: &mut u32,
-    out: &mut super::Births,
-) {
+pub(super) fn crown(Visit { src, rng, out }: Visit<'_>, color: u16, radius: f32, spread: f32) {
     const SPOKES: u32 = 72;
     let variation = spread as u32 / 2;
     for spoke in 1..=SPOKES {
@@ -397,7 +332,7 @@ pub(super) fn crown(
             100.,
         ];
         let speed = (20 + random(rng) % 20) as f32;
-        let mut p = particle(center, born, color, 301);
+        let mut p = src.particle(color, 301);
         p.recipe = STREAK_SPRITE;
         p.velocity = super::normalized(direction).map(|v| v * speed);
         p.position[0] += cos * radius;
@@ -426,17 +361,8 @@ pub(crate) struct RisingOrbs {
     pub destination: Option<[f32; 3]>,
 }
 impl RisingOrbs {
-    pub fn emit(
-        &self,
-        center: [f32; 3],
-        born: u32,
-        tick: u32,
-        (owner, actor): (i32, &crate::Actor),
-        rng: &mut u32,
-        out: &mut super::Births,
-    ) {
-        random(rng);
-        if !tick.is_multiple_of(self.interval) {
+    pub fn emit(&self, Visit { src, rng, out }: Visit<'_>, actor: &crate::Actor) {
+        if !src.clock.is_multiple_of(self.interval) {
             return;
         }
         const MOTE_SPRITES: [u16; 3] = [
@@ -463,11 +389,7 @@ impl RisingOrbs {
             * if style == WHITE_MOTE { 1.2 } else { 1. };
         let rise = (actor.movement_speed() + (random(rng) % self.speed_variation) as f32) / 100.;
         let spin = if self.drifting {
-            if random(rng).is_multiple_of(2) {
-                -1.
-            } else {
-                1.
-            }
+            super::signed(rng, 1.)
         } else {
             0.
         };
@@ -478,27 +400,24 @@ impl RisingOrbs {
         } else {
             self.radius
         };
-        let mut p = particle(center, born, color, 301);
+        let mut p = src.particle(color, 301);
         p.recipe = MOTE_SPRITES[style];
         p.field_fog = self.field_fog;
         p.rgba[3] = self.alpha;
         if self.destination.is_some() {
-            p.owner = Some(owner);
+            p.owner = Some(src.owner);
         }
         p.position[0] += sin * radius;
         p.position[1] -= cos * radius;
         p.velocity[2] = rise;
         if self.drifting {
-            p.controller = Some(crate::effect::BillboardController::Drift {
-                direction: [0., 0., 100.],
-                speed: rise,
-                spatial: false,
-            });
+            p.controller =
+                Some(super::scatter::Drift::Horizontal.controller([0., 0., 100.], rise, false));
             p.angular_velocity[2] = spin;
             p.rotation[2] = spin;
             super::inherit(&mut p, actor);
         } else {
-            p.owner = Some(owner);
+            p.owner = Some(src.owner);
         }
         p.size = [size; 2];
         if self.fade != 0. {
@@ -508,38 +427,24 @@ impl RisingOrbs {
     }
 }
 
-#[derive(Debug, Clone, Default)]
-pub(crate) struct Bloom {
-    pub palette: u16,
-    pub lifetime: u32,
-    pub count: u32,
-    pub size: [f32; 2],
-    pub variation: [u32; 2],
+parameters! {
+    Bloom {
+        0 => palette: u16 => PALETTE_INDEX,
+        1 => lifetime: u32 => NONNEGATIVE,
+        2 => count: u32 => COUNT,
+        [3, 5] => size: [f32; 2],
+        [4, 6] => variation: [u32; 2] => AT_LEAST_ONE,
+    }
 }
 impl Bloom {
-    pub fn emit(
-        &self,
-        center: [f32; 3],
-        born: u32,
-        actor: &crate::Actor,
-        rng: &mut u32,
-        out: &mut super::Births,
-    ) {
+    pub fn emit(&self, Visit { src, rng, out }: Visit<'_>, actor: &crate::Actor) {
         for _ in 0..self.count {
             let size =
                 std::array::from_fn(|i| self.size[i] + (random(rng) % self.variation[i]) as f32);
             let angle = 90. - (random(rng) % 360) as f32;
             let (sin, cos) = angle.to_radians().sin_cos();
-            let mut p = particle(center, born, self.palette, self.lifetime + 1);
-            p.recipe = STREAK_SPRITE;
-            p.orientation = SpriteOrientation::World;
-            p.rotation = [90., angle, 0.];
-            p.velocity = [
-                sin * actor.movement_speed(),
-                0.,
-                cos * actor.movement_speed(),
-            ];
-            p.size = size;
+            let mut p = src.streak(self.palette, self.lifetime + 1, size, [90., angle, 0.]);
+            p.velocity = [sin * src.speed, 0., cos * src.speed];
             p.rgba[3] = 150;
             p.fade = Fade::Linear(-1.);
             super::inherit(&mut p, actor);
@@ -548,68 +453,58 @@ impl Bloom {
     }
 }
 
-#[derive(Debug, Clone, Default)]
-pub(crate) struct Rising {
-    pub palette: i32,
-    pub radius: f32,
-    pub size: [f32; 2],
-    pub variation: [u32; 2],
-    pub alpha: u8,
-    pub rise: u32,
-    pub interval: u32,
-    pub lifetime: u32,
+parameters! {
+    Rising {
+        0 => palette: i32 => PALETTE_INDEX,
+        1 => radius: f32 => NONNEGATIVE,
+        [2, 4] => size: [f32; 2],
+        [3, 5] => variation: [u32; 2] => AT_LEAST_ONE,
+        6 => alpha: u8 => BYTE,
+        7 => rise: u32 => AT_LEAST_ONE,
+        8 => interval: u32 => MAGNITUDE,
+        9 => lifetime: u32 => duration,
+    }
 }
 impl Rising {
-    pub fn emit(
-        &self,
-        center: [f32; 3],
-        born: u32,
-        clock: u32,
-        camera: [f32; 3],
-        rng: &mut u32,
-        out: &mut super::Births,
-    ) {
-        random(rng);
-        if self.interval == 0 || !clock.is_multiple_of(self.interval) {
+    pub fn emit(&self, Visit { src, rng, out }: Visit<'_>) {
+        if self.interval == 0 || !src.clock.is_multiple_of(self.interval) {
             return;
         }
         let size = std::array::from_fn(|i| self.size[i] + (random(rng) % self.variation[i]) as f32);
         let speed = (random(rng) % self.rise) as f32 / 100.;
         let angle = (random(rng) % 360) as f32;
         let (sin, cos) = angle.to_radians().sin_cos();
-        let mut p = particle(center, born, self.palette as u16, self.lifetime);
-        p.recipe = STREAK_SPRITE;
+        let heading = src.camera[0].atan2(-src.camera[1]).to_degrees();
+        let mut p = src.streak(self.palette as u16, self.lifetime, size, [90., 0., heading]);
         p.position[0] += sin * self.radius;
         p.position[1] -= cos * self.radius;
         p.position[2] += speed;
         p.velocity[2] = speed;
-        p.size = size;
         p.rgba[3] = self.alpha;
-        p.orientation = SpriteOrientation::World;
-        p.rotation = [90., 0., camera[0].atan2(-camera[1]).to_degrees()];
         out.push(p);
     }
 }
 
-#[derive(Debug, Clone, Default)]
-pub(crate) struct Shafts {
-    pub palette: i32,
-    pub interval: u32,
-    pub radius: f32,
-    pub size: [f32; 2],
-    pub variation: [u32; 2],
-    pub tilt: f32,
-    pub cluster: u32,
+parameters! {
+    Shafts {
+        0 => palette: i32 => PALETTE,
+        1 => interval: u32 => AT_LEAST_ONE,
+        2 => radius: f32,
+        [3, 5] => size: [f32; 2],
+        [4, 6] => variation: [u32; 2] => AT_LEAST_ONE,
+        7 => tilt: f32,
+        8 => cluster: u32 => CLUSTER,
+    }
 }
 
 impl Shafts {
-    pub fn emit(&self, center: [f32; 3], born: u32, rng: &mut u32, out: &mut super::Births) {
+    pub fn emit(&self, Visit { src, rng, out }: Visit<'_>) {
         const FADE_TICKS: u32 = 40;
         const PEAK_ALPHA: f32 = 50.;
         let size = |rng: &mut u32| {
             std::array::from_fn(|i| self.size[i] + (random(rng) % self.variation[i]) as f32)
         };
-        random(rng);
+
         let first_color = palette(self.palette, rng);
         let first_size: [f32; 2] = size(rng);
         let angle = 180. - (random(rng) % 360) as f32;
@@ -624,14 +519,11 @@ impl Shafts {
                     - (random(rng) % (first_size[0] as u32).max(1)) as f32;
                 (color, jitter, size(rng))
             };
-            let mut p = particle(center, born, color, 2 * FADE_TICKS + 2);
-            p.recipe = STREAK_SPRITE;
-            p.orientation = SpriteOrientation::World;
-            p.anchor = resonance_content::effect::VerticalAnchor::Top;
+            let rotation = [90. + cos * self.tilt, -sin * self.tilt, 0.];
+            let mut p = src.streak(color, 2 * FADE_TICKS + 2, size, rotation);
+            p.anchor = VerticalAnchor::Top;
             p.position[0] += sin * self.radius + jitter;
             p.position[1] += cos * self.radius;
-            p.rotation = [90. + cos * self.tilt, -sin * self.tilt, 0.];
-            p.size = size;
             p.fade = Fade::RiseFall {
                 rise_ticks: FADE_TICKS,
                 step: PEAK_ALPHA / FADE_TICKS as f32,
@@ -641,25 +533,23 @@ impl Shafts {
     }
 }
 
-#[derive(Debug, Clone, Default)]
-pub(crate) struct Convergence {
-    pub palette: i32,
-    pub size: f32,
-    pub growth: f32,
-    pub radius: u32,
-    pub spread: u32,
+parameters! {
+    Convergence {
+        0 => palette: i32 => PALETTE_INDEX,
+        1 => size: f32,
+        2 => growth: f32,
+        3 => radius: u32 => AT_LEAST_ZERO,
+        4 => spread: u32 => AT_LEAST_ONE,
+    }
 }
 
 impl Convergence {
-    pub fn emit(&self, center: [f32; 3], born: u32, rng: &mut u32, out: &mut super::Births) {
+    pub fn emit(&self, Visit { src, rng, out }: Visit<'_>) {
         const RAYS: usize = 100;
         const SPEED: f32 = 20.;
-        let mut flash = particle(center, born, self.palette as u16, 600);
+        let mut flash = src.glow(self.palette as u16, 600, self.size, 100, 0.);
         flash.recipe = crate::effect::WORLD_GLOW_SPRITE;
-        flash.size = [self.size; 2];
         flash.size_delta = self.growth;
-        flash.rgba[3] = 100;
-        flash.fade = Fade::Linear(0.);
         out.push(flash);
         for _ in 0..RAYS {
             let color = palette(108, rng);
@@ -671,18 +561,14 @@ impl Convergence {
             let angle = (random(rng) % 360) as f32 - 90.;
             let (sin, cos) = angle.to_radians().sin_cos();
             let radius = (self.radius + random(rng) % self.spread) as f32;
-            let mut p = particle(center, born, color, 1);
-            p.recipe = STREAK_SPRITE;
-            p.orientation = SpriteOrientation::World;
-            p.anchor = resonance_content::effect::VerticalAnchor::Bottom;
+            let mut p = src.streak(color, 1, size, [90., angle, 0.]);
+            p.anchor = VerticalAnchor::Bottom;
             p.position[0] -= sin * radius;
             p.position[2] -= cos * radius;
-            let path: [f32; 3] = std::array::from_fn(|i| center[i] - p.position[i]);
-            let distance = path.iter().map(|v| v * v).sum::<f32>().sqrt();
-            p.lifetime = (distance / SPEED) as u32 + 1;
-            p.velocity = super::normalized(path).map(|v| v * SPEED);
-            p.rotation = [90., angle, 0.];
-            p.size = size;
+            let path: [f32; 3] = std::array::from_fn(|i| src.center[i] - p.position[i]);
+            let (velocity, ticks) = super::travel(path, SPEED);
+            p.lifetime = ticks + 1;
+            p.velocity = velocity;
             p.rgba[3] = alpha;
             p.fade = Fade::Linear(0.);
             out.push(p);

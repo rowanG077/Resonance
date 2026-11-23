@@ -1,8 +1,13 @@
 //! Field movement over cooked triangles, independent of rendering and scripts.
+use super::separation_squared;
+use CollisionQuery::{All, Block, Enemy, Player};
+use Floor::{Nearest, Walk};
+use Reach::{Below, Landing, Touch, Within};
 use anyhow::{Result, ensure};
 use resonance_content::field::{CollisionGroup, CollisionQuery};
 use resonance_events::collision::{Plane, body_contact, segment_contact};
-use std::sync::Arc;
+use resonance_events::{Actor, GameWorld};
+use std::{array::from_fn, sync::Arc};
 
 const MAX_STEP_HEIGHT: f32 = 32.;
 // Adjacent floor pieces can leave fractional seams. Use world units so the
@@ -16,18 +21,67 @@ const BLOCK_FLOOR_REACH: f32 = 60.;
 
 /// Lines and circles touch the player's radius; polygons test the player's center.
 /// Both include the authored vertical span and the player's vertical radius.
-pub fn touches_trigger(trigger: &resonance_events::Trigger, p: [f32; 3], radius: f32) -> bool {
+pub fn touches_trigger(trigger: &resonance_events::Trigger, p: Point, radius: f32) -> bool {
     trigger.touches(p, radius)
 }
 
-type Surface = ([[f32; 3]; 3], u32);
+type Point = [f32; 3];
+type Triangle = [Point; 3];
 
-#[derive(Clone)]
+// Ramps can overlap the floor below. Walkers step onto the highest reachable
+// surface; probes and enemies select the nearest, in catalogue order on ties.
+enum Floor {
+    Walk,
+    Nearest(CollisionQuery),
+}
+enum Reach {
+    Within(f32),
+    Touch,
+    Below,
+    Landing,
+}
+
+// One collision face for both fixed ground and moving supports. Calculate
+// normals when the geometry changes, not for every clearance probe.
+#[derive(Clone, Copy)]
+struct Surface {
+    triangle: Triangle,
+    attributes: u32,
+    normal: Point,
+}
+
+impl Surface {
+    fn new(triangle: Triangle, attributes: u32) -> Self {
+        let normal = surface_normal(triangle);
+        Self {
+            triangle,
+            attributes,
+            normal,
+        }
+    }
+
+    fn sample(&self, height: f32) -> GroundSurface {
+        let normal = self.normal.map(|v| v * self.normal[2].signum());
+        GroundSurface {
+            height,
+            normal,
+            attributes: self.attributes,
+        }
+    }
+
+    fn edges(&self, point: Point) -> impl Iterator<Item = Point> {
+        edges(self.triangle)
+            .into_iter()
+            .filter_map(move |(a, b)| closest_edge_point(a, b, point))
+    }
+}
+
+#[derive(Clone, Default)]
 pub struct WalkMesh {
     triangles: Arc<[Surface]>,
-    model_floors: Vec<(u64, [f32; 3], Surface)>,
+    model_floors: Vec<(u64, Point, Surface)>,
     solids: Vec<Solid>,
-    distance_culled_models: std::collections::BTreeMap<u64, [f32; 3]>,
+    distance_culled_models: std::collections::BTreeMap<u64, Point>,
 }
 #[derive(Clone)]
 struct Solid {
@@ -49,59 +103,42 @@ pub struct GroundSurface {
     pub height: f32,
     pub attributes: u32,
     /// Upward-facing unit normal in the authored Z-up coordinate space.
-    pub normal: [f32; 3],
+    pub normal: Point,
 }
 impl WalkMesh {
     /// Carry grounded feet by their support's displacement, including attached floors.
     /// Turning the collision model must not swing riders around its origin.
-    pub(super) fn carry_riders(&self, world: &mut resonance_events::GameWorld) {
-        let riders: Vec<_> = world
-            .actors
-            .iter()
-            .filter(|&(id, actor)| {
-                ((id == &world.controlled_actor && actor.grounded)
-                    || (actor.pushable && actor.motion.is_none()))
-                    && actor.attachment.is_none()
-                    && !actor.interaction_anchor
-            })
-            .filter_map(|(&id, actor)| {
-                self.carried_position(world, actor)
-                    .map(|position| (id, position))
-            })
-            .collect();
+    pub(super) fn carry_riders(&self, world: &mut GameWorld) {
+        let mut riders = Vec::new();
+        for (&id, actor) in &world.actors {
+            if ((id == world.controlled_actor && actor.grounded)
+                || (actor.pushable && actor.motion.is_none()))
+                && actor.attachment.is_none()
+                && !actor.interaction_anchor
+                && let Some(position) = self.carried_position(world, actor)
+            {
+                riders.push((id, position));
+            }
+        }
         for (id, position) in riders {
             world.actors.get_mut(&id).unwrap().position = position;
         }
     }
 
-    fn carried_position(
-        &self,
-        world: &resonance_events::GameWorld,
-        actor: &resonance_events::Actor,
-    ) -> Option<[f32; 3]> {
+    fn carried_position(&self, world: &GameWorld, actor: &Actor) -> Option<Point> {
         let point = actor.position;
-        let accepts = |attributes| {
-            if actor.pushable {
-                attributes & NO_BLOCK_SUPPORT == 0
-            } else {
-                CollisionQuery::Player.accepts(attributes)
-            }
+        let mask = if actor.pushable {
+            NO_BLOCK_SUPPORT
+        } else {
+            Player as u32
         };
-        let support =
-            self.model_floors
-                .iter()
-                .find_map(|&(owner, origin, (triangle, attributes))| {
-                    if owner == actor.instance
-                        || !self.model_contact_enabled(owner, point)
-                        || !accepts(attributes)
-                        || surface_normal(triangle)[2] <= 0.
-                    {
-                        return None;
-                    }
-                    let z = height(triangle, point)?;
-                    ((z - point[2]).abs() <= 0.01).then_some((owner, origin))
-                });
-        let (owner, previous) = support?;
+        let supports = |face: &Surface| {
+            face.attributes & mask == 0
+                && height(face.triangle, point).is_some_and(|z| (z - point[2]).abs() <= 0.01)
+        };
+        let &(owner, previous, _) = self
+            .models(point, Some(actor.instance))
+            .find(|(_, _, face)| supports(face))?;
         let platform = world
             .actors
             .values()
@@ -112,22 +149,16 @@ impl WalkMesh {
         }
         // Where a dock overlaps the platform, the fixed floor wins the same
         // height tie as normal walking. Stepping ashore ends the ride.
-        if self.triangles.iter().any(|&(triangle, attributes)| {
-            accepts(attributes)
-                && height(triangle, point).is_some_and(|z| (z - point[2]).abs() <= 0.01)
-        }) {
+        if self.triangles.iter().any(supports) {
             return None;
         }
-        Some(std::array::from_fn(|axis| {
+        Some(from_fn(|axis| {
             point[axis] + (current[axis] - previous[axis])
         }))
     }
 
-    pub(super) fn update_enemy_sight(&self, world: &mut resonance_events::GameWorld) {
-        let player = world
-            .actors
-            .get(&world.controlled_actor)
-            .map(|a| a.position);
+    pub(super) fn update_enemy_sight(&self, world: &mut GameWorld) {
+        let player = super::player(world).map(|a| a.position);
         let rate = world
             .party
             .as_ref()
@@ -151,24 +182,20 @@ impl WalkMesh {
 
     fn sees_player(
         &self,
-        (owner, position): (u64, [f32; 3]),
+        (owner, position): (u64, Point),
         heading: f32,
         angle: f32,
         range: f32,
-        player: [f32; 3],
+        player: Point,
         rate: u8,
     ) -> bool {
         // Holy bottles suppress detection; dark bottles widen the sight cone.
         if rate == 1 {
             return false;
         }
-        let delta: [f32; 3] = std::array::from_fn(|i| player[i] - position[i]);
-        let distance = delta.iter().map(|v| v * v).sum::<f32>().sqrt();
-        if distance >= range {
-            return false;
-        }
-        let horizontal = delta[0].hypot(delta[1]);
-        if horizontal == 0. {
+        let delta = subtract(player, position);
+        let distance = dot(delta, delta).sqrt();
+        if distance >= range || delta[0].hypot(delta[1]) == 0. {
             return false;
         }
         let heading = heading.to_radians();
@@ -178,282 +205,240 @@ impl WalkMesh {
             return false;
         }
         const EYE_HEIGHT: f32 = 100.;
-        let eye = |mut point: [f32; 3]| {
+        let eye = |mut point: Point| {
             point[2] += EYE_HEIGHT;
             point
         };
         let (start, end) = (eye(position), eye(player));
-        !self.blocked_segment(start, end, CollisionQuery::Enemy, owner)
-            && !self.triangles.iter().any(|(triangle, attributes)| {
-                CollisionQuery::Enemy.accepts(*attributes)
-                    && crosses_triangle(start, end, *triangle)
+        !self.blocked_segment(start, end, Enemy, owner)
+            && !self.triangles.iter().any(|face| {
+                Enemy.accepts(face.attributes) && crosses_triangle(start, end, face.triangle)
             })
     }
 
-    pub(super) fn settle_scenery(&self, world: &mut resonance_events::GameWorld) {
+    pub(super) fn settle_scenery(&self, world: &mut GameWorld) {
         for actor in world.actors.values_mut() {
             if !actor.pushable || actor.motion.is_some() {
                 continue;
             }
             let next = actor.position[2] - BLOCK_FALL_STEP;
             actor.position[2] = self
-                .block_surface(
-                    actor.position,
-                    actor.instance,
-                    BLOCK_FLOOR_REACH,
-                    NO_BLOCK_SUPPORT,
-                )
+                .support(actor)
                 .map_or(next, |floor| next.max(floor.height));
         }
     }
 
-    pub(super) fn block_supported(&self, actor: &resonance_events::Actor) -> bool {
+    pub(super) fn block_supported(&self, actor: &Actor) -> bool {
+        self.support(actor)
+            .is_some_and(|floor| (floor.height - actor.position[2]).abs() < 0.01)
+    }
+
+    fn support(&self, actor: &Actor) -> Option<GroundSurface> {
         self.block_surface(
             actor.position,
             actor.instance,
             BLOCK_FLOOR_REACH,
             NO_BLOCK_SUPPORT,
         )
-        .is_some_and(|floor| (floor.height - actor.position[2]).abs() < 0.01)
     }
 
     fn block_surface(
         &self,
-        point: [f32; 3],
+        point: Point,
         owner: u64,
         drop: f32,
-        excluded_attributes: u32,
+        excluded: u32,
     ) -> Option<GroundSurface> {
-        self.surfaces(point, Some(owner))
-            .filter(|(_, attributes)| attributes & excluded_attributes == 0)
-            .filter_map(|(triangle, attributes)| {
-                let z = height(*triangle, point)?;
-                (z <= point[2] + MAX_STEP_HEIGHT && z >= point[2] - drop).then(|| GroundSurface {
-                    height: z,
-                    attributes: *attributes,
-                    normal: surface_normal(*triangle),
-                })
+        self.surfaces_at(point, Some(owner))
+            .filter(|s| {
+                s.attributes & excluded == 0
+                    && s.height <= point[2] + MAX_STEP_HEIGHT
+                    && s.height >= point[2] - drop
             })
             .max_by(|a, b| a.height.total_cmp(&b.height))
     }
-    pub(super) fn can_move_block(
-        &self,
-        block: &resonance_events::Actor,
-        player: &resonance_events::Actor,
-        delta: [f32; 2],
-    ) -> bool {
-        const FLOOR_REACH: f32 = 60.;
-        [
-            (block, CollisionQuery::Block),
-            (player, CollisionQuery::Player),
-        ]
-        .into_iter()
-        .all(|(actor, query)| {
-            let target = [
-                actor.position[0] + delta[0],
-                actor.position[1] + delta[1],
-                actor.position[2],
-            ];
-            let surface = if actor.instance == block.instance {
-                // Pit surfaces permit entry but do not support a block's weight.
-                self.block_surface(target, block.instance, f32::INFINITY, 0)
-            } else {
-                self.surface_within(target, Some(block.instance), |z, attributes| {
-                    query.accepts(attributes) && (z - target[2]).abs() <= FLOOR_REACH
-                })
-            };
-            let Some(surface) = surface else {
-                return false;
-            };
-            // A forbidden tile cannot be bypassed using a floor beneath it.
-            if !query.accepts(surface.attributes) {
-                return false;
-            }
-            let (low, high) = actor.collision_bounds();
-            let mut center = std::array::from_fn(|i| (low[i] + high[i]) * 0.5);
-            let mut half_size = std::array::from_fn(|i| (high[i] - low[i]) * 0.5);
-            if actor.instance == block.instance {
-                center[2] += (surface.height - target[2]).clamp(0., MAX_STEP_HEIGHT);
-            }
-            // Both bodies must clear a step at their leading edge, before their
-            // centers reach it. Filled pits can sit just above the surrounding floor.
-            center[2] += MAX_STEP_HEIGHT * 0.5;
-            half_size[2] -= MAX_STEP_HEIGHT * 0.5;
-            let end = [center[0] + delta[0], center[1] + delta[1], center[2]];
-            !self.solids.iter().any(|solid| {
-                solid.owner != block.instance
-                    && solid.owner != player.instance
-                    && self.model_contact_enabled(solid.owner, end)
-                    && query.accepts(solid.surface)
-                    && body_contact(
-                        solid
-                            .body_planes
-                            .as_ref()
-                            .unwrap_or(&solid.planes)
-                            .iter()
-                            .copied(),
-                        center,
-                        end,
-                        half_size,
+
+    pub(super) fn can_move_block(&self, block: &Actor, player: &Actor, delta: [f32; 2]) -> bool {
+        [(block, Block), (player, Player)]
+            .into_iter()
+            .all(|(actor, query)| {
+                let [x, y, z] = actor.position;
+                let target = [x + delta[0], y + delta[1], z];
+                let surface = if actor.instance == block.instance {
+                    // Pit surfaces permit entry but do not support a block's weight.
+                    self.block_surface(target, block.instance, f32::INFINITY, 0)
+                } else {
+                    self.floor(
+                        target,
+                        Some(block.instance),
+                        Nearest(query),
+                        Within(BLOCK_FLOOR_REACH),
                     )
+                };
+                let Some(surface) = surface else {
+                    return false;
+                };
+                // A forbidden tile cannot be bypassed using a floor beneath it.
+                if !query.accepts(surface.attributes) {
+                    return false;
+                }
+                let (low, high) = actor.collision_bounds();
+                let mut center = from_fn(|i| (low[i] + high[i]) * 0.5);
+                let mut half_size = from_fn(|i| (high[i] - low[i]) * 0.5);
+                if actor.instance == block.instance {
+                    center[2] += (surface.height - target[2]).clamp(0., MAX_STEP_HEIGHT);
+                }
+                // Both bodies must clear a step at their leading edge, before their
+                // centers reach it. Filled pits can sit just above the surrounding floor.
+                center[2] += MAX_STEP_HEIGHT * 0.5;
+                half_size[2] -= MAX_STEP_HEIGHT * 0.5;
+                let end = [center[0] + delta[0], center[1] + delta[1], center[2]];
+                !self.obstacles(end, query, block.instance).any(|s| {
+                    let planes = s.body_planes.as_ref().unwrap_or(&s.planes);
+                    s.owner != player.instance
+                        && body_contact(planes.iter().copied(), center, end, half_size)
+                })
             })
+    }
+
+    fn model_contact_enabled(&self, owner: u64, point: Point) -> bool {
+        self.distance_culled_models
+            .get(&owner)
+            .is_none_or(|&origin| separation_squared(origin, point) <= 800_f32.powi(2))
+    }
+
+    fn obstacles(
+        &self,
+        point: Point,
+        query: CollisionQuery,
+        owner: u64,
+    ) -> impl Iterator<Item = &Solid> {
+        self.solids.iter().filter(move |s| {
+            s.owner != owner
+                && self.model_contact_enabled(s.owner, point)
+                && query.accepts(s.surface)
         })
     }
 
-    fn model_contact_enabled(&self, owner: u64, point: [f32; 3]) -> bool {
-        self.distance_culled_models
-            .get(&owner)
-            .is_none_or(|origin| {
-                (0..3)
-                    .map(|axis| (point[axis] - origin[axis]).powi(2))
-                    .sum::<f32>()
-                    <= 800_f32.powi(2)
-            })
+    fn models(
+        &self,
+        point: Point,
+        excluding: Option<u64>,
+    ) -> impl Iterator<Item = &(u64, Point, Surface)> {
+        self.model_floors.iter().filter(move |(owner, _, _)| {
+            Some(*owner) != excluding && self.model_contact_enabled(*owner, point)
+        })
     }
 
-    fn surfaces(&self, point: [f32; 3], excluding: Option<u64>) -> impl Iterator<Item = &Surface> {
-        self.model_floors
-            .iter()
-            .filter(move |(owner, _, (triangle, _))| {
-                Some(*owner) != excluding
-                    && self.model_contact_enabled(*owner, point)
-                    && surface_normal(*triangle)[2] > 0.
-            })
-            .map(|(_, _, surface)| surface)
+    fn surfaces(&self, point: Point, excluding: Option<u64>) -> impl Iterator<Item = &Surface> {
+        self.models(point, excluding)
+            .map(|(_, _, face)| face)
             .chain(self.triangles.iter())
     }
+
     /// Snapshot live model floors without copying the map. Hidden scenery also
     /// carries floors; native property 48 only masks projectile contact.
-    pub(super) fn with_world_actors(&self, world: &resonance_events::GameWorld) -> Self {
-        let mut model_floors = Vec::new();
-        let mut solids = Vec::new();
-        let mut distance_culled_models = std::collections::BTreeMap::new();
+    pub(super) fn with_world_actors(&self, world: &GameWorld) -> Self {
+        let mut mesh = Self {
+            triangles: self.triangles.clone(),
+            ..Default::default()
+        };
         for actor in world.actors.values() {
-            if let Some(mesh) = actor.model_collision.as_ref() {
-                if world.model_contact_distance_cull != 0 && actor.attachment.is_none() {
-                    distance_culled_models.insert(actor.instance, actor.position);
+            let Some(model) = &actor.model_collision else {
+                continue;
+            };
+            let owner = actor.instance;
+            if world.model_contact_distance_cull != 0 && actor.attachment.is_none() {
+                mesh.distance_culled_models.insert(owner, actor.position);
+            }
+            let planes = |g| actor.collision_triangles(g).map(Plane::triangle).collect();
+            for group in &model.solids {
+                // Solid meshes already include walking clearance. When the floor
+                // mesh describes a closed body, sweep against its physical faces.
+                // This applies to fixed barriers as well as movable blocks.
+                let body_planes = match model.floors.as_slice() {
+                    [floor] if model.solids.len() == 1 && closed_volume(floor) => {
+                        Some(planes(floor))
+                    }
+                    _ => actor
+                        .block_mesh_bounds()
+                        .map(|(low, high)| Plane::bounds(low, high).to_vec()),
+                };
+                mesh.solids.push(Solid {
+                    owner,
+                    surface: group.surface,
+                    planes: planes(group),
+                    body_planes,
+                });
+            }
+            let origin = actor.collision_point([0.; 3]);
+            for group in &model.floors {
+                for triangle in actor.collision_triangles(group) {
+                    let floor = Surface::new(triangle, group.surface);
+                    if floor.normal[2] > 0. {
+                        mesh.model_floors.push((owner, origin, floor));
+                    }
                 }
-                for group in &mesh.solids {
-                    let planes = actor
-                        .collision_triangles(group)
-                        .map(Plane::triangle)
-                        .collect();
-                    // Solid meshes already include walking clearance. When the floor
-                    // mesh describes a closed body, sweep against its physical faces.
-                    // This applies to fixed barriers as well as movable blocks.
-                    let body_planes = (mesh.solids.len() == 1 && mesh.floors.len() == 1)
-                        .then(|| &mesh.floors[0])
-                        .filter(|group| closed_volume(group))
-                        .map(|group| {
-                            actor
-                                .collision_triangles(group)
-                                .map(Plane::triangle)
-                                .collect()
-                        })
-                        .or_else(|| {
-                            actor
-                                .block_mesh_bounds()
-                                .map(|(low, high)| Plane::bounds(low, high).to_vec())
-                        });
-                    solids.push(Solid {
-                        owner: actor.instance,
-                        surface: group.surface,
-                        planes,
-                        body_planes,
-                    });
-                }
-                let origin = actor.collision_point([0.; 3]);
-                model_floors.extend(
-                    mesh.floors
-                        .iter()
-                        .flat_map(|group| {
-                            actor
-                                .collision_triangles(group)
-                                .map(|triangle| (triangle, group.surface))
-                        })
-                        .map(|surface| (actor.instance, origin, surface)),
-                );
             }
         }
-        Self {
-            triangles: self.triangles.clone(),
-            model_floors,
-            solids,
-            distance_culled_models,
-        }
+        mesh
     }
+
     pub fn new(groups: &[CollisionGroup]) -> Result<Self> {
         ensure!(!groups.is_empty(), "field has no walkable surface");
         let mut triangles = Vec::new();
         for group in groups {
             group.validate()?;
-            triangles.extend(
-                group
-                    .triangles
-                    .iter()
-                    .map(|t| (t.map(|i| group.vertices[usize::from(i)]), group.surface)),
-            );
+            for indices in &group.triangles {
+                let face = indices.map(|i| group.vertices[usize::from(i)]);
+                triangles.push(Surface::new(face, group.surface));
+            }
         }
         Ok(Self {
             triangles: triangles.into(),
-            model_floors: Vec::new(),
-            solids: Vec::new(),
-            distance_culled_models: Default::default(),
+            ..Default::default()
         })
     }
+
     /// Keep an entrance on its floor, or use the nearest valid triangle when an
     /// unfinished setup script never placed the player.
-    pub fn exploration_start(&self, point: [f32; 3]) -> Option<[f32; 3]> {
+    pub fn exploration_start(&self, point: Point) -> Option<Point> {
         if let Some(z) = self.height(point, f32::MAX) {
             return Some([point[0], point[1], z]);
         }
         self.surfaces(point, None)
-            .filter(|(_, attributes)| CollisionQuery::Player.accepts(*attributes))
-            .filter_map(|(vertices, _)| {
-                let center =
-                    std::array::from_fn(|axis| vertices.iter().map(|p| p[axis]).sum::<f32>() / 3.);
-                height(*vertices, center).map(|z| [center[0], center[1], z])
+            .filter(|f| Player.accepts(f.attributes))
+            .filter_map(|f| {
+                let center = from_fn(|axis| f.triangle.iter().map(|p| p[axis]).sum::<f32>() / 3.);
+                height(f.triangle, center).map(|z| [center[0], center[1], z])
             })
-            .min_by(|a, b| {
-                let distance = |p: &[f32; 3]| {
-                    p.iter()
-                        .zip(point)
-                        .map(|(a, b)| (a - b).powi(2))
-                        .sum::<f32>()
-                };
-                distance(a).total_cmp(&distance(b))
-            })
+            .min_by(|&a, &b| separation_squared(a, point).total_cmp(&separation_squared(b, point)))
     }
     /// Select the closest reachable floor, including ramps and raised platforms.
-    pub fn height(&self, point: [f32; 3], max_step: f32) -> Option<f32> {
-        self.surface_within(point, None, |z, attributes| {
-            CollisionQuery::Player.accepts(attributes) && (z - point[2]).abs() <= max_step
-        })
-        .map(|surface| surface.height)
+    pub fn height(&self, point: Point, max_step: f32) -> Option<f32> {
+        self.floor(point, None, Nearest(Player), Within(max_step))
+            .map(|s| s.height)
     }
     /// Ground reachable by a normal walking step, including raised platforms.
-    pub fn ground_surface(&self, point: [f32; 3]) -> Option<GroundSurface> {
+    pub fn ground_surface(&self, point: Point) -> Option<GroundSurface> {
         self.surface(point, MAX_STEP_HEIGHT)
     }
     /// Regional lighting and material apply within reach of their authored plane.
-    pub(super) fn region_attributes(&self, point: [f32; 3]) -> u32 {
+    pub(super) fn region_attributes(&self, point: Point) -> u32 {
         const REACH: f32 = 60.;
         self.triangles
             .iter()
-            .filter_map(|&(triangle, attributes)| {
+            .filter_map(|face| {
                 // Regions have an authored boundary and only cover their upward-facing side.
-                let inside = (0..3).all(|i| {
-                    let a = triangle[i];
-                    let b = triangle[(i + 1) % 3];
+                let normal = face.normal;
+                let attributes = face.attributes;
+                let inside = edges(face.triangle).into_iter().all(|(a, b)| {
                     (b[0] - a[0]) * (point[1] - a[1]) >= (b[1] - a[1]) * (point[0] - a[0])
                 });
                 if !inside {
                     return None;
                 }
-                let normal = surface_normal(triangle);
-                let distance: f32 = (0..3)
-                    .map(|i| (triangle[0][i] - point[i]) * normal[i])
-                    .sum();
+                let distance = dot(subtract(face.triangle[0], point), normal);
                 // The vertical component of the displacement onto the region plane sets its reach.
                 let dz = distance * normal[2];
                 (normal[2] > 0. && dz.abs() <= REACH).then_some((dz, attributes))
@@ -462,136 +447,79 @@ impl WalkMesh {
             .map_or(0, |(_, attributes)| attributes)
     }
     /// Place a horizontal destination on the closest reachable floor.
-    pub fn resolve_motion(&self, proposed: [f32; 3]) -> Option<[f32; 3]> {
-        let surface =
-            self.walking_surface(proposed, |z| (z - proposed[2]).abs() <= MAX_STEP_HEIGHT)?;
+    pub fn resolve_motion(&self, proposed: Point) -> Option<Point> {
+        let surface = self.floor(proposed, None, Walk, Within(MAX_STEP_HEIGHT))?;
         Some([proposed[0], proposed[1], surface.height])
     }
     /// Ground actor movement along the slope, including horizontal correction.
-    pub fn resolve_actor_motion(&self, proposed: [f32; 3]) -> Option<[f32; 3]> {
-        let surface =
-            self.walking_surface(proposed, |z| (z - proposed[2]).abs() <= MAX_STEP_HEIGHT)?;
+    pub fn resolve_actor_motion(&self, proposed: Point) -> Option<Point> {
+        let surface = self.floor(proposed, None, Walk, Within(MAX_STEP_HEIGHT))?;
         let distance = (proposed[2] - surface.height) * surface.normal[2];
-        Some(std::array::from_fn(|axis| {
+        Some(from_fn(|axis| {
             proposed[axis] - distance * surface.normal[axis]
         }))
     }
     /// An authored landing can end just outside the floor while the feet overlap it.
-    pub(super) fn landing_near(&self, point: [f32; 3], radius: f32) -> Option<[f32; 3]> {
-        let mut nearest = None;
-        for (triangle, attributes) in self.surfaces(point, None) {
-            if !CollisionQuery::Player.accepts(*attributes) {
-                continue;
-            }
-            for edge in 0..3 {
-                let (a, b) = (triangle[edge], triangle[(edge + 1) % 3]);
-                let delta: [f32; 3] = std::array::from_fn(|i| b[i] - a[i]);
-                let length = delta[0] * delta[0] + delta[1] * delta[1];
-                if length == 0. {
-                    continue;
-                }
-                let t = (((point[0] - a[0]) * delta[0] + (point[1] - a[1]) * delta[1]) / length)
-                    .clamp(0., 1.);
-                let candidate: [f32; 3] = std::array::from_fn(|i| a[i] + t * delta[i]);
-                let distance = (candidate[0] - point[0]).hypot(candidate[1] - point[1]);
-                if distance <= radius
-                    && (candidate[2] - point[2]).abs() <= MAX_STEP_HEIGHT
-                    && nearest.is_none_or(|(best, _)| distance < best)
-                {
-                    nearest = Some((distance, candidate));
-                }
-            }
-        }
-        nearest.map(|(_, point)| point)
+    pub(super) fn landing_near(&self, point: Point, radius: f32) -> Option<Point> {
+        self.surfaces(point, None)
+            .filter(|face| Player.accepts(face.attributes))
+            .flat_map(|face| face.edges(point))
+            .filter_map(|p| {
+                let distance = (p[0] - point[0]).hypot(p[1] - point[1]);
+                (distance <= radius && (p[2] - point[2]).abs() <= MAX_STEP_HEIGHT)
+                    .then_some((distance, p))
+            })
+            .min_by(|a, b| a.0.total_cmp(&b.0))
+            .map(|(_, p)| p)
     }
-    pub(super) fn blocked(&self, point: [f32; 3], query: CollisionQuery, owner: u64) -> bool {
+    pub(super) fn blocked(&self, point: Point, query: CollisionQuery, owner: u64) -> bool {
         self.blocked_segment(point, point, query, owner)
     }
-    fn blocked_segment(
-        &self,
-        start: [f32; 3],
-        end: [f32; 3],
-        query: CollisionQuery,
-        owner: u64,
-    ) -> bool {
-        self.solids.iter().any(|solid| {
-            solid.owner != owner
-                && self.model_contact_enabled(solid.owner, end)
-                && query.accepts(solid.surface)
-                && segment_contact(solid.planes.iter().copied(), start, end).is_some()
-        })
+    fn blocked_segment(&self, start: Point, end: Point, query: CollisionQuery, owner: u64) -> bool {
+        self.obstacles(end, query, owner)
+            .any(|s| segment_contact(s.planes.iter().copied(), start, end).is_some())
     }
 
-    fn enemy_surface(&self, point: [f32; 3], reach: f32) -> Option<GroundSurface> {
-        self.surface_within(point, None, |z, attributes| {
-            (z - point[2]).abs() <= reach && CollisionQuery::Enemy.accepts(attributes)
-        })
+    pub(super) fn enemy_floor_ahead(&self, point: Point) -> bool {
+        self.floor(point, None, Nearest(Enemy), Within(60.))
+            .is_some()
     }
 
-    pub(super) fn enemy_floor_ahead(&self, point: [f32; 3]) -> bool {
-        self.enemy_surface(point, 60.).is_some()
-    }
-
-    /// Use the same collision filters and overlapping-floor priority as actor movement.
-    pub(super) fn contact_surface(&self, actor: &resonance_events::Actor) -> Option<GroundSurface> {
-        let point = actor.position;
-        let query = if actor.enemy.is_some() {
-            CollisionQuery::Enemy
+    /// Footsteps use their actor's movement mask and overlapping-floor priority.
+    pub(super) fn contact_surface(&self, actor: &Actor) -> Option<GroundSurface> {
+        let priority = if actor.enemy.is_some() {
+            Nearest(Enemy)
         } else {
-            CollisionQuery::Player
+            Walk
         };
-        let touches = |z: f32| (z - point[2]).abs() <= 0.01;
-        let direct = self
-            .surfaces_at(point, None)
-            .filter(|s| query.accepts(s.attributes) && touches(s.height));
-        let surface = if actor.enemy.is_some() {
-            direct.min_by(|a, b| {
-                (a.height - point[2])
-                    .abs()
-                    .total_cmp(&(b.height - point[2]).abs())
-            })
-        } else {
-            direct.max_by(|a, b| a.height.total_cmp(&b.height))
-        };
-        surface.or_else(|| {
-            // A seam can join two different edge heights. Its interpolated height is the contact.
-            self.seam_surface(point, None, |z, attributes| {
-                query.accepts(attributes) && (z - point[2]).abs() <= MAX_STEP_HEIGHT
-            })
-            .filter(|s| touches(s.height))
-        })
+        self.floor(actor.position, None, priority, Touch)
     }
 
-    pub(super) fn resolve_enemy(&self, proposed: [f32; 3], owner: u64) -> Option<[f32; 3]> {
+    pub(super) fn resolve_enemy(&self, proposed: Point, owner: u64) -> Option<Point> {
         const BODY_PROBE_HEIGHT: f32 = 45.;
         if self.blocked(
             [proposed[0], proposed[1], proposed[2] + BODY_PROBE_HEIGHT],
-            CollisionQuery::Enemy,
+            Enemy,
             owner,
         ) {
             return None;
         }
-        let surface = self.enemy_surface(proposed, MAX_STEP_HEIGHT)?;
+        let surface = self.floor(proposed, None, Nearest(Enemy), Within(MAX_STEP_HEIGHT))?;
         Some([proposed[0], proposed[1], surface.height])
     }
     pub(super) fn resolve_player(
         &self,
-        start: [f32; 3],
-        proposed: [f32; 3],
+        start: Point,
+        proposed: Point,
         fall: &mut PlayerFall,
         event_paused: bool,
-    ) -> Option<[f32; 3]> {
+    ) -> Option<Point> {
         const ACCELERATION: f32 = 9.;
-        const FLOOR_REACH: f32 = 60.;
-        let surface = match fall {
-            PlayerFall::Supported => {
-                self.walking_surface(proposed, |z| (z - proposed[2]).abs() <= FLOOR_REACH)
-            }
-            PlayerFall::Falling { .. } => self.walking_surface(proposed, |z| {
-                (0. ..=FLOOR_REACH).contains(&(z - proposed[2]))
-            }),
+        let reach = match fall {
+            PlayerFall::Supported => Within(60.),
+            PlayerFall::Falling { .. } => Landing,
         };
-        if let Some(surface) = surface {
+        if let Some(surface) = self.floor(proposed, None, Walk, reach) {
             *fall = PlayerFall::Supported;
             return Some([proposed[0], proposed[1], surface.height]);
         }
@@ -605,10 +533,7 @@ impl WalkMesh {
             start[1],
             proposed[2] - ACCELERATION * updates as f32,
         ];
-        if self
-            .walking_surface(position, |z| z <= position[2])
-            .is_some()
-        {
+        if self.floor(position, None, Walk, Below).is_some() {
             *fall = if event_paused {
                 PlayerFall::Supported
             } else {
@@ -620,81 +545,74 @@ impl WalkMesh {
             None
         }
     }
-    pub fn surface(&self, point: [f32; 3], max_step: f32) -> Option<GroundSurface> {
-        self.surface_within(point, None, |z, _| (z - point[2]).abs() <= max_step)
+    pub fn surface(&self, point: Point, max_step: f32) -> Option<GroundSurface> {
+        self.floor(point, None, Nearest(All), Within(max_step))
     }
-    pub fn surface_below(&self, point: [f32; 3]) -> Option<GroundSurface> {
-        self.surface_within(point, None, |z, _| z <= point[2])
-    }
-    fn walking_surface(
-        &self,
-        point: [f32; 3],
-        accepts: impl Fn(f32) -> bool,
-    ) -> Option<GroundSurface> {
-        // A ramp can overlap the floor beneath it. Step onto the highest
-        // reachable surface rather than staying on that lower floor.
-        self.surfaces_at(point, None)
-            .filter(|surface| {
-                CollisionQuery::Player.accepts(surface.attributes) && accepts(surface.height)
-            })
-            .max_by(|a, b| a.height.total_cmp(&b.height))
-            .or_else(|| {
-                self.seam_surface(point, None, |z, attributes| {
-                    CollisionQuery::Player.accepts(attributes) && accepts(z)
-                })
-            })
-    }
-    fn surface_within(
-        &self,
-        point: [f32; 3],
-        excluding: Option<u64>,
-        accepts: impl Fn(f32, u32) -> bool,
-    ) -> Option<GroundSurface> {
-        self.surfaces_at(point, excluding)
-            .filter(|surface| accepts(surface.height, surface.attributes))
-            .min_by(|a, b| {
-                (a.height - point[2])
-                    .abs()
-                    .total_cmp(&(b.height - point[2]).abs())
-            })
-            .or_else(|| self.seam_surface(point, excluding, accepts))
+    pub fn surface_below(&self, point: Point) -> Option<GroundSurface> {
+        self.floor(point, None, Nearest(All), Below)
     }
 
-    fn seam_surface(
+    fn floor(
         &self,
-        point: [f32; 3],
+        point: Point,
         excluding: Option<u64>,
-        accepts: impl Fn(f32, u32) -> bool,
+        mode: Floor,
+        reach: Reach,
     ) -> Option<GroundSurface> {
-        // An authored floor that rejected this query is not a crack to fill.
-        if self
-            .surfaces_at(point, excluding)
-            .any(|surface| (surface.height - point[2]).abs() <= MAX_STEP_HEIGHT)
-        {
-            return None;
-        }
-        let distance_squared =
-            |a: [f32; 3], b: [f32; 3]| (a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2);
-        let edge = |&(triangle, attributes): &Surface| {
-            // Degenerate and vertical triangles cannot provide floor support.
-            barycentric(triangle, triangle[0])?;
-            let normal = surface_normal(triangle);
-            let nearest = (0..3)
-                .filter_map(|i| closest_edge_point(triangle[i], triangle[(i + 1) % 3], point))
-                .min_by(|a, b| {
-                    distance_squared(*a, point).total_cmp(&distance_squared(*b, point))
-                })?;
-            (distance_squared(nearest, point) <= MOVEMENT_SUBSTEP.powi(2)
-                && accepts(nearest[2], attributes))
-            .then_some((nearest, attributes, normal.map(|v| v * normal[2].signum())))
+        let query = match mode {
+            Walk => Player,
+            Nearest(q) => q,
         };
-        let (a, attributes, normal) = self
+        let distance = |height: f32| (height - point[2]).abs();
+        let accepts = |z: f32| match reach {
+            Within(radius) => distance(z) <= radius,
+            Touch => distance(z) <= 0.01,
+            Below => z <= point[2],
+            Landing => (0. ..=60.).contains(&(z - point[2])),
+        };
+        let mut covered = false;
+        let surfaces = self.surfaces_at(point, excluding).filter(|s| {
+            covered |= distance(s.height) <= MAX_STEP_HEIGHT;
+            query.accepts(s.attributes) && accepts(s.height)
+        });
+        let direct = match mode {
+            Walk => surfaces.max_by(|a, b| a.height.total_cmp(&b.height)),
+            Nearest(_) => surfaces.min_by(|a, b| distance(a.height).total_cmp(&distance(b.height))),
+        };
+        // A rejected authored surface isn't a crack to fill.
+        if direct.is_some() || covered {
+            return direct;
+        }
+
+        // A seam can join two different edge heights. Only its interpolated
+        // height must touch the feet, not both sides of the step.
+        let touch = matches!(reach, Touch);
+        let edge_height = |z| {
+            if touch {
+                distance(z) <= MAX_STEP_HEIGHT
+            } else {
+                accepts(z)
+            }
+        };
+        let distance_squared = |a: Point, b: Point| (a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2);
+        let edge = |face: &Surface| {
+            // Degenerate and vertical triangles cannot provide floor support.
+            barycentric(face.triangle, face.triangle[0])?;
+            let nearest = face.edges(point).min_by(|a, b| {
+                distance_squared(*a, point).total_cmp(&distance_squared(*b, point))
+            })?;
+            (distance_squared(nearest, point) <= MOVEMENT_SUBSTEP.powi(2)
+                && query.accepts(face.attributes)
+                && edge_height(nearest[2]))
+            .then_some((nearest, face.sample(nearest[2])))
+        };
+        let (a, surface) = self
             .surfaces(point, excluding)
             .filter_map(edge)
             .min_by(|a, b| distance_squared(a.0, point).total_cmp(&distance_squared(b.0, point)))?;
         self.surfaces(point, excluding)
             .filter_map(edge)
-            .find_map(|(b, _, _)| {
+            .find_map(|(b, _)| {
                 let width = distance_squared(a, b);
                 if width == 0.
                     || width > MOVEMENT_SUBSTEP.powi(2)
@@ -709,44 +627,34 @@ impl WalkMesh {
                 if !(0. ..=1.).contains(&along) {
                     return None;
                 }
-                let joined = std::array::from_fn(|i| a[i] + (b[i] - a[i]) * along);
+                let joined = from_fn(|i| a[i] + (b[i] - a[i]) * along);
                 (distance_squared(joined, point) <= FLOOR_EDGE_TOLERANCE.powi(2)).then_some(
                     GroundSurface {
                         height: joined[2],
-                        attributes,
-                        normal,
+                        ..surface
                     },
                 )
             })
+            .filter(|s| !touch || accepts(s.height))
     }
 
     fn surfaces_at(
         &self,
-        point: [f32; 3],
+        point: Point,
         excluding: Option<u64>,
     ) -> impl Iterator<Item = GroundSurface> + '_ {
         self.surfaces(point, excluding)
-            .filter_map(move |(triangle, attributes)| {
-                height(*triangle, point).map(|z| (z, triangle, *attributes))
-            })
-            .map(|(height, [a, b, c], attributes)| {
-                let normal = surface_normal([*a, *b, *c]);
-                GroundSurface {
-                    height,
-                    attributes,
-                    normal: normal.map(|v| v * normal[2].signum()),
-                }
-            })
+            .filter_map(move |face| height(face.triangle, point).map(|z| face.sample(z)))
     }
     /// Check floor clearance in each intended direction, allowing the other
     /// axis to slide when one reaches an edge. `blocked` supplies actor collision.
     pub fn move_by(
         &self,
-        start: [f32; 3],
+        start: Point,
         delta: [f32; 2],
         radius: f32,
-        blocked: impl Fn([f32; 3]) -> bool,
-    ) -> [f32; 3] {
+        blocked: impl Fn(Point) -> bool,
+    ) -> Point {
         if !delta.iter().all(|v| v.is_finite()) {
             return start;
         }
@@ -754,26 +662,24 @@ impl WalkMesh {
         let steps = (distance / MOVEMENT_SUBSTEP).ceil().clamp(1., 64.) as u32;
         let delta = delta.map(|v| v / steps as f32);
         let mut point = start;
-        let fit = |p: [f32; 3]| {
+        let fit = |p: Point| {
             let p = self.resolve_motion(p)?;
             (!blocked(p)).then_some(p)
         };
         for _ in 0..steps {
-            let delta: [f32; 2] = std::array::from_fn(|axis| {
+            let delta: [f32; 2] = from_fn(|axis| {
                 if delta[axis] == 0. {
                     return 0.;
                 }
                 // Follow the floor through the clearance probe. Comparing a
                 // whole body radius against one 32-unit step rejects continuous
                 // steep stairs, even though each actual walking step is valid.
-                let probe_steps = (radius / MOVEMENT_SUBSTEP).ceil().max(1.) as u32;
-                let mut probe = Some(point);
-                for _ in 0..probe_steps {
-                    probe = probe.and_then(|mut p| {
-                        p[axis] += radius.copysign(delta[axis]) / probe_steps as f32;
-                        self.resolve_motion(p)
-                    });
-                }
+                let count = (radius / MOVEMENT_SUBSTEP).ceil().max(1.) as u32;
+                let stride = radius.copysign(delta[axis]) / count as f32;
+                let probe = (0..count).try_fold(point, |mut p, _| {
+                    p[axis] += stride;
+                    self.resolve_motion(p)
+                });
                 if probe.is_some() { delta[axis] } else { 0. }
             });
             if let Some(next) = fit([point[0] + delta[0], point[1] + delta[1], point[2]]) {
@@ -791,71 +697,69 @@ impl WalkMesh {
     }
 }
 
+fn edges<T: Copy>([a, b, c]: [T; 3]) -> [(T, T); 3] {
+    [(a, b), (b, c), (c, a)]
+}
 fn closed_volume(group: &CollisionGroup) -> bool {
     !group.triangles.is_empty()
-        && group.triangles.iter().all(|&[a, b, c]| {
-            [(a, b), (b, c), (c, a)].into_iter().all(|(from, to)| {
-                group
-                    .triangles
-                    .iter()
-                    .any(|&[x, y, z]| [(x, y), (y, z), (z, x)].contains(&(to, from)))
-            })
-        })
+        && group
+            .triangles
+            .iter()
+            .copied()
+            .flat_map(edges)
+            .all(|(a, b)| group.triangles.iter().any(|&t| edges(t).contains(&(b, a))))
 }
-fn surface_normal([a, b, c]: [[f32; 3]; 3]) -> [f32; 3] {
-    let u: [f32; 3] = std::array::from_fn(|i| b[i] - a[i]);
-    let v: [f32; 3] = std::array::from_fn(|i| c[i] - a[i]);
-    let cross = [
+fn subtract(a: Point, b: Point) -> Point {
+    from_fn(|i| a[i] - b[i])
+}
+fn dot(a: Point, b: Point) -> f32 {
+    (0..3).map(|i| a[i] * b[i]).sum()
+}
+fn cross([a, b, c]: Triangle) -> Point {
+    let (u, v) = (subtract(b, a), subtract(c, a));
+    [
         u[1] * v[2] - u[2] * v[1],
         u[2] * v[0] - u[0] * v[2],
         u[0] * v[1] - u[1] * v[0],
-    ];
-    let length = cross.iter().map(|v| v * v).sum::<f32>().sqrt();
-    cross.map(|v| v / length)
+    ]
 }
+fn surface_normal(triangle: Triangle) -> Point {
+    let normal = cross(triangle);
+    let length = dot(normal, normal).sqrt();
+    normal.map(|v| v / length)
+}
+
 // Segment/triangle intersection also handles vertical walls in the field mesh.
-fn crosses_triangle(start: [f32; 3], end: [f32; 3], triangle: [[f32; 3]; 3]) -> bool {
+fn crosses_triangle(start: Point, end: Point, triangle: Triangle) -> bool {
     let normal = surface_normal(triangle);
-    let side = |point: [f32; 3]| {
-        (0..3)
-            .map(|i| (point[i] - triangle[0][i]) * normal[i])
-            .sum::<f32>()
-    };
+    let side = |point| dot(subtract(point, triangle[0]), normal);
     let (from, to) = (side(start), side(end));
     if from * to >= 0. {
         return false;
     }
     let t = from / (from - to);
-    let point: [f32; 3] = std::array::from_fn(|i| start[i] + (end[i] - start[i]) * t);
-    (0..3).all(|edge| {
-        let (a, b) = (triangle[edge], triangle[(edge + 1) % 3]);
-        let u: [f32; 3] = std::array::from_fn(|i| b[i] - a[i]);
-        let v: [f32; 3] = std::array::from_fn(|i| point[i] - a[i]);
-        let cross = [
-            u[1] * v[2] - u[2] * v[1],
-            u[2] * v[0] - u[0] * v[2],
-            u[0] * v[1] - u[1] * v[0],
-        ];
-        (0..3).map(|i| cross[i] * normal[i]).sum::<f32>() >= 0.
-    })
+    let point = from_fn(|i| start[i] + (end[i] - start[i]) * t);
+    edges(triangle)
+        .into_iter()
+        .all(|(a, b)| dot(cross([a, b, point]), normal) >= 0.)
 }
 
-fn height(triangle: [[f32; 3]; 3], p: [f32; 3]) -> Option<f32> {
+fn height(triangle: [Point; 3], p: Point) -> Option<f32> {
     let [a, b, c] = triangle;
     let [u, v] = barycentric(triangle, p)?;
     Some(a[2] + u * (b[2] - a[2]) + v * (c[2] - a[2]))
 }
-fn closest_edge_point(a: [f32; 3], b: [f32; 3], point: [f32; 3]) -> Option<[f32; 3]> {
-    let delta: [f32; 3] = std::array::from_fn(|i| b[i] - a[i]);
+fn closest_edge_point(a: Point, b: Point, point: Point) -> Option<Point> {
+    let delta = subtract(b, a);
     let length_squared = delta[0] * delta[0] + delta[1] * delta[1];
     if length_squared == 0. {
         return None;
     }
     let t = (((point[0] - a[0]) * delta[0] + (point[1] - a[1]) * delta[1]) / length_squared)
         .clamp(0., 1.);
-    Some(std::array::from_fn(|i| a[i] + delta[i] * t))
+    Some(from_fn(|i| a[i] + delta[i] * t))
 }
-fn barycentric([a, b, c]: [[f32; 3]; 3], p: [f32; 3]) -> Option<[f32; 2]> {
+fn barycentric([a, b, c]: [Point; 3], p: Point) -> Option<[f32; 2]> {
     let cross = |a: [f32; 2], b: [f32; 2]| a[0] * b[1] - a[1] * b[0];
     let ab = [b[0] - a[0], b[1] - a[1]];
     let ac = [c[0] - a[0], c[1] - a[1]];
@@ -869,7 +773,7 @@ fn barycentric([a, b, c]: [[f32; 3]; 3], p: [f32; 3]) -> Option<[f32; 2]> {
     if u >= 0. && v >= 0. && u + v <= 1. {
         return Some([u, v]);
     }
-    let near_edge = [(a, b), (b, c), (c, a)].into_iter().any(|(a, b)| {
+    let near_edge = edges([a, b, c]).into_iter().any(|(a, b)| {
         let edge = [b[0] - a[0], b[1] - a[1]];
         let point = [p[0] - a[0], p[1] - a[1]];
         let length_squared = edge[0] * edge[0] + edge[1] * edge[1];

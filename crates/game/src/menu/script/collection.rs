@@ -5,13 +5,15 @@ use symphonia_constants::InventoryTab;
 
 pub(super) type Cache = BTreeMap<usize, Vec<u16>>;
 
-fn tab_index(menu: &Menu, tab: i32) -> Result<usize, String> {
-    if menu.resources.is_none() || menu.checkpoint.is_none() {
-        return Err("collection requires party and item data".into());
-    }
-    if tab as usize >= InventoryTab::ALL.len() - 1 {
-        return Err("invalid collection tab".into());
-    }
+fn tab_index(menu: &Menu, tab: i32) -> Reply<usize> {
+    reject!(
+        menu.resources.is_none() || menu.checkpoint.is_none(),
+        "collection requires party and item data"
+    );
+    reject!(
+        tab as usize >= InventoryTab::ALL.len() - 1,
+        "invalid collection tab"
+    );
     Ok(tab as usize)
 }
 
@@ -27,7 +29,7 @@ menu_reads! {
         let tab = tab_index(menu, category)?;
         let items = cache.collection.entry(tab).or_insert_with(|| menu.collection_items(tab).0);
         let id = *items.get(row).ok_or("invalid collection index")?;
-        let data = &menu.resources.as_ref().unwrap().data;
+        let data = menu.data();
         let item = data.item_ui_key(id).ok_or("invalid collection item")?;
         let recent = menu.party().recent_items.contains(item);
     } -> Item {

@@ -25,6 +25,21 @@ pub enum WeaponPlayback {
     },
 }
 
+impl WeaponPlayback {
+    fn mapped(self) -> bool {
+        matches!(self, Self::Owner { .. } | Self::Body { .. })
+    }
+
+    fn initial(self) -> Option<Playback> {
+        match self {
+            Self::Rigid => None,
+            Self::Local(play)
+            | Self::Owner { initial: play, .. }
+            | Self::Body { initial: play, .. } => Some(play),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct WeaponLayerDefinition {
     pub resource: ResourceId,
@@ -76,10 +91,19 @@ impl WeaponDefinition {
         layers: Vec<WeaponLayerDefinition>,
         links: Vec<[u16; 2]>,
     ) -> Result<Self> {
+        Self::build(Some(slot), Some(attachment), layers, links)
+    }
+
+    fn build(
+        slot: Option<WeaponSlot>,
+        attachment: Option<u16>,
+        layers: Vec<WeaponLayerDefinition>,
+        links: Vec<[u16; 2]>,
+    ) -> Result<Self> {
         let definition = Self {
-            slot: Some(slot),
+            slot,
             initially_visible: true,
-            attachment: Some(attachment),
+            attachment,
             effect_interval: None,
             layers,
             links,
@@ -97,10 +121,8 @@ impl WeaponDefinition {
     }
 
     pub fn has_carried_motion(&self, clip: u16) -> bool {
-        !matches!(
-            self.layers[0].playback,
-            WeaponPlayback::Owner { .. } | WeaponPlayback::Body { .. }
-        ) && self.layers[0].motions.contains_key(&clip)
+        let layer = &self.layers[0];
+        !layer.playback.mapped() && layer.motions.contains_key(&clip)
     }
 
     pub(crate) fn is_body(&self) -> bool {
@@ -122,16 +144,7 @@ impl WeaponDefinition {
                 .all(|layer| matches!(layer.playback, WeaponPlayback::Body { .. })),
             "body component requires mapped playback"
         );
-        let definition = Self {
-            slot: None,
-            initially_visible: true,
-            attachment,
-            effect_interval: None,
-            layers,
-            links: vec![],
-        };
-        definition.validate()?;
-        Ok(definition)
+        Self::build(None, attachment, layers, Vec::new())
     }
 
     fn validate(&self) -> Result<()> {
@@ -176,24 +189,19 @@ impl WeaponDefinition {
                 ),
                 None => {}
             }
-            let initial = match layer.playback {
-                WeaponPlayback::Rigid => continue,
-                WeaponPlayback::Local(initial) | WeaponPlayback::Body { initial, .. } => initial,
-                WeaponPlayback::Owner {
-                    fallback, initial, ..
-                } => {
-                    ensure!(
-                        layer.motions.contains_key(&fallback),
-                        "missing fallback weapon motion"
-                    );
-                    initial
-                }
-            };
-            let motion = layer
-                .motions
-                .get(&initial.clip)
-                .context("missing initial weapon motion")?;
-            Clock::new(initial, motion.duration_frames, 0)?;
+            if let WeaponPlayback::Owner { fallback, .. } = layer.playback {
+                ensure!(
+                    layer.motions.contains_key(&fallback),
+                    "missing fallback weapon motion"
+                );
+            }
+            if let Some(initial) = layer.playback.initial() {
+                let motion = layer
+                    .motions
+                    .get(&initial.clip)
+                    .context("missing initial weapon motion")?;
+                Clock::new(initial, motion.duration_frames, 0)?;
+            }
         }
         Ok(())
     }
@@ -222,23 +230,63 @@ pub struct WeaponTextureFrame {
     pub scroll_position: Option<[i64; 2]>,
 }
 
-#[derive(Debug, Clone, PartialEq)]
-pub struct WeaponFrame {
-    /// A normal-attack visibility change can reach the mesh on a different update than its effects.
-    pub normal_draw_override: Option<bool>,
-    pub owner: ActorId,
-    pub slot: Option<WeaponSlot>,
-    pub attachment: Option<WeaponAttachment>,
-    pub visible: bool,
-    pub tint: [u8; 4],
-    pub material: ModelMaterial,
-    pub resource: ResourceId,
-    pub clip: Option<u16>,
-    pub frame: f32,
-    pub world: Matrix,
-    pub bones: Arc<resonance_content::animation::pose::Palette>,
-    pub links: Vec<[u16; 2]>,
-    pub texture: Option<WeaponTextureFrame>,
+impl WeaponTextureAnimation {
+    fn sample(&self, age: u64) -> WeaponTextureFrame {
+        let (texture, offset, scroll_position) = match *self {
+            Self::Scroll {
+                texture,
+                initial,
+                step,
+            } => {
+                // Keep texture scrolling while the weapon pose is held.
+                let position = std::array::from_fn(|i| {
+                    i64::from(initial[i]) + age as i64 * i64::from(step[i])
+                });
+                let offset = position
+                    .map(|value| (value % i64::from(UV_REPEAT)) as f32 / f32::from(UV_REPEAT));
+                (texture, offset, Some(position))
+            }
+            Self::Atlas {
+                texture,
+                rows,
+                ticks_per_frame,
+                ref order,
+            } => {
+                let frame = age / u64::from(ticks_per_frame);
+                let row = order[(frame % order.len() as u64) as usize];
+                (texture, [0., f32::from(row) / f32::from(rows)], None)
+            }
+        };
+        WeaponTextureFrame {
+            texture,
+            offset,
+            scroll_position,
+        }
+    }
+}
+
+state_record! {
+    #[derive(Debug, Clone, PartialEq)]
+    pub struct WeaponFrame {
+        // Placement, palette and visibility come from the first ordinary step.
+        fn pending(owner: ActorId, definition: &WeaponDefinition, index: usize) -> Self {}
+
+        /// A normal-attack visibility change can reach the mesh on a different update than its effects.
+        pub normal_draw_override: Option<bool>,
+        pub owner: ActorId = owner,
+        pub slot: Option<WeaponSlot> = definition.slot,
+        pub attachment: Option<WeaponAttachment>,
+        pub visible: bool,
+        pub tint: [u8; 4],
+        pub material: ModelMaterial,
+        pub resource: ResourceId = definition.layers[index].resource,
+        pub clip: Option<u16>,
+        pub frame: f32,
+        pub world: Matrix,
+        pub bones: Arc<resonance_content::animation::pose::Palette>,
+        pub links: Vec<[u16; 2]> = if index == 0 { definition.links.clone() } else { Vec::new() },
+        pub texture: Option<WeaponTextureFrame>,
+    }
 }
 
 impl WeaponFrame {
@@ -256,21 +304,63 @@ struct Layer {
     shown: WeaponFrame,
 }
 
-#[derive(Debug, Clone)]
-pub(crate) struct Weapon {
-    pub(super) definition: Arc<WeaponDefinition>,
-    layers: Vec<Layer>,
-    detached: Option<Matrix>,
-    pub(super) dropped: bool,
-    /// Whether this slot was hidden by the normal attack at the start of the draw update.
-    pub(super) normal_draw_hidden: bool,
-    texture_age: u64,
-    pub visible: bool,
-    /// Unequipped action weapons retain their last geometry until enabled again.
-    pub enabled: bool,
+state_record! {
+    #[derive(Debug, Clone)]
+    pub(crate) struct Weapon {
+        fn bound(definition: Arc<WeaponDefinition>, owner: &ModelFrame) -> Result<Self> {
+            ensure!(
+                definition
+                    .attachment
+                    .is_none_or(|bone| usize::from(bone) < owner.bones.len()),
+                "invalid weapon attachment bone"
+            );
+            let mut layers = Vec::new();
+            for (index, layer) in definition.layers.iter().enumerate() {
+                let animation = if let Some(initial) = layer.playback.initial() {
+                    let mut pose = layer.pose(initial)?;
+                    pose.linked_body = matches!(layer.playback, WeaponPlayback::Body { .. });
+                    Some((initial.clip, pose))
+                } else {
+                    None
+                };
+                layers.push(Layer {
+                    action_pose: false,
+                    secondary: vec![Simulation::default(); layer.secondary_motion.len()],
+                    shown: WeaponFrame::pending(owner.actor, &definition, index),
+                    animation,
+                });
+            }
+            let visible = definition.initially_visible;
+        }
+
+        pub(super) definition: Arc<WeaponDefinition> = definition,
+        layers: Vec<Layer> = layers,
+        detached: Option<Matrix>,
+        pub(super) dropped: bool,
+        /// Whether this slot was hidden by the normal attack at the start of the draw update.
+        pub(super) normal_draw_hidden: bool,
+        texture_age: u64,
+        pub visible: bool = visible,
+        /// Unequipped action weapons retain their last geometry until enabled again.
+        pub enabled: bool = true,
+    }
 }
 
 pub(super) struct PreparedPlay(Vec<Option<(u16, Clock)>>);
+
+#[derive(Clone, Copy)]
+pub(super) enum Tracks {
+    /// Publish the full body. Equipment runs on its separate presentation clocks.
+    Present(bool),
+    /// Contacts use the current body and enabled linked layers.
+    Geometry(bool),
+    /// Capture the previous body and all owner-linked weapons for a replacement.
+    Outgoing,
+    /// The caster and all its layers advance during a spell transition.
+    Release,
+    /// The first cinematic sample holds the body but advances its linked layers.
+    Cinematic,
+}
 
 /// Scene time drives body layers directly and mapped weapons proportionally.
 #[derive(Clone, Copy)]
@@ -290,8 +380,7 @@ impl PoseStep {
         motion: &Motion,
     ) -> Result<()> {
         match self {
-            Self::Clock(true) => animation.advance(skeleton, motion, None).map(|_| ()),
-            Self::Clock(false) => animation.sample_pending(skeleton, motion, None).map(|_| ()),
+            Self::Clock(advance) => animation.visit(skeleton, motion, None, advance).map(|_| ()),
             Self::Scene { sample, .. } => sample.apply(animation, skeleton, motion, None),
         }
     }
@@ -301,14 +390,76 @@ impl PoseStep {
 #[path = "item_preflight_tests.rs"]
 mod item_preflight_tests;
 
+impl WeaponLayerDefinition {
+    fn pose(&self, play: Playback) -> Result<AnimatedPose> {
+        AnimatedPose::new(
+            &self.skeleton,
+            &self.motions[&play.clip],
+            play,
+            &self.secondary_motion,
+        )
+    }
+
+    fn mapped_clock(
+        &self,
+        body: Playback,
+        duration: f32,
+        blend: u8,
+    ) -> Result<Option<(u16, Clock)>> {
+        let (clip, frame, end) = match self.playback {
+            WeaponPlayback::Body { offset, .. } => {
+                let clip = body
+                    .clip
+                    .checked_add(offset)
+                    .context("body component clip overflow")?;
+                let motion = self
+                    .motions
+                    .get(&clip)
+                    .context("missing body component action motion")?;
+                (clip, body.frame, motion.duration_frames)
+            }
+            WeaponPlayback::Owner {
+                offset, fallback, ..
+            } => {
+                // Optional string clips with no playable interval use the authored fallback.
+                let mapped = body.clip.checked_add(offset).filter(|clip| {
+                    self.motions
+                        .get(clip)
+                        .is_some_and(|motion| Playback::valid_duration(motion.duration_frames))
+                });
+                let clip = mapped.unwrap_or(fallback);
+                let end = self.motions[&clip].duration_frames;
+                // The owner validated this playback before staging its attachments.
+                let frame = if mapped.is_some() {
+                    body.frame / duration * end
+                } else {
+                    0.
+                };
+                (clip, frame, end)
+            }
+            _ => return Ok(None),
+        };
+        let mut clock = Clock::new(
+            Playback {
+                clip,
+                frame,
+                ..body
+            },
+            end,
+            blend,
+        )?;
+        if matches!(self.playback, WeaponPlayback::Owner { .. }) {
+            clock.loop_start = 0.;
+        }
+        Ok(Some((clip, clock)))
+    }
+}
+
 impl Weapon {
     pub(super) fn play_carried_pose(&mut self, clip: u16, rate: f32, repeat: bool) -> Result<()> {
         let definition = &self.definition.layers[0];
         ensure!(
-            !matches!(
-                definition.playback,
-                WeaponPlayback::Owner { .. } | WeaponPlayback::Body { .. }
-            ),
+            !definition.playback.mapped(),
             "carried pose requires an independent track"
         );
         let motion = definition
@@ -321,17 +472,11 @@ impl Weapon {
             rate,
             repeat,
         };
-        let clock = Clock::new(playback, motion.duration_frames, 0)?;
         if let Some((current, animation)) = &mut self.layers[0].animation {
-            animation.start(clock);
+            animation.start(Clock::new(playback, motion.duration_frames, 0)?);
             *current = clip;
         } else {
-            let mut animation = AnimatedPose::new(
-                &definition.skeleton,
-                motion,
-                playback,
-                &definition.secondary_motion,
-            )?;
+            let mut animation = definition.pose(playback)?;
             animation.pending_sample = true;
             self.layers[0].animation = Some((clip, animation));
         }
@@ -355,16 +500,7 @@ impl Weapon {
                 .motions
                 .get(&clip)
                 .context("unprepared secondary ready clip")?;
-            let mut clock = Clock::new(
-                Playback {
-                    clip,
-                    frame: pose.frame,
-                    rate: pose.rate,
-                    repeat: pose.repeat,
-                },
-                motion.duration_frames,
-                0,
-            )?;
+            let mut clock = Clock::new(Playback::from_pose(clip, pose), motion.duration_frames, 0)?;
             ensure!(
                 pose.loop_start.is_finite() && (0.0..=clock.end).contains(&pose.loop_start),
                 "invalid secondary ready loop origin"
@@ -427,10 +563,7 @@ impl Weapon {
             .zip(&mut live.layers)
             .zip(&self.definition.layers)
         {
-            if matches!(
-                definition.playback,
-                WeaponPlayback::Body { .. } | WeaponPlayback::Owner { .. }
-            ) {
+            if definition.playback.mapped() {
                 std::mem::swap(&mut saved.animation, &mut current.animation);
                 std::mem::swap(&mut saved.secondary, &mut current.secondary);
                 saved.shown.clip = current.shown.clip;
@@ -440,115 +573,31 @@ impl Weapon {
         }
     }
 
-    pub(super) fn advance_outgoing_owner_pose(&mut self) -> Result<()> {
-        if self.enabled {
-            for (layer, definition) in self.layers.iter_mut().zip(&self.definition.layers) {
-                if let Some((clip, animation)) = &mut layer.animation
-                    && (animation.linked_body
-                        || matches!(definition.playback, WeaponPlayback::Owner { .. }))
-                {
-                    animation.advance(&definition.skeleton, &definition.motions[clip], None)?;
-                }
-            }
-        }
-        Ok(())
-    }
-
-    pub(super) fn sample_body_pose(&mut self, advance: bool) -> Result<()> {
+    /// Sample skeletal animation without updating texture or secondary-motion clocks.
+    pub(super) fn visit_tracks(&mut self, tracks: Tracks) -> Result<()> {
         for (layer, definition) in self.layers.iter_mut().zip(&self.definition.layers) {
-            if let Some((clip, animation)) = &mut layer.animation
-                && animation.linked_body
-            {
-                PoseStep::Clock(advance).apply(
-                    animation,
-                    &definition.skeleton,
-                    &definition.motions[clip],
-                )?;
-            }
-        }
-        Ok(())
-    }
-
-    /// Advance skeletal animation without updating texture or secondary-motion clocks.
-    pub(super) fn advance_pose(&mut self) -> Result<()> {
-        for (layer, definition) in self.layers.iter_mut().zip(&self.definition.layers) {
-            if let Some((clip, animation)) = &mut layer.animation {
-                animation.advance(&definition.skeleton, &definition.motions[clip], None)?;
-            }
+            let Some((clip, animation)) = &mut layer.animation else {
+                continue;
+            };
+            let advance = match tracks {
+                Tracks::Geometry(advance) if self.enabled && animation.linked_body => advance,
+                Tracks::Outgoing if self.enabled && definition.playback.mapped() => true,
+                Tracks::Cinematic if animation.linked_body => true,
+                Tracks::Release => true,
+                _ => continue,
+            };
+            animation.visit(
+                &definition.skeleton,
+                &definition.motions[clip],
+                None,
+                advance,
+            )?;
         }
         Ok(())
     }
 
     pub fn new(definition: Arc<WeaponDefinition>, owner: &ModelFrame) -> Result<Self> {
-        ensure!(
-            definition
-                .attachment
-                .is_none_or(|bone| usize::from(bone) < owner.bones.len()),
-            "invalid weapon attachment bone"
-        );
-        let mut layers = Vec::new();
-        for (index, layer) in definition.layers.iter().enumerate() {
-            let animation = match layer.playback {
-                WeaponPlayback::Rigid => None,
-                WeaponPlayback::Local(initial)
-                | WeaponPlayback::Owner { initial, .. }
-                | WeaponPlayback::Body { initial, .. } => {
-                    let mut pose = AnimatedPose::new(
-                        &layer.skeleton,
-                        &layer.motions[&initial.clip],
-                        initial,
-                        &layer.secondary_motion,
-                    )?;
-                    pose.linked_body = matches!(layer.playback, WeaponPlayback::Body { .. });
-                    Some((initial.clip, pose))
-                }
-            };
-            let bones = match &animation {
-                Some((_, pose)) => pose.pose(&layer.skeleton, [false; 3])?.0,
-                None => resonance_content::animation::pose::Palette::bind(&layer.skeleton)?,
-            };
-            layers.push(Layer {
-                action_pose: false,
-                secondary: vec![Simulation::default(); layer.secondary_motion.len()],
-                shown: WeaponFrame {
-                    normal_draw_override: None,
-                    owner: owner.actor,
-                    slot: definition.slot,
-                    attachment: Some(
-                        definition
-                            .attachment
-                            .map_or(WeaponAttachment::Root, WeaponAttachment::Bone),
-                    ),
-                    visible: owner.visible,
-                    tint: owner.tint,
-                    material: owner.material,
-                    resource: layer.resource,
-                    clip: animation.as_ref().map(|(clip, _)| *clip),
-                    frame: animation.as_ref().map_or(0., |(_, pose)| pose.clock.frame),
-                    world: definition.attachment.map_or(owner.world, |bone| {
-                        multiply(owner.world, owner.bones[usize::from(bone)])
-                    }),
-                    bones: Arc::new(bones),
-                    links: if index == 0 {
-                        definition.links.clone()
-                    } else {
-                        vec![]
-                    },
-                    texture: None,
-                },
-                animation,
-            });
-        }
-        let mut weapon = Self {
-            visible: definition.initially_visible,
-            definition,
-            layers,
-            detached: None,
-            dropped: false,
-            normal_draw_hidden: false,
-            texture_age: 0,
-            enabled: true,
-        };
+        let mut weapon = Self::bound(definition, owner)?;
         weapon.step(owner, false)?;
         Ok(weapon)
     }
@@ -612,54 +661,7 @@ impl Weapon {
         self.definition
             .layers
             .iter()
-            .map(|layer| {
-                if let WeaponPlayback::Body { offset, .. } = layer.playback {
-                    let clip = body
-                        .clip
-                        .checked_add(offset)
-                        .context("body component clip overflow")?;
-                    let motion = layer
-                        .motions
-                        .get(&clip)
-                        .context("missing body component action motion")?;
-                    let clock =
-                        Clock::new(Playback { clip, ..body }, motion.duration_frames, blend)?;
-                    return Ok(Some((clip, clock)));
-                }
-                let WeaponPlayback::Owner {
-                    offset, fallback, ..
-                } = layer.playback
-                else {
-                    return Ok(None);
-                };
-                // Optional string clips with no playable interval use the authored fallback.
-                let mapped = body.clip.checked_add(offset).filter(|clip| {
-                    layer
-                        .motions
-                        .get(clip)
-                        .is_some_and(|motion| Playback::valid_duration(motion.duration_frames))
-                });
-                let clip = mapped.unwrap_or(fallback);
-                let motion = &layer.motions[&clip];
-                // The owner validated this playback before staging its attachments.
-                let frame = if mapped.is_some() {
-                    body.frame / duration * motion.duration_frames
-                } else {
-                    0.
-                };
-                let mut clock = Clock::new(
-                    Playback {
-                        clip,
-                        frame,
-                        rate: body.rate,
-                        repeat: body.repeat,
-                    },
-                    motion.duration_frames,
-                    blend,
-                )?;
-                clock.loop_start = 0.;
-                Ok(Some((clip, clock)))
-            })
+            .map(|layer| layer.mapped_clock(body, duration, blend))
             .collect::<Result<Vec<_>>>()
             .map(PreparedPlay)
     }
@@ -695,42 +697,21 @@ impl Weapon {
         }
         self.texture_age += u64::from(advance);
         let world = self.world_at(owner, owner.world);
+        let mut secondary_world = world;
+        let attachment = self.detached.is_none().then(|| {
+            for (coordinate, delta) in secondary_world[3].iter_mut().zip(draw_offset) {
+                *coordinate += delta;
+            }
+            self.definition
+                .attachment
+                .map_or(WeaponAttachment::Root, WeaponAttachment::Bone)
+        });
         for (layer, definition) in self.layers.iter_mut().zip(&self.definition.layers) {
-            layer.shown.texture = match &definition.texture_animation {
-                Some(WeaponTextureAnimation::Scroll {
-                    texture,
-                    initial,
-                    step,
-                }) => {
-                    // Keep texture scrolling while the weapon pose is held.
-                    let position: [i64; 2] = std::array::from_fn(|i| {
-                        i64::from(initial[i]) + self.texture_age as i64 * i64::from(step[i])
-                    });
-                    Some(WeaponTextureFrame {
-                        texture: *texture,
-                        offset: position.map(|value| {
-                            (value % i64::from(UV_REPEAT)) as f32 / f32::from(UV_REPEAT)
-                        }),
-                        scroll_position: Some(position),
-                    })
-                }
-                Some(WeaponTextureAnimation::Atlas {
-                    texture,
-                    rows,
-                    ticks_per_frame,
-                    order,
-                }) => {
-                    let frame = self.texture_age / u64::from(*ticks_per_frame);
-                    let row = order[(frame % order.len() as u64) as usize];
-                    Some(WeaponTextureFrame {
-                        texture: *texture,
-                        offset: [0., f32::from(row) / f32::from(*rows)],
-                        scroll_position: None,
-                    })
-                }
-                None => None,
-            };
-            let mut bones = if let Some((clip, animation)) = &mut layer.animation {
+            layer.shown.texture = definition
+                .texture_animation
+                .as_ref()
+                .map(|animation| animation.sample(self.texture_age));
+            let animation = if let Some((clip, animation)) = &mut layer.animation {
                 let motion = &definition.motions[clip];
                 let step = match (definition.playback, body_step) {
                     (WeaponPlayback::Body { .. }, _) => body_step,
@@ -758,17 +739,12 @@ impl Weapon {
                 step.apply(animation, &definition.skeleton, motion)?;
                 layer.shown.clip = Some(*clip);
                 layer.shown.frame = animation.clock.frame;
-                animation.pose(&definition.skeleton, [false; 3])?.0
+                Some(&*animation)
             } else {
-                resonance_content::animation::pose::Palette::bind(&definition.skeleton)?
+                None
             };
+            let mut bones = AnimatedPose::palette(&definition.skeleton, animation)?;
             if !layer.secondary.is_empty() {
-                let mut secondary_world = world;
-                if self.detached.is_none() {
-                    for (coordinate, delta) in secondary_world[3].iter_mut().zip(draw_offset) {
-                        *coordinate += delta;
-                    }
-                }
                 secondary::apply(
                     &definition.secondary_motion,
                     &mut layer.secondary,
@@ -785,11 +761,7 @@ impl Weapon {
             }
             layer.shown.bones = Arc::new(bones);
             layer.shown.world = world;
-            layer.shown.attachment = self.detached.is_none().then(|| {
-                self.definition
-                    .attachment
-                    .map_or(WeaponAttachment::Root, WeaponAttachment::Bone)
-            });
+            layer.shown.attachment = attachment;
             layer.shown.visible = owner.visible && self.visible;
             layer.shown.tint = owner.tint;
             layer.shown.material = owner.material;

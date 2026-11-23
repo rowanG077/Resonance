@@ -2,7 +2,7 @@
 use super::*;
 use resonance_content::ex_skills::Key as Skill;
 use resonance_events::party::Member;
-use std::collections::{BTreeMap, btree_map::Entry};
+use std::collections::BTreeMap;
 
 const SLOT: Type = record!("game::ex_skill::Slot", level, skill_index);
 const GEM: Type = record!("game::ex_skill::Gem", item, count, first, skills);
@@ -11,9 +11,8 @@ const EDIT: Type = variants!("game::ex_skill::Edit", Gem(I32) = 0, Skill(I32) = 
 // The character may change within a pass. Changing the loadout clears the cache.
 pub(super) type Cache = BTreeMap<(usize, usize, i32), Vec<Skill>>;
 
-fn owner(menu: &Menu) -> Result<&Member, String> {
-    let checkpoint = menu.checkpoint.as_ref().ok_or("missing EX checkpoint")?;
-    let party = &checkpoint.progress().party;
+fn owner(menu: &Menu) -> Reply<&Member> {
+    let party = &menu.progress().ok_or("missing EX checkpoint")?.party;
     party
         .formation
         .get(menu.character)
@@ -32,9 +31,7 @@ menu_reads! {
         let board = menu.ex_choices(5);
         let mut levels = [[0; 4]; 5];
         let gems = &data.ex_skills.gem_items;
-        if gems.len() != levels.len() || !matches!(board.len(), 0 | 16) {
-            return Err("invalid EX board dimensions".into());
-        }
+        reject!(gems.len() != levels.len() || !matches!(board.len(), 0 | 16), "invalid EX board dimensions");
         for (index, item) in gems.iter().enumerate() {
             levels[index] = [
                 i32::from(data.item_ui_handle(item).script()?),
@@ -61,7 +58,7 @@ menu_reads! {
         let id = h.service(Service::ExSkills)?.ex_skill_key(skill).ok_or("invalid EX skill handle")?;
         let captions = h.data()?.ex_skill_text().script()?;
         let text = captions.skills.get(id).ok_or("EX skill caption was not prepared")?;
-        scalar(t.insert(&text.name)?)
+        t.insert(&text.name)?
     };
     ex_skill::stats(slot: usize, skill_row) -> gameplay::STATS => |h| {
         let menu = h.service(Service::ExSkills)?;
@@ -79,16 +76,13 @@ menu_reads! {
         let (menu, cache) = h.cached_service(Service::ExSkills)?;
         let member = owner(menu)?;
         member.active_gems().get(slot).ok_or("invalid EX slot")?;
-        let ex = &menu.resources.as_ref().unwrap().data.ex_skills;
+        let ex = &menu.data().ex_skills;
         // A skill row of -1 selects the current loadout. An index of -1 requests only the count.
-        let choices = match cache.ex.entry((menu.character, slot, skill_row)) {
-            Entry::Occupied(entry) => entry.into_mut(),
-            Entry::Vacant(entry) => entry.insert(if skill_row == -1 {
-                menu.ex_compounds()
-            } else {
-                menu.ex_preview(slot, skill_row as usize).ok_or("invalid EX comparison")?.active_compound_ex(ex)
-            }),
-        };
+        let choices = cached(&mut cache.ex, (menu.character, slot, skill_row), || {
+            if skill_row == -1 { return Ok(menu.ex_compounds()); }
+            let preview = menu.ex_preview(slot, skill_row as usize).ok_or("invalid EX comparison")?;
+            Ok(preview.active_compound_ex(ex))
+        })?;
         let count = choices.len() as i32;
         if index == -1 {
             let missing: Compound = [count, 0, 0, 0];
@@ -115,11 +109,11 @@ menu_api! {
     ex_skill::apply(slot: usize, edit: [EDIT]) -> Bool => |h| {
         owner(h.menu)?;
         h.stage_service(Service::ExSkills)?;
-        scalar(match edit[0] {
+        match edit[0] {
             0 => h.menu.apply_ex_gem(slot, u8::try_from(edit[1]).map_err(|_| "invalid EX gem level")?)?,
             1 => h.menu.apply_ex_skill(slot, edit[1] as usize)?,
             _ => return Err("invalid EX edit".into()),
-        })
+        }
     };
 }
 

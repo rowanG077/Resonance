@@ -25,7 +25,7 @@ impl EffectRequest {
             resource,
             member: 1,
         };
-        Self::at(ActorId(0), appearance, origin, 0.)
+        appearance.at(ActorId(0), ActorId(0), origin, 0.)
     }
 }
 
@@ -1135,7 +1135,7 @@ fn effects_keep_birth_order_and_retire_before_the_next_cast() -> Result<()> {
         effects.advance(&frame, false)?;
         effects.write_frames(&mut published);
     }
-    assert!(effects.emitters.is_empty() && effects.spare_emitters.is_empty());
+    assert!(effects.emitters.is_empty());
     assert!(effects.particles.is_empty() && published.is_empty());
     frame.cues = requests;
     effects.advance(&frame, false)?;

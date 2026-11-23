@@ -5,29 +5,22 @@ use resonance_events::party::Member;
 
 impl Menu {
     pub fn has_ex_skills(&self) -> bool {
-        let Some(resources) = &self.resources else {
+        let Some((progress, data)) = self.field_state() else {
             return false;
         };
-        self.checkpoint.as_ref().is_some_and(|c| {
-            let party = &c.progress().party;
-            resources
-                .data
-                .ex_skills
-                .gem_items
+        let party = &progress.party;
+        let mut gems = data.ex_skills.gem_items.iter().take(4);
+        gems.any(|id| party.items.contains_key(id))
+            || party
+                .formation
                 .iter()
-                .take(4)
-                .any(|id| party.items.contains_key(id))
-                || party.formation.iter().any(|key| {
-                    party
-                        .member(key)
-                        .is_some_and(|member| *member.active_gems() != [0; 4])
-                })
-        })
+                .filter_map(|id| party.member(id))
+                .any(|m| *m.active_gems() != [0; 4])
     }
 
     /// The Max gem grants the entire board in level order.
     pub fn ex_choices(&self, level: u8) -> &[Skill] {
-        let ex = &self.resources.as_ref().unwrap().data.ex_skills;
+        let ex = &self.data().ex_skills;
         let Some(owner) = self.member().ex_board(ex) else {
             return &[];
         };
@@ -46,12 +39,8 @@ impl Menu {
     /// Catalogue handles stay valid across changes in character, form and loadout.
     /// Zero means no skill.
     pub(super) fn ex_skill_handle(&self, skill: &Skill) -> Result<i32, String> {
-        self.resources
-            .as_ref()
-            .unwrap()
-            .data
-            .ex_skills
-            .skills
+        let skills = &self.data().ex_skills.skills;
+        skills
             .keys()
             .position(|id| id == skill)
             .and_then(|i| i32::try_from(i + 1).ok())
@@ -60,13 +49,8 @@ impl Menu {
 
     pub fn ex_skill_key(&self, handle: i32) -> Option<&Skill> {
         let index = usize::try_from(handle).ok()?.checked_sub(1)?;
-        self.resources
-            .as_ref()?
-            .data
-            .ex_skills
-            .skills
-            .keys()
-            .nth(index)
+        let skills = &self.resources.as_ref()?.data.ex_skills.skills;
+        skills.keys().nth(index)
     }
 
     /// The comparison may show a duplicate skill. Only a commit enforces uniqueness.
@@ -78,8 +62,7 @@ impl Menu {
     }
 
     pub fn ex_compounds(&self) -> Vec<Skill> {
-        self.member()
-            .active_compound_ex(&self.resources.as_ref().unwrap().data.ex_skills)
+        self.member().active_compound_ex(&self.data().ex_skills)
     }
 
     /// Consume the confirmed level, even if the inventory has since reordered.

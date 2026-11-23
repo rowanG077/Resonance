@@ -13,11 +13,11 @@ impl Party {
         let required = &recipe.ingredients;
         if required
             .iter()
-            .any(|(id, &count)| u16::from(self.items.get(id).copied().unwrap_or(0)) < count)
+            .any(|(id, &count)| u16::from(self.item_count(id)) < count)
         {
             return Err(CraftError::MissingMaterials);
         }
-        let result_count = u16::from(self.items.get(&recipe.result).copied().unwrap_or(0))
+        let result_count = u16::from(self.item_count(&recipe.result))
             - required.get(&recipe.result).copied().unwrap_or(0);
         if result_count >= u16::from(self.item_limit(&data.items[&recipe.result])) {
             return Err(CraftError::InventoryFull);
@@ -27,12 +27,8 @@ impl Party {
     pub fn craft(&mut self, data: &SessionData, recipe: &Recipe) -> Result<(), CraftError> {
         self.check_recipe(data, recipe)?;
         for (id, &count) in &recipe.ingredients {
-            let remaining = u16::from(self.items[id]) - count;
-            if remaining == 0 {
-                self.items.remove(id);
-            } else {
-                self.items.insert(id.clone(), remaining as u8);
-            }
+            // check_recipe established that this fits the current stack.
+            self.consume(id, count as u8);
         }
         self.change_item(data, &recipe.result, 1)
             .expect("validated crafting result");

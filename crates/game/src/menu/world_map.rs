@@ -9,7 +9,7 @@ use resonance_content::{
 impl Menu {
     pub fn map_locations(&self, world: usize) -> Vec<(landmarks::Key, &Landmark)> {
         let travel = &self.party().travel;
-        let data = &self.resources.as_ref().unwrap().data;
+        let data = self.data();
         let mut locations: Vec<_> = data
             .world_map
             .locations

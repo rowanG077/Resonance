@@ -4,7 +4,7 @@ use super::*;
 use crate::menu::techniques::{Context as TechContext, Edit};
 use crate::menu::unison::Page as UnisonPage;
 
-fn assign(h: &mut Host<'_>, slot: usize, arte: i32) -> Result<bool, String> {
+fn assign(h: &mut Host<'_>, slot: usize, arte: i32) -> Reply<bool> {
     let page = h.unison_page()?;
     let Some(member) = page.editable_member_at(slot) else {
         return Ok(false);
@@ -30,7 +30,7 @@ fn assign(h: &mut Host<'_>, slot: usize, arte: i32) -> Result<bool, String> {
 }
 
 impl Host<'_> {
-    pub(super) fn unison_page(&self) -> Result<UnisonPage<'_>, String> {
+    pub(super) fn unison_page(&self) -> Reply<UnisonPage<'_>> {
         self.require_service(Service::Unison)?;
         if self.menu.in_battle() && !matches!(self.combat, Some(TechContext::Battle { .. })) {
             return Err("missing battle Unison context".into());
@@ -69,7 +69,7 @@ menu_reads! {
 menu_api! {
     unison::assign(position: usize, arte) -> Bool => |h| {
         h.require_edit()?;
-        scalar(assign(h, position, arte)?)
+        assign(h, position, arte)?
     };
 }
 

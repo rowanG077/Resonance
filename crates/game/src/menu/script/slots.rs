@@ -4,16 +4,7 @@ use super::*;
 use crate::menu::{Command, MAX_SLOT_PAGE, Slot};
 use symphonia_script::stdlib::TextStore;
 
-menu_enum!(
-    STATUS,
-    "game::slots::Status",
-    Status {
-        Empty,
-        Saved,
-        Damaged,
-        Loading,
-    }
-);
+menu_enum! { STATUS = slots::Status as Status { Empty, Saved, Damaged, Loading } }
 
 menu_record! {
     PLAY_TIME = party::PlayTime;
@@ -35,7 +26,7 @@ menu_record! {
     }
 }
 
-pub(super) fn browser(h: &impl read::Read) -> Result<(&Menu, Mode), String> {
+pub(super) fn browser(h: &impl read::Read) -> Reply<(&Menu, Mode)> {
     let Page::Slots(mode) = h.menu()?.page() else {
         return Err("not a file browser".into());
     };
@@ -43,9 +34,15 @@ pub(super) fn browser(h: &impl read::Read) -> Result<(&Menu, Mode), String> {
 }
 
 impl Menu {
+    pub(super) fn queue_file(&mut self, command: Command) {
+        self.slot_consent = None;
+        self.command = Some(command);
+        self.busy = true;
+    }
+
     /// Script row numbers are zero-based, but displayed file numbers must
     /// also fit a positive script integer.
-    pub fn save_slot(&self, row: i32) -> Result<&Slot, String> {
+    pub fn save_slot(&self, row: i32) -> Reply<&Slot> {
         self.slots
             .as_ref()
             .filter(|_| (0..i32::MAX).contains(&row))
@@ -54,28 +51,28 @@ impl Menu {
     }
 
     pub fn visible_slots_pending(&self) -> bool {
-        self.slots.as_ref().is_some_and(|slots| {
-            self.script_frame().is_some_and(|frame| {
-                frame
-                    .slot_page
-                    .clone()
-                    .any(|row| matches!(slots.get(row), Slot::Loading(_)))
-            })
-        })
+        let Some((slots, frame)) = self.slots.as_ref().zip(self.script_frame()) else {
+            return false;
+        };
+        frame
+            .slot_page
+            .clone()
+            .any(|row| matches!(slots.get(row), Slot::Loading(_)))
     }
 }
 
 impl Host<'_> {
-    fn slot_update(&self) -> Result<Mode, String> {
+    fn slot_update(&self) -> Reply<Mode> {
         self.require_update()?;
         let (menu, mode) = browser(self)?;
-        if menu.busy || menu.closed || menu.notice.is_some() {
-            return Err("file browser is unavailable".into());
-        }
+        reject!(
+            menu.busy || menu.closed || menu.notice.is_some(),
+            "file browser is unavailable"
+        );
         Ok(mode)
     }
 
-    fn file_command(&self, mode: Mode, row: i32) -> Result<Option<Command>, String> {
+    fn file_command(&self, mode: Mode, row: i32) -> Reply<Option<Command>> {
         let slot = self.menu.save_slot(row)?;
         Ok(match mode {
             Mode::Save if self.menu.at_save_point && !matches!(slot, Slot::Loading(_)) => {
@@ -91,7 +88,7 @@ menu_reads! {
     party::play_time(session: Bool) -> PLAY_TIME => |h, t| {
         let time = h.menu()?.play_time;
         let ticks = if session { time.session() } else { time.total() };
-        values(play_time(t, ticks)?)
+        play_time(t, ticks)?
     };
     slots::directory() => |h| {
         let (menu, mode) = browser(h)?;
@@ -141,7 +138,7 @@ menu_reads! {
         };
         let key = party.formation.get(position).ok_or("unknown formation slot")?;
         let member = party.member(key).ok_or("missing formation member")?;
-        values(gameplay::member(h, t, party, member)?)
+        gameplay::member(h, t, party, member)?
     };
 }
 
@@ -150,21 +147,16 @@ menu_api! {
         let (menu, _) = browser(h)?;
         menu.save_slot(first)?;
         let first = first as usize;
-        if h.pass == Pass::Update || !(1..=MAX_SLOT_PAGE).contains(&rows) || first + rows > i32::MAX as usize {
-            return Err(format!("preview requires a visible page of 1 to {MAX_SLOT_PAGE} slots during layout"));
-        }
+        reject!(
+            h.pass == Pass::Update || !(1..=MAX_SLOT_PAGE).contains(&rows) || first + rows > i32::MAX as usize,
+            format!("preview requires a visible page of 1 to {MAX_SLOT_PAGE} slots during layout")
+        );
         h.frame.slot_page = first..first + rows;
-        Ok(DONE)
     };
     slots::retry() => |h| {
         h.slot_update()?;
-        if h.menu.slots.is_some() {
-            return Err("slot listing already available".into());
-        }
-        h.menu.slot_consent = None;
-        h.menu.command = Some(Command::ReadSlots);
-        h.menu.busy = true;
-        Ok(DONE)
+        reject!(h.menu.slots.is_some(), "slot listing already available");
+        h.menu.queue_file(Command::ReadSlots);
     };
     slots::prepare(row) -> Bool => |h| {
         let mode = h.slot_update()?;
@@ -176,32 +168,26 @@ menu_api! {
         }
         h.menu.slot_consent = eligible.then_some(row as usize);
         h.slot_confirmation = None;
-        scalar(eligible)
+        eligible
     };
     slots::withdraw() => |h| {
         h.slot_update()?;
         h.menu.slot_consent = None;
         h.slot_confirmation = None;
-        Ok(DONE)
     };
     slots::submit(row) => |h| {
         let mode = h.slot_update()?;
         let index = row as usize;
         // Check both the request that predated this VM pass and its
         // current validity. Choosing Yes cannot also submit it.
-        if h.action != Some(MenuAction::Confirm)
+        reject!(
+            h.action != Some(MenuAction::Confirm)
             || h.slot_confirmation != Some(index)
-            || h.menu.slot_consent != Some(index)
-        {
-            return Err("file request requires an explicit confirmation".into());
-        }
-        let command = h
-            .file_command(mode, row)?
-            .ok_or("slot operation unavailable")?;
-        h.menu.command = Some(command);
-        h.menu.busy = true;
-        h.menu.slot_consent = None;
-        Ok(DONE)
+            || h.menu.slot_consent != Some(index),
+            "file request requires an explicit confirmation"
+        );
+        let command = h.file_command(mode, row)?.ok_or("slot operation unavailable")?;
+        h.menu.queue_file(command);
     };
 }
 

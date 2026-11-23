@@ -1,6 +1,10 @@
 //! Read-only action admission and the history of the active combo.
-use crate::conditions::Condition;
-use crate::technique_command::{ArteFamily, RegalArteFamily, TechniqueCapabilities};
+use crate::technique_command::{
+    ArteFamily::{self, Advanced, Arcane, Basic, Finisher},
+    RegalArteFamily::{Aerial, AntiAir, Ground},
+    TechniqueCapabilities,
+};
+use crate::{ActionKey, Actor};
 use crate::{ActorId, Battle, PreparedTechnique, Rejection};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -33,25 +37,16 @@ impl ComboHistory {
     pub fn is_empty(self) -> bool {
         self == Self::default()
     }
-    fn record(&mut self, capabilities: TechniqueCapabilities) {
-        match capabilities.family {
-            Some(ArteFamily::Basic) => self.basic = true,
-            Some(ArteFamily::Advanced) => self.advanced = true,
-            Some(ArteFamily::Arcane) => self.arcane = true,
-            Some(ArteFamily::Finisher) => {
-                self.basic = true;
-                self.advanced = true;
-                self.arcane = true;
-                self.finisher = true;
-            }
-            None => {}
-        }
-        match capabilities.regal_family {
-            Some(RegalArteFamily::Ground) => self.ground = true,
-            Some(RegalArteFamily::AntiAir) => self.anti_air = true,
-            Some(RegalArteFamily::Aerial) => self.aerial = true,
-            None => {}
-        }
+
+    fn record(&mut self, caps: TechniqueCapabilities) {
+        let finisher = caps.family == Some(Finisher);
+        self.finisher |= finisher;
+        self.basic |= finisher || caps.family == Some(Basic);
+        self.advanced |= finisher || caps.family == Some(Advanced);
+        self.arcane |= finisher || caps.family == Some(Arcane);
+        self.ground |= caps.regal_family == Some(Ground);
+        self.anti_air |= caps.regal_family == Some(AntiAir);
+        self.aerial |= caps.regal_family == Some(Aerial);
     }
 }
 
@@ -88,14 +83,24 @@ pub struct InputIntent {
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct ActionCandidate {
-    pub action: crate::ActionKey,
+    pub action: ActionKey,
     pub range: [f32; 2],
+}
+
+impl ActorId {
+    pub(crate) fn request(self, action: ActionKey, target: Self) -> crate::ActionRequest {
+        crate::ActionRequest {
+            actor: self,
+            action,
+            target,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum BufferedAction {
     Normal(crate::NormalAttack),
-    Technique(crate::ActionKey),
+    Technique(ActionKey),
 }
 
 /// History and pending successor of one active combo. Idle and interruption reset it together.
@@ -103,7 +108,7 @@ pub(crate) enum BufferedAction {
 pub(crate) struct Combo {
     pub history: ComboHistory,
     pub ability_plus_used: bool,
-    pub last: Option<crate::ActionKey>,
+    pub last: Option<ActionKey>,
     pub normal_links: u8,
     /// Bitset of NormalAttack variants admitted during this combo.
     pub normal_kinds: u8,
@@ -117,7 +122,7 @@ impl Combo {
         u32::from(self.normal_links) * RECOVERY_PER_LINK
     }
 
-    pub fn record(&mut self, action: crate::ActionKey, technique: Option<TechniqueCapabilities>) {
+    pub fn record(&mut self, action: ActionKey, technique: Option<TechniqueCapabilities>) {
         if let Some(capabilities) = technique {
             if capabilities.family == Some(ArteFamily::Basic) && self.history.basic {
                 self.ability_plus_used = true;
@@ -132,17 +137,28 @@ impl Combo {
         self.buffered = None;
     }
 
-    fn basic_family_available(self, action: crate::ActionKey, traits: ComboTraits) -> bool {
-        if self.history.basic && !self.history.advanced && !self.history.arcane {
-            traits.ability_plus && !self.ability_plus_used && self.last != Some(action)
-        } else {
-            !self.history.basic
-                && (traits.super_chain || !self.history.advanced && !self.history.arcane)
+    fn admits(self, row: PreparedTechnique, traits: ComboTraits) -> bool {
+        let h = self.history;
+        match (row.capabilities.regal_family, row.capabilities.family) {
+            (Some(Ground), _) => !h.ground,
+            (Some(AntiAir), _) => !h.anti_air,
+            (Some(Aerial), _) => !h.aerial,
+            (_, Some(Basic)) if h.basic => {
+                !h.advanced
+                    && !h.arcane
+                    && traits.ability_plus
+                    && !self.ability_plus_used
+                    && self.last != Some(row.action)
+            }
+            (_, Some(Basic)) => traits.super_chain || !h.advanced && !h.arcane,
+            (_, Some(Advanced)) => !h.advanced && (traits.super_chain || !h.arcane),
+            (_, Some(Arcane)) => !h.arcane,
+            _ => true,
         }
     }
 }
 
-impl crate::Actor {
+impl Actor {
     pub(crate) fn weapon_range(&self, [minimum, maximum]: [f32; 2]) -> [f32; 2] {
         if !self.equipment.dagger_reach {
             return [minimum, maximum];
@@ -160,7 +176,16 @@ impl crate::Actor {
 }
 
 impl PreparedTechnique {
-    pub(crate) fn adjusted_range(&self, owner: &crate::Actor, range: [f32; 2]) -> [f32; 2] {
+    pub(crate) fn approach_reach(&self, owner: &Actor, autonomous: bool) -> [f32; 2] {
+        let reach = if autonomous {
+            self.ai_range
+        } else {
+            self.player_range
+        };
+        self.adjusted_range(owner, reach)
+    }
+
+    fn adjusted_range(&self, owner: &Actor, range: [f32; 2]) -> [f32; 2] {
         if self.capabilities.uses_weapon_reach {
             owner.weapon_range(range)
         } else {
@@ -179,7 +204,7 @@ impl Battle {
         }
     }
 
-    pub(crate) fn selection_range(&self, actor: ActorId, action: crate::ActionKey) -> [f32; 2] {
+    pub(crate) fn selection_range(&self, actor: ActorId, action: ActionKey) -> [f32; 2] {
         if let Some(row) = self.prepared.technique(actor, action) {
             return self.selection_technique(actor, *row).player_range;
         }
@@ -198,7 +223,7 @@ impl Battle {
             .technique(actor, self.runtime[actor.index()].combo.last?)
     }
 
-    pub(crate) fn action_family_available(&self, actor: ActorId, action: crate::ActionKey) -> bool {
+    pub(crate) fn action_family_available(&self, actor: ActorId, action: ActionKey) -> bool {
         let Some(row) = self.prepared.technique(actor, action) else {
             return true;
         };
@@ -213,41 +238,23 @@ impl Battle {
         actor: ActorId,
         row: PreparedTechnique,
     ) -> bool {
-        let owner = &self.actors[actor.index()];
-        let selection = self.runtime[actor.index()].combo;
-        let history = selection.history;
-        if let Some(family) = row.capabilities.regal_family {
-            match family {
-                RegalArteFamily::Ground => !history.ground,
-                RegalArteFamily::AntiAir => !history.anti_air,
-                RegalArteFamily::Aerial => !history.aerial,
-            }
-        } else {
-            match row.capabilities.family {
-                Some(ArteFamily::Basic) => {
-                    selection.basic_family_available(row.action, owner.equipment.combo_traits)
-                }
-                Some(ArteFamily::Advanced) => {
-                    !history.advanced
-                        && (owner.equipment.combo_traits.super_chain || !history.arcane)
-                }
-                Some(ArteFamily::Arcane) => !history.arcane,
-                _ => true,
-            }
-        }
+        let i = actor.index();
+        self.runtime[i]
+            .combo
+            .admits(row, self.actors[i].equipment.combo_traits)
     }
 
     pub(crate) fn player_arte_height_allows(
         &self,
         actor: ActorId,
-        action: crate::ActionKey,
+        action: ActionKey,
         height: f32,
     ) -> bool {
         let Some(row) = self.prepared.technique(actor, action) else {
             return false;
         };
         let grounded = height <= crate::movement::GROUND_TOLERANCE;
-        let minimum = if row.capabilities.regal_family == Some(RegalArteFamily::Aerial) {
+        let minimum = if row.capabilities.regal_family == Some(Aerial) {
             175.
         } else {
             150.
@@ -264,8 +271,8 @@ impl Battle {
     ) -> bool {
         let traits = self.actors[actor.index()].equipment.combo_traits;
         match capabilities.regal_family {
-            Some(RegalArteFamily::Ground | RegalArteFamily::AntiAir) => grounded,
-            Some(RegalArteFamily::Aerial) => aerial,
+            Some(Ground | AntiAir) => grounded,
+            Some(Aerial) => aerial,
             None => grounded || aerial && capabilities.aerial && traits.aerial_arte,
         }
     }
@@ -282,8 +289,8 @@ impl Battle {
     pub(crate) fn chain_descriptor_available(
         &self,
         actor: ActorId,
-        action: crate::ActionKey,
-        selection: Option<crate::ActionKey>,
+        action: ActionKey,
+        selection: Option<ActionKey>,
     ) -> bool {
         self.chain_descriptor_available_at(actor, action, self.random, selection)
     }
@@ -291,9 +298,9 @@ impl Battle {
     pub(crate) fn chain_descriptor_available_at(
         &self,
         actor: ActorId,
-        action: crate::ActionKey,
+        action: ActionKey,
         random: crate::Random,
-        selection: Option<crate::ActionKey>,
+        selection: Option<ActionKey>,
     ) -> bool {
         let Some(command) = self.prepared.technique(actor, action) else {
             return true;
@@ -312,29 +319,18 @@ impl Battle {
         let Some(current) = self.combo_technique(actor) else {
             return true;
         };
-        if next.capabilities.regal_family.is_some() {
-            !matches!(
-                (
-                    current.capabilities.regal_family,
-                    next.capabilities.regal_family
-                ),
-                (
-                    Some(RegalArteFamily::Ground),
-                    Some(RegalArteFamily::Ground | RegalArteFamily::Aerial)
-                ) | (
-                    Some(RegalArteFamily::AntiAir),
-                    Some(RegalArteFamily::AntiAir)
-                ) | (Some(RegalArteFamily::Aerial), Some(RegalArteFamily::Aerial))
-            )
-        } else if matches!(
-            (current.capabilities.family, next.capabilities.family),
-            (Some(ArteFamily::Basic), Some(ArteFamily::Advanced))
-                | (Some(ArteFamily::Advanced), Some(ArteFamily::Arcane))
-        ) {
-            !self.is_direct_arte_upgrade(actor, current.catalogue, next.catalogue)
-        } else {
-            current.capabilities.family != next.capabilities.family
-                || matches!(next.capabilities.family, Some(ArteFamily::Basic) | None)
+        let from = current.capabilities;
+        let to = next.capabilities;
+        if let Some(family) = to.regal_family {
+            return from.regal_family != Some(family)
+                && !(from.regal_family == Some(Ground) && family == Aerial);
+        }
+        match (from.family, to.family) {
+            (Some(Basic), Some(Advanced)) | (Some(Advanced), Some(Arcane)) => {
+                !self.is_direct_arte_upgrade(actor, current.catalogue, next.catalogue)
+            }
+            (_, Some(Basic) | None) => true,
+            (prev, next) => prev != next,
         }
     }
 
@@ -351,7 +347,7 @@ impl Battle {
     pub(crate) fn action_candidate(
         &self,
         actor: ActorId,
-        action: crate::ActionKey,
+        action: ActionKey,
         range: [f32; 2],
     ) -> Result<ActionCandidate, Rejection> {
         self.approach_candidate(actor, action, range, false, None)
@@ -360,10 +356,10 @@ impl Battle {
     pub(crate) fn approach_candidate(
         &self,
         actor: ActorId,
-        action: crate::ActionKey,
+        action: ActionKey,
         mut range: [f32; 2],
         jump_before_attack: bool,
-        approach: Option<crate::ActionKey>,
+        approach: Option<ActionKey>,
     ) -> Result<ActionCandidate, Rejection> {
         let owner = &self.actors[actor.index()];
         let definition = self
@@ -377,15 +373,13 @@ impl Battle {
             return Err(Rejection::Unavailable);
         }
         if let Some(command) = self.prepared.technique(actor, action) {
-            let effective = self.selection_technique(actor, *command);
             if (!jump_before_attack && !self.aerial_arte_available(actor, command.capabilities))
                 || !self.technique_family_available(
                     actor,
                     self.combo_descriptor(actor, *command, self.random, approach),
                 )
-                || self.prepared.special_guard(actor).is_some_and(|row| {
-                    row == action && !self.special_guard_admission_allowed(actor, action)
-                })
+                || (self.prepared.special_guard(actor) == Some(action)
+                    && !self.special_guard_admission_allowed(actor, action))
             {
                 return Err(Rejection::Unavailable);
             }
@@ -400,7 +394,8 @@ impl Battle {
                 self.check_technique_selection(actor, action, approach)?
             };
             range = if selected == action {
-                effective.adjusted_range(owner, range)
+                self.selection_technique(actor, *command)
+                    .adjusted_range(owner, range)
             } else {
                 // Keep the learned command for combo and queue checks. Approach
                 // using the same finisher that supplied the TP quote.
@@ -408,18 +403,12 @@ impl Battle {
                     .prepared
                     .technique(actor, selected)
                     .ok_or(Rejection::Unavailable)?;
-                let reach = if owner.control == crate::Control::Auto
-                    && self.pending_technique(actor) != Some(action)
-                {
-                    finisher.ai_range
-                } else {
-                    finisher.player_range
-                };
-                finisher.adjusted_range(owner, reach)
+                let autonomous = owner.control == crate::Control::Auto
+                    && self.pending_technique(actor) != Some(action);
+                finisher.approach_reach(owner, autonomous)
             };
         } else {
-            if (normal == Some(crate::NormalAttack::Rising)
-                && owner.conditions.effective().contains(Condition::Heavy))
+            if (normal == Some(crate::NormalAttack::Rising) && owner.heavy())
                 || (!owner.overlimit.is_active() && self.prepared.is_spirit_summon(action))
             {
                 return Err(Rejection::Unavailable);

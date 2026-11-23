@@ -21,9 +21,9 @@ impl NativeHost<'_> {
     pub(crate) fn battle_party_check(
         &mut self,
         args: &[NativeValue],
-        memory: &mut Memory,
+        _: &mut Memory,
     ) -> Result<NativeResult, String> {
-        let result = self.party(NativeCall::FindPartyMember, args, memory)?;
+        let result = self.find_party_member(&args[0])?;
         if self
             .world
             .party

@@ -33,11 +33,7 @@ pub struct SummonFrame {
     pub flash_active: bool,
 }
 
-#[derive(Clone, Copy)]
-struct Placement {
-    position: [f32; 3],
-    heading: f32,
-}
+use crate::action_scene::Placement;
 
 #[derive(Clone)]
 struct Entry {
@@ -173,22 +169,7 @@ impl Battle {
             pitch: vertical.atan2(distance).to_degrees(),
             yaw: 90.,
         };
-        let placements = self
-            .actors
-            .iter()
-            .map(|actor| Placement {
-                position: [
-                    actor.position[0],
-                    if actor.movement.flying {
-                        actor.movement.hover_height
-                    } else {
-                        crate::movement::GROUND_TOLERANCE
-                    },
-                    actor.position[2],
-                ],
-                heading: actor.heading,
-            })
-            .collect();
+        let placements = self.formation(None);
         let generation = self
             .summon_entry
             .generation
@@ -215,35 +196,20 @@ impl Battle {
             owner.guard.active = false;
             owner.guard.recovery = 0;
         }
-        for id in std::mem::take(&mut self.volleys).keys() {
-            cues.push(Cue::Interrupted { action: *id });
-        }
-        for projectile in self.projectiles.keys().copied().collect::<Vec<_>>() {
-            self.expire_projectile(projectile, cues);
-        }
-        self.retire_weapon_flights();
+        self.retire_scene_attacks(cues);
         if let Some(models) = &mut self.models {
             models.clear_draw_movement();
         }
         cues.push(Cue::ClearEffects);
         let caster = &self.actors[actor.index()];
         cues.push(Cue::Effect(crate::EffectRequest {
-            owner: actor,
-            target: actor,
-            appearance: definition.effect,
-            origin: caster.position,
-            heading: caster.heading,
             follow: Some(crate::EffectFollow::Actor(actor)),
-            scale: 1.,
-            tint: Default::default(),
+            ..definition
+                .effect
+                .at(actor, actor, caster.position, caster.heading)
         }));
         if let Some(sound) = definition.sound {
-            cues.push(Cue::Sound {
-                actor,
-                sound,
-                position: caster.position,
-                priority: 1,
-            });
+            cues.push(Cue::sound(actor, sound, caster.position, 1));
         }
         self.summon_entry = State {
             entry: Some(Entry {
@@ -315,13 +281,7 @@ impl Battle {
     fn restore_summon_actors(&mut self, caster: ActorId, placements: &[Placement]) {
         for (index, saved) in placements.iter().enumerate() {
             let id = ActorId(index as u8);
-            let actor = &mut self.actors[index];
-            actor.position = saved.position;
-            actor.heading = saved.heading;
-            actor.facing_direction = crate::direction_from_heading(saved.heading);
-            actor.movement.forward = 0.;
-            actor.movement.vertical = 0.;
-            actor.movement.acceleration = 0.;
+            let actor = self.restore_placement(index, *saved);
             actor.movement.gravity = if actor.movement.flying {
                 0.
             } else {
@@ -334,46 +294,40 @@ impl Battle {
                 continue;
             }
             if id == caster || actor.side == Side::Enemy {
-                let model = self
+                use crate::{Pose, state::ActorTask};
+                let mut idle_pose = None;
+                if let Some(model) = self
                     .models
                     .as_ref()
-                    .and_then(|models| models.definition(id));
-                let idle_pose = model.and_then(|model| {
-                    let clip = model.idle_motions[0]?;
-                    Some((
-                        MotionBinding {
-                            model: model.resource,
-                            clip,
-                        },
-                        crate::Pose {
+                    .and_then(|models| models.definition(id))
+                {
+                    let resource = model.resource;
+                    let binding = |clip| MotionBinding {
+                        model: resource,
+                        clip,
+                    };
+                    idle_pose = model.idle_motions[0].map(|clip| {
+                        let pose = Pose {
                             repeat: true,
                             blend: RECOVERY_IDLE_BLEND,
                             ..Default::default()
-                        },
-                    ))
-                });
-                if id != caster
-                    && let Some(model) =
-                        model.filter(|m| m.motions.contains_key(&ENEMY_RESUME_CLIP))
-                {
-                    self.request_pose(
-                        id,
-                        Some(MotionBinding {
-                            model: model.resource,
-                            clip: ENEMY_RESUME_CLIP,
-                        }),
-                        crate::Pose::default(),
-                    );
+                        };
+                        (binding(clip), pose)
+                    });
+                    if id != caster && model.motions.contains_key(&ENEMY_RESUME_CLIP) {
+                        self.request_pose(id, Some(binding(ENEMY_RESUME_CLIP)), Pose::default());
+                    }
                 }
+                // Restoration includes the first recovery visit.
+                let duration = if id == caster {
+                    CASTER_RECOVERY
+                } else {
+                    ENEMY_RECOVERY
+                };
                 self.set_task(
                     index,
-                    crate::state::ActorTask::Recovering {
-                        // Restoration includes the first recovery visit.
-                        remaining: (if id == caster {
-                            CASTER_RECOVERY
-                        } else {
-                            ENEMY_RECOVERY
-                        }) - 1,
+                    ActorTask::Recovering {
+                        remaining: duration - 1,
                         after_hit: false,
                         idle_pose,
                     },

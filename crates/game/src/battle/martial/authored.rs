@@ -1,8 +1,6 @@
 //! Bind the party action table to the encounter's model, sound, and effect banks.
 use super::Technique;
-use crate::battle::{
-    authored::audio_or_movement, encounter::resources::Resources, model::ModelSource, normal,
-};
+use crate::battle::{authored::audio_or_movement, encounter::resources::Resources, normal};
 use anyhow::{Context, Result, ensure};
 use resonance_battle::{AttackEvent, AttackPose, Playback, PreparedAttack};
 use resonance_content::{
@@ -251,30 +249,20 @@ impl ModelTrack<'_> {
         command: &TrackEvent<S, V>,
         other: impl FnOnce(&mut Resources<'_>) -> Result<Option<AttackEvent>>,
     ) -> Result<()> {
-        let hit = |resources: &mut Resources<'_>, source| {
-            resources
-                .prepared
-                .native_hit(source, resources.recoil, resources.sound, self.bank)
-        };
         let event = match command {
             Event::Pose(value) => AttackEvent::Pose(self.model.action_pose(*value)?),
-            Event::Contact(contact) => {
-                if let Some(trail) = normal::contact_trail(contact, self.manual_trails)? {
-                    events.push((at, trail));
-                }
-                normal::contact_event(contact, Some(self.model), hit(resources, &contact.hit)?)?
-            }
-            Event::Throw {
-                slot,
-                flight,
-                radius,
-                hit: source,
-            } => AttackEvent::Throw(std::sync::Arc::new(normal::flight(
-                *slot,
-                *flight,
-                *radius,
-                hit(resources, source)?,
-            ))),
+            Event::Contact(_) | Event::Throw { .. } => normal::weapon_event(
+                command,
+                Some(self.model),
+                self.manual_trails,
+                at,
+                events,
+                |hit| {
+                    resources
+                        .prepared
+                        .native_hit(hit, resources.recoil, resources.sound, self.bank)
+                },
+            )?,
             Event::Projectile {
                 member: ProjectileRef::Named(key),
                 ..
@@ -312,15 +300,48 @@ impl ModelTrack<'_> {
     }
 }
 
+/// A finishing pose waits for the floor. Otherwise blend back to idle.
+/// A form can explicitly hold the current pose in either slot.
+pub(in crate::battle) fn finish_track(
+    events: &mut Vec<(u16, AttackEvent)>,
+    at: u16,
+    finish: Option<ActionPose>,
+    blend: u8,
+    pose: impl FnOnce(ActionPose) -> Result<Option<AttackPose>>,
+) -> Result<()> {
+    let event = if let Some(finish) = finish {
+        AttackEvent::Land {
+            pose: pose(finish)?,
+            effect: None,
+            settle: None,
+            recovery_pose: None,
+        }
+    } else {
+        let idle = ActionPose {
+            clip: crate::battle::model::MotionRole::Idle.id(),
+            start: 0.,
+            end: None,
+            rate: 0.5,
+            blend,
+            repeat: true,
+        };
+        let Some(idle) = pose(idle)? else {
+            return Ok(());
+        };
+        AttackEvent::Pose(idle)
+    };
+    events.push((at, event));
+    Ok(())
+}
+
 impl Technique<'_> {
     pub(super) fn prepare_authored_attack(
         self,
         resources: &mut Resources<'_>,
-        model: Option<&resonance_battle::ModelDefinition>,
         attack: &mut Attack,
     ) -> Result<PreparedAttack> {
-        let mut definition = self.prepare_track(resources, model, attack, None)?;
-        self.append_callbacks(resources, model, attack, &mut definition.events)?;
+        let mut definition = self.prepare_track(resources, attack, None)?;
+        self.append_callbacks(resources, attack, &mut definition.events)?;
         super::default_notice(&mut definition.events);
         definition.events.sort_by_key(|(at, _)| *at);
         Ok(definition)
@@ -329,11 +350,10 @@ impl Technique<'_> {
     pub(super) fn prepare_track(
         self,
         resources: &mut Resources<'_>,
-        model: Option<&resonance_battle::ModelDefinition>,
         attack: &mut Attack,
         continuation: Option<Continuation>,
     ) -> Result<PreparedAttack> {
-        let model = model.context("missing martial action model")?;
+        let model = self.model;
         let opening = continuation.is_none();
         bind_motions(attack, self.motions);
         resolve_timing(attack, continuation, |clip| {
@@ -353,10 +373,6 @@ impl Technique<'_> {
                 .clone()
         } else {
             resources.techniques.clone()
-        };
-        let pose = |source: ActionPose| -> Result<AttackPose> {
-            crate::battle::model::action_pose(Some(model), source)
-                .context("missing martial action pose")
         };
         // Grounded arte movement loses this speed each gameplay tick.
         const GROUND_BRAKING: f32 = 0.55;
@@ -382,11 +398,11 @@ impl Technique<'_> {
             local: local.as_ref(),
             manual_trails: attack.manual_trails,
         };
-        let empty = resources.party_null_motions.get(self.owner).copied();
+        let empty = self.performer.null_motions;
         for (at, event) in &attack.events {
             if let Event::Pose(value) = event
                 && !model.motions.contains_key(&value.clip)
-                && empty.is_some_and(|slots| slots.contains(&value.clip))
+                && empty.contains(&value.clip)
             {
                 continue;
             }
@@ -395,7 +411,7 @@ impl Technique<'_> {
                 audio_or_movement(event, true, |key, role| {
                     if role == Role::ActionVoice {
                         resources.voices.absolute_keyed(
-                            ModelSource::Party(self.owner.clone()),
+                            self.performer.source.clone(),
                             Some(key),
                             &mut resources.sound,
                         )
@@ -417,30 +433,20 @@ impl Technique<'_> {
                     if pose.clip == 0 && pose.start == 0. && pose.end.is_none()
                         && pose.rate == 0.5)
             });
-        if let Some(finish_pose) = attack.finish_pose {
-            // The strike and launch keep their own times. Only the final
-            // pose waits for the floor, with its own blend and motion.
-            events.push((
+        if attack.finish_pose.is_some() || !already_idle {
+            // Strike and launch keep their own times even when a finish pose waits.
+            finish_track(
+                &mut events,
                 attack.duration,
-                AttackEvent::Land {
-                    pose: Some(pose(finish_pose)?),
-                    effect: None,
-                    settle: None,
-                    recovery_pose: None,
+                attack.finish_pose,
+                u8::try_from(attack.recovery).unwrap_or(u8::MAX),
+                |pose| {
+                    model
+                        .action_pose(pose)
+                        .context("missing martial action pose")
+                        .map(Some)
                 },
-            ));
-        } else if !already_idle {
-            events.push((
-                attack.duration,
-                AttackEvent::Pose(pose(ActionPose {
-                    clip: crate::battle::model::MotionRole::Idle.id(),
-                    start: 0.,
-                    end: None,
-                    rate: 0.5,
-                    blend: u8::try_from(attack.recovery).unwrap_or(u8::MAX),
-                    repeat: true,
-                })?),
-            ));
+            )?;
         }
         if let Some(member) = attack.effect.filter(|_| attack.skill_effects && opening) {
             events.push((
@@ -463,7 +469,6 @@ impl Technique<'_> {
     pub(super) fn append_callbacks(
         self,
         resources: &mut Resources<'_>,
-        model: Option<&resonance_battle::ModelDefinition>,
         attack: &mut Attack,
         events: &mut Vec<(u16, AttackEvent)>,
     ) -> Result<()> {
@@ -485,9 +490,9 @@ impl Technique<'_> {
             events.push((
                 at,
                 resources.skill_presentation(
-                    Some(self.owner),
+                    Some(self.performer),
                     Some(self.catalogue),
-                    model,
+                    Some(self.model),
                     event,
                 )?,
             ));

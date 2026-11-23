@@ -297,6 +297,49 @@ pub(crate) fn enter_hurt(target: &mut Actor) {
     target.movement.braking = 0.275;
 }
 
+impl ActorTask {
+    pub(crate) const AFTER_HIT: Self = Self::Recovering {
+        remaining: 0,
+        after_hit: true,
+        idle_pose: None,
+    };
+
+    fn recovering_from_hit(&self) -> bool {
+        use ActorTask::{Hurt, Knockdown, Paralysis, Recovering, Sleeping, Stunned};
+        matches!(
+            self,
+            Hurt { .. }
+                | Paralysis { .. }
+                | Knockdown(_)
+                | Sleeping
+                | Stunned { .. }
+                | Recovering {
+                    after_hit: true,
+                    ..
+                }
+                | Self::Mobility(
+                    Mobility::Breakfall
+                        | Mobility::Landing {
+                            breakfall: true,
+                            ..
+                        }
+                )
+        )
+    }
+}
+
+impl Actor {
+    /// Integrate the impulse before resolving contact with the floor.
+    pub(crate) fn advance_recoil(&mut self, activity: Activity) -> bool {
+        self.movement
+            .integrate_along(&mut self.position, self.reaction.direction);
+        self.movement.brake(self.position[1], activity);
+        let landed = !self.airborne() && self.movement.vertical <= 0.;
+        crate::movement::floor(self);
+        landed
+    }
+}
+
 impl Battle {
     pub(crate) fn begin_hurt(
         &mut self,
@@ -313,7 +356,7 @@ impl Battle {
 
     /// A failed paralysis check stalls this command without paying its cost.
     pub(crate) fn begin_paralysis(&mut self, actor: ActorId, cues: &mut Vec<crate::Cue>) -> u8 {
-        const PARALYSIS_TICKS: u8 = 60;
+        let remaining = 60;
         let index = actor.index();
         self.interrupt_actor(actor, cues);
         let owner = &mut self.actors[index];
@@ -329,18 +372,13 @@ impl Battle {
         } else {
             crate::movement::GRAVITY
         };
-        self.set_task(
-            index,
-            ActorTask::Paralysis {
-                remaining: PARALYSIS_TICKS,
-            },
-        );
+        self.set_task(index, ActorTask::Paralysis { remaining });
         cues.push(crate::Cue::Paralyzed { actor });
         self.model_requests.push(crate::ModelRequest::Hurt {
             actor,
             alternate: true,
         });
-        PARALYSIS_TICKS
+        remaining
     }
 
     pub(crate) fn advance_paralysis(&mut self, actor: ActorId, remaining: u8) -> bool {
@@ -348,33 +386,17 @@ impl Battle {
         if self.actors[index].hit_stop > 0 {
             return true;
         }
-        let owner = &mut self.actors[index];
-        owner
-            .movement
-            .integrate_along(&mut owner.position, owner.reaction.direction);
-        owner.movement.brake(owner.position[1], Activity::Hurt);
-        crate::movement::floor(owner);
-        if remaining == 0 {
+        self.actors[index].advance_recoil(Activity::Hurt);
+        let next = if let Some(remaining) = remaining.checked_sub(1) {
+            ActorTask::Paralysis { remaining }
+        } else {
             self.model_requests.push(crate::ModelRequest::Common {
                 actor,
                 pose: crate::CommonPose::Idle,
             });
-            self.set_task(
-                index,
-                ActorTask::Recovering {
-                    remaining: 0,
-                    after_hit: true,
-                    idle_pose: None,
-                },
-            );
-        } else {
-            self.set_task(
-                index,
-                ActorTask::Paralysis {
-                    remaining: remaining - 1,
-                },
-            );
-        }
+            ActorTask::AFTER_HIT
+        };
+        self.set_task(index, next);
         true
     }
 
@@ -390,13 +412,11 @@ impl Battle {
         self.try_spell_revenge(id, input, cues)?;
         let actor = &mut self.actors[index];
         actor.reaction.recoil.advance_delay(&mut actor.movement);
+        let next = ActorTask::Hurt {
+            remaining: remaining.saturating_sub(1),
+        };
         if actor.hit_stop > 0 || actor.reaction.recoil.delay > 0 {
-            self.set_task(
-                index,
-                ActorTask::Hurt {
-                    remaining: remaining.saturating_sub(1),
-                },
-            );
+            self.set_task(index, next);
             return Ok(true);
         }
         let kind = actor.reaction.recoil.kind;
@@ -446,18 +466,9 @@ impl Battle {
             return Ok(true);
         }
         let actor = &mut self.actors[index];
-        actor
-            .movement
-            .integrate_along(&mut actor.position, actor.reaction.direction);
-        actor.movement.brake(actor.position[1], Activity::Hurt);
-        let landed = !actor.airborne() && actor.movement.vertical <= 0.;
-        crate::movement::floor(actor);
+        let landed = actor.advance_recoil(Activity::Hurt);
         let standing = landed && !kind.contact();
-        let timer_finished = if standing {
-            remaining == 0
-        } else {
-            remaining <= 1
-        };
+        let timer_finished = remaining <= u32::from(!standing);
         if !hold_combo
             && (landed || (!kind.contact() && actor.reaction.recover_in_air))
             && (kind.breakfall_allowed() || timer_finished)
@@ -478,24 +489,12 @@ impl Battle {
                 }
                 self.initialize_knockdown_window(index, cues);
             } else if standing {
-                self.set_task(
-                    index,
-                    ActorTask::Recovering {
-                        remaining: 0,
-                        after_hit: true,
-                        idle_pose: None,
-                    },
-                );
+                self.set_task(index, ActorTask::AFTER_HIT);
             } else {
                 self.enter_idle(id);
             }
         } else {
-            self.set_task(
-                index,
-                ActorTask::Hurt {
-                    remaining: remaining.saturating_sub(1),
-                },
-            );
+            self.set_task(index, next);
         }
         Ok(true)
     }
@@ -520,28 +519,7 @@ impl Battle {
             models.preserve_pose_through(id, self.update + 1);
         }
         let actor = &self.actors[index];
-        let mobility = self.runtime[index].task().mobility();
-        let after_hit = matches!(
-            self.runtime[index].task(),
-            ActorTask::Hurt { .. }
-                | ActorTask::Paralysis { .. }
-                | ActorTask::Knockdown(_)
-                | ActorTask::Sleeping
-                | ActorTask::Stunned { .. }
-                | ActorTask::Recovering {
-                    after_hit: true,
-                    ..
-                }
-        ) || matches!(
-            mobility,
-            Some(
-                Mobility::Breakfall
-                    | Mobility::Landing {
-                        breakfall: true,
-                        ..
-                    }
-            )
-        );
+        let after_hit = self.runtime[index].task().recovering_from_hit();
         let delay = if self.pending_technique(id).is_some() {
             crate::decision::QUEUED_COMMAND_DELAY
         } else if matches!(actor.control, Control::Auto | Control::Enemy)

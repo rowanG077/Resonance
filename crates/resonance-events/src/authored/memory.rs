@@ -2,14 +2,9 @@
 use super::*;
 
 const POINT: Type = Type::Handle("game::memory::Circle");
-const MESSAGE: Type = Type::Enum {
-    name: "game::memory::Message",
-    variants: &[
-        variant("Tutorial", 0, &[]),
-        variant("Unlock", 1, &[]),
-        variant("NoGem", 2, &[]),
-    ],
-};
+field_types! {
+    MESSAGE: memory::Message = enum { Tutorial = 0, Unlock = 1, NoGem = 2 }
+}
 
 fn message(h: &NativeHost<'_>, id: i32) -> Result<ResolvedMessage, String> {
     let text = &h.resources.memory_circle_text;
@@ -25,12 +20,7 @@ fn message(h: &NativeHost<'_>, id: i32) -> Result<ResolvedMessage, String> {
     Ok(ResolvedMessage::from_spans(spans))
 }
 
-fn choose(
-    h: &mut NativeHost<'_>,
-    text: ResolvedMessage,
-    first_line: u8,
-    last_line: u8,
-) -> Result<NativeResult, String> {
+fn choose(h: &mut NativeHost<'_>, text: ResolvedMessage, first_line: u8, last_line: u8) -> Reply {
     let (notice, choice) = h.world.show_choice_notice(text, first_line, last_line)?;
     h.suspend(Wait::Choice {
         result: choice,

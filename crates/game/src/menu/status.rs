@@ -39,7 +39,7 @@ impl Menu {
         else {
             return Some(default);
         };
-        let progress = self.checkpoint.as_ref()?.progress();
+        let progress = self.progress()?;
         let selector = appearance::story_costume(
             u32::from(u8::from(role)),
             progress.script_globals[usize::from(appearance::ANGEL_PROGRESS / 4)],
@@ -103,14 +103,10 @@ impl Menu {
         if costumes {
             let costume = match choice {
                 Choice::Default => self.default_costume(self.member())?.clone(),
-                Choice::Title(key) => self
-                    .resources
-                    .as_ref()?
-                    .data
-                    .titles
-                    .get(key)?
-                    .costume
-                    .clone()?,
+                Choice::Title(key) => {
+                    let titles = &self.resources.as_ref()?.data.titles;
+                    titles.get(key)?.costume.clone()?
+                }
             };
             self.checkpoint.as_mut()?.progress_mut().party.members[index].costume = costume;
         } else if let Choice::Title(key) = choice {

@@ -17,52 +17,24 @@ const HOLD_CLIP: u16 = ServiceMotion::HoldBlock as u16;
 const PUSH_CLIP: u16 = ServiceMotion::PushBlock as u16;
 
 #[derive(Clone, Copy)]
-enum Direction {
-    North,
-    East,
-    South,
-    West,
-}
+struct Direction([f32; 2]);
+
 impl Direction {
     fn nearest([x, y]: [f32; 2]) -> Self {
-        match (x.abs() > y.abs(), x > 0., y > 0.) {
-            (true, true, _) => Self::East,
-            (true, false, _) => Self::West,
-            (false, _, true) => Self::South,
-            (false, _, false) => Self::North,
-        }
+        let axis = if x.abs() > y.abs() { 0 } else { 1 };
+        let mut v = [0.; 2];
+        v[axis] = if [x, y][axis] > 0. { 1. } else { -1. };
+        Self(v)
     }
     fn vector(self) -> [f32; 2] {
-        match self {
-            Self::North => [0., -1.],
-            Self::East => [1., 0.],
-            Self::South => [0., 1.],
-            Self::West => [-1., 0.],
-        }
-    }
-    fn heading(self) -> f32 {
-        match self {
-            Self::North => 0.,
-            Self::East => 90.,
-            Self::South => 180.,
-            Self::West => 270.,
-        }
+        self.0
     }
 }
-#[derive(Clone, Copy)]
-enum Movement {
-    Push,
-    Pull,
+
+fn same_clip(a: &Animation, b: &Animation) -> bool {
+    a.resource == b.resource && a.source == b.source && a.slot == b.slot
 }
-#[derive(Clone)]
-enum Phase {
-    Holding,
-    Moving {
-        delta: [f32; 2],
-        remaining: u8,
-        movement: Movement,
-    },
-}
+
 #[derive(Clone)]
 struct Grip {
     block: i32,
@@ -72,7 +44,9 @@ struct Grip {
     model: u32,
     motions: [Animation; 3],
     facing: Direction,
-    phase: Phase,
+    // Signed ticks to the next cell boundary. Positive pushes, negative pulls,
+    // and zero holds in place. Input cannot interrupt a partial cell.
+    remaining: i16,
 }
 #[derive(Default, Clone)]
 pub(super) struct Blocks {
@@ -82,10 +56,7 @@ impl Blocks {
     pub fn settle(&mut self, world: &mut GameWorld, mesh: &WalkMesh) {
         // A push can move other blocks through the room script. Check support
         // between cells so a linked block crossing a pit finishes the same step.
-        if !matches!(
-            self.grip.as_ref().map(|g| &g.phase),
-            Some(Phase::Moving { .. })
-        ) {
+        if self.grip.as_ref().is_none_or(|g| g.remaining == 0) {
             mesh.with_world_actors(world).settle_scenery(world);
         }
     }
@@ -93,7 +64,7 @@ impl Blocks {
         self.grip.is_some()
     }
     pub fn target(world: &GameWorld) -> Option<i32> {
-        let player = world.actors.get(&world.controlled_actor)?;
+        let player = super::player(world)?;
         world.actor_order().iter().copied().find(|id| {
             world.actors.get(id).is_some_and(|block| {
                 // Visibility only controls drawing; radar-hidden blocks still
@@ -108,20 +79,22 @@ impl Blocks {
         mesh: &WalkMesh,
         input: FieldInput,
     ) -> Result<()> {
-        if !self.active() && (!events.player_has_control() || !input.pressed(Button::Accept)) {
-            return Ok(());
-        }
-        let mesh = &mesh.with_world_actors(&events.world);
-        if self.grip.is_none() {
+        let Some(grip) = self.grip.as_mut() else {
             let world = &events.world;
-            if !world.input_enabled || world.mapped_input_disabled || !input.pressed(Button::Accept)
+            if !events.player_has_control()
+                || !input.pressed(Button::Accept)
+                || !world.input_enabled
+                || world.mapped_input_disabled
             {
                 return Ok(());
             }
             let Some(id) = Self::target(world) else {
                 return Ok(());
             };
-            if !mesh.block_supported(&world.actors[&id]) {
+            if !mesh
+                .with_world_actors(world)
+                .block_supported(&world.actors[&id])
+            {
                 return Ok(());
             }
             let player = &world.actors[&world.controlled_actor];
@@ -150,7 +123,7 @@ impl Blocks {
             for axis in 0..2 {
                 player.position[axis] = position[axis] - direction[axis] * GRIP_DISTANCE;
             }
-            player.face(facing.heading());
+            player.face(super::movement_heading(direction));
             player.interrupt_motion();
             self.grip = Some(Grip {
                 block: id,
@@ -160,14 +133,13 @@ impl Blocks {
                 model: model_id,
                 motions,
                 facing,
-                phase: Phase::Holding,
+                remaining: 0,
             });
             world.grabbed_block = Some(id);
             world.input_enabled = false;
             return Ok(());
-        }
+        };
         let world = &mut events.world;
-        let grip = self.grip.as_mut().unwrap();
         let valid = world.controlled_actor == grip.player
             && world
                 .actors
@@ -176,7 +148,7 @@ impl Blocks {
             && world.actors.get(&grip.player).is_some_and(|a| {
                 a.instance == grip.player_instance && a.model_resource() == Some(grip.model)
             });
-        let holding = matches!(grip.phase, Phase::Holding);
+        let holding = grip.remaining == 0;
         let release = !valid
             || world.mapped_input_disabled
             || (holding && !world.input.held.contains(Button::Accept));
@@ -193,13 +165,11 @@ impl Blocks {
             {
                 // A room event may already own the player's hit animation and
                 // retreat motion. Release only the animation supplied by grip.
-                if player.animation.as_ref().is_some_and(|animation| {
-                    grip.motions.iter().any(|binding| {
-                        animation.resource == binding.resource
-                            && animation.source == binding.source
-                            && animation.slot == binding.slot
-                    })
-                }) {
+                if player
+                    .animation
+                    .as_ref()
+                    .is_some_and(|a| grip.motions.iter().any(|b| same_clip(a, b)))
+                {
                     player.scripted_animation = false;
                 }
             }
@@ -209,69 +179,45 @@ impl Blocks {
             return Ok(());
         }
         world.input_enabled = false;
-        let mut motion = 0;
+        let direction = grip.facing.vector();
         if let Some(mesh) = holding_mesh {
             let forward = Direction::nearest(movement::camera_forward(world)).vector();
-            let intent = movement::rotate_stick(forward, input.direction);
-            let direction = grip.facing.vector();
-            let along = intent[0] * direction[0] + intent[1] * direction[1];
-            let movement = if along > STICK_THRESHOLD {
-                Some(Movement::Push)
-            } else if along < -STICK_THRESHOLD {
-                Some(Movement::Pull)
-            } else {
-                None
-            };
-            if let Some(movement) = movement {
-                let delta = direction.map(|v| {
-                    v * if matches!(movement, Movement::Push) {
-                        STEP
-                    } else {
-                        -STEP
-                    }
-                });
-                if mesh.can_move_block(
+            let [x, y] = movement::rotate_stick(forward, input.direction);
+            let along = x * direction[0] + y * direction[1];
+            if along.abs() > STICK_THRESHOLD
+                && mesh.can_move_block(
                     &world.actors[&grip.block],
-                    &world.actors[&world.controlled_actor],
-                    delta.map(|v| v / STEP * CELL),
-                ) {
-                    grip.phase = Phase::Moving {
-                        delta,
-                        remaining: MOVE_UPDATES,
-                        movement,
-                    };
-                }
+                    &world.actors[&grip.player],
+                    direction.map(|v| v * along.signum() * CELL),
+                )
+            {
+                grip.remaining = i16::from(MOVE_UPDATES) * along.signum() as i16;
             }
         }
-        if let Phase::Moving {
-            delta,
-            remaining,
-            movement,
-        } = &mut grip.phase
-        {
-            motion = match movement {
-                Movement::Push => 1,
-                Movement::Pull => 2,
-            };
+        let sign = grip.remaining.signum();
+        if sign != 0 {
+            let delta = direction.map(|v| v * STEP * f32::from(sign));
             for id in [grip.block, grip.player] {
                 let actor = world.actors.get_mut(&id).unwrap();
-                for (position, distance) in actor.position.iter_mut().zip(delta.iter()) {
+                for (position, distance) in actor.position.iter_mut().zip(delta) {
                     *position += distance;
                 }
             }
-            *remaining -= 1;
-            if *remaining == 0 {
-                grip.phase = Phase::Holding;
-            }
+            grip.remaining -= sign;
         }
         let player = world.actors.get_mut(&grip.player).unwrap();
         player.interrupt_motion();
-        let binding = &grip.motions[motion];
-        if player.animation.as_ref().is_none_or(|animation| {
-            animation.resource != binding.resource
-                || animation.source != binding.source
-                || animation.slot != binding.slot
-        }) {
+        let [hold, push, pull] = &grip.motions;
+        let binding = match sign {
+            0 => hold,
+            1 => push,
+            _ => pull,
+        };
+        if player
+            .animation
+            .as_ref()
+            .is_none_or(|a| !same_clip(a, binding))
+        {
             let mut animation = binding.clone();
             animation.start_tick = world.tick + 1;
             animation.phase_tick = animation.start_tick;
@@ -280,7 +226,7 @@ impl Blocks {
             player.scripted_animation = true;
         }
         if let Some(animation) = &mut player.animation {
-            animation.repeat = motion != 0;
+            animation.repeat = sign != 0;
         }
         Ok(())
     }

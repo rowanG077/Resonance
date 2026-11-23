@@ -1,4 +1,5 @@
 //! Prepare optional carried models and their independent animation.
+use super::model;
 use anyhow::{Context, Result, ensure};
 use resonance_battle::{
     Playback, ResourceId, WeaponDefinition, WeaponLayerDefinition, WeaponPlayback,
@@ -10,7 +11,7 @@ use resonance_content::{
     battle_profile::WeaponAttachment,
     prepared::Files,
 };
-use std::{collections::BTreeMap, sync::Arc};
+use std::sync::Arc;
 
 /// Prepare a carried component without copying its owner's body motion bank.
 pub(super) fn prepare(
@@ -21,7 +22,7 @@ pub(super) fn prepare(
     resources: &[ResourceId],
     playback: Option<WeaponPlayback>,
     animation: Option<&AttachmentAnimation>,
-) -> Result<Arc<WeaponDefinition>> {
+) -> Result<WeaponDefinition> {
     let layers = layers(files, part, resources, playback, animation)?;
     let mut weapon = WeaponDefinition::new(
         resonance_battle::WeaponSlot(slot),
@@ -40,7 +41,7 @@ pub(super) fn prepare(
     weapon.effect_interval = animation
         .and_then(|animation| animation.effect_every_ticks)
         .map(|interval| interval.get());
-    Ok(Arc::new(weapon))
+    Ok(weapon)
 }
 
 pub(super) fn secondary_body(
@@ -92,57 +93,33 @@ fn layers(
         .iter()
         .zip(resources)
         .map(|(layer, &resource)| {
-            let skeleton = part
-                .layer_skeletons
-                .get(&layer.scene.resource)
-                .unwrap_or(&rig.skeleton);
-            let texture_animation = animation
-                .map(|animation| {
-                    layer_texture_animation(
-                        animation,
-                        part.layer_skeletons.contains_key(&layer.scene.resource),
-                        &layer.scene,
-                    )
-                })
-                .transpose()?
-                .flatten();
+            let scene = &layer.scene;
+            let independent = part.layer_skeletons.get(&scene.resource);
+            let skeleton = independent.unwrap_or(&rig.skeleton);
+            let texture_animation = if let Some(animation) = animation {
+                layer_texture_animation(animation, independent.is_some(), scene)?
+            } else {
+                None
+            };
             ensure!(
-                skeleton
-                    .bones
-                    .iter()
-                    .map(|bone| &bone.name)
-                    .eq(layer.scene.bone_names.iter()),
+                model::matches_scene(skeleton, scene),
                 "weapon layer skeleton differs from its mesh"
             );
-            let playback = if let Some(playback) = playback {
-                playback
-            } else if let Some((_, clip)) = layer.selected_clip()? {
-                WeaponPlayback::Local(Playback {
-                    clip: clip.resource_slot,
-                    frame: 0.,
-                    rate: 1.,
-                    repeat: true,
-                })
-            } else {
-                WeaponPlayback::Rigid
+            let playback = match playback {
+                Some(binding) => binding,
+                None => layer
+                    .selected_clip()?
+                    .map_or(WeaponPlayback::Rigid, |(_, clip)| {
+                        WeaponPlayback::Local(model::looping(clip.resource_slot, 1.))
+                    }),
             };
-            let mut motions = BTreeMap::new();
-            for (index, clip) in layer.scene.clips.iter().enumerate() {
-                let motion = layer.scene.motion_for_skeleton(index, files, skeleton)?;
-                ensure!(
-                    motions.insert(clip.resource_slot, motion).is_none(),
-                    "duplicate weapon motion slot"
-                );
-            }
+            let motions = model::read_motions(files, scene, skeleton, "weapon", None)?;
             Ok(WeaponLayerDefinition {
                 resource,
                 skeleton: skeleton.clone(),
                 motions,
                 playback,
-                secondary_motion: layer
-                    .scene
-                    .secondary_motion
-                    .prepare(&layer.scene.bone_names)?,
+                secondary_motion: scene.secondary_motion.prepare(&scene.bone_names)?,
                 texture_animation,
             })
         })
@@ -157,50 +134,40 @@ fn layer_texture_animation(
     let Some(channel) = animation.texture_for_layer(scene, independent) else {
         return Ok(None);
     };
-    let (texture, prepared) = match channel {
-        AttachmentTextureAnimation::Scroll {
-            texture,
-            step_milli_uv,
-            offset_milli_uv,
-        } => {
-            let texture = usize::from(*texture);
-            (
-                texture,
-                WeaponTextureAnimation::Scroll {
-                    texture,
-                    initial: *offset_milli_uv,
-                    step: *step_milli_uv,
-                },
-            )
-        }
-        AttachmentTextureAnimation::Atlas {
-            texture,
-            rows,
-            ticks_per_frame,
-            frames,
-        } => {
-            let texture = usize::from(*texture);
-            let order = if frames.is_empty() {
-                (0..*rows).collect()
-            } else {
-                frames.clone()
-            };
-            (
-                texture,
-                WeaponTextureAnimation::Atlas {
-                    texture,
-                    rows: *rows,
-                    ticks_per_frame: ticks_per_frame.get(),
-                    order,
-                },
-            )
-        }
+    let texture = match channel {
+        AttachmentTextureAnimation::Scroll { texture, .. }
+        | AttachmentTextureAnimation::Atlas { texture, .. } => usize::from(*texture),
     };
     ensure!(
         texture < scene.textures.len(),
         "weapon texture animation binding is missing"
     );
-    Ok(Some(prepared))
+    Ok(Some(match channel {
+        AttachmentTextureAnimation::Scroll {
+            step_milli_uv,
+            offset_milli_uv,
+            ..
+        } => WeaponTextureAnimation::Scroll {
+            texture,
+            initial: *offset_milli_uv,
+            step: *step_milli_uv,
+        },
+        AttachmentTextureAnimation::Atlas {
+            rows,
+            ticks_per_frame,
+            frames,
+            ..
+        } => WeaponTextureAnimation::Atlas {
+            texture,
+            rows: *rows,
+            ticks_per_frame: ticks_per_frame.get(),
+            order: if frames.is_empty() {
+                (0..*rows).collect()
+            } else {
+                frames.clone()
+            },
+        },
+    }))
 }
 
 /// Shield parts always use their own slots and animations.
@@ -231,12 +198,7 @@ pub(super) fn playback(attachment: WeaponAttachment) -> Option<WeaponPlayback> {
     Some(WeaponPlayback::Owner {
         offset: motion_offset,
         fallback: motion_offset,
-        initial: Playback {
-            clip: motion_offset,
-            frame: 0.,
-            rate: 1.,
-            repeat: true,
-        },
+        initial: model::looping(motion_offset, 1.),
     })
 }
 

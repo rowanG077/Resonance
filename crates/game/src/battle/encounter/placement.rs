@@ -4,35 +4,45 @@ use anyhow::{Context, Result, ensure};
 use resonance_content::{battle_enemy::EntryRow, menu_data::MenuData};
 use resonance_events::party::Party;
 
+const LEADING_ROW_Z: [f32; 8] = [0., -250., 250., -450., -650., 450., 650., -800.];
+
+fn rows(
+    lanes: &[usize],
+    leader: Option<&usize>,
+    front: [f32; 3],
+    stagger: [f32; 3],
+    group_z: impl Fn(usize, f32) -> f32,
+) -> Vec<[f32; 2]> {
+    let mut counts = [0; 3];
+    for &lane in lanes {
+        counts[lane] += 1;
+    }
+    let mut next = [0; 3];
+    let mut positions = Vec::with_capacity(lanes.len());
+    for &lane in lanes {
+        let ordinal = next[lane];
+        next[lane] += 1;
+        let z = match counts[lane] {
+            _ if Some(&lane) == leader => LEADING_ROW_Z[ordinal],
+            1 => [150., -150., 150.][lane],
+            count => group_z(count, ordinal as f32),
+        };
+        positions.push([front[lane] + stagger[lane] * ordinal as f32, z]);
+    }
+    positions
+}
+
 fn party_rows(lanes: &[usize]) -> Vec<[f32; 2]> {
-    const ROW_X: [f32; 3] = [-300., -500., -700.];
-    const LEADER_ROW_Z: [f32; 4] = [0., -250., 250., -450.];
-    const SINGLE_MEMBER_Z: [f32; 3] = [150., -150., 150.];
-    const DEPTH_STAGGER: f32 = 50.;
-    const ROW_WIDTH_SPACING: f32 = 400.;
-    lanes
-        .iter()
-        .enumerate()
-        .map(|(index, &lane)| {
-            let ordinal = lanes[..index].iter().filter(|&&row| row == lane).count();
-            let count = lanes.iter().filter(|&&row| row == lane).count();
-            let z = if lane == lanes[0] {
-                LEADER_ROW_Z[ordinal]
-            } else if count == 1 {
-                SINGLE_MEMBER_Z[lane]
-            } else {
-                ROW_WIDTH_SPACING * (0.5 - ordinal as f32)
-            };
-            [ROW_X[lane] - DEPTH_STAGGER * ordinal as f32, z]
-        })
-        .collect()
+    rows(
+        lanes,
+        lanes.first(),
+        [-300., -500., -700.],
+        [-50.; 3],
+        |_, i| 400. * (0.5 - i),
+    )
 }
 
 fn enemy_rows(lanes: &[usize]) -> Vec<[f32; 2]> {
-    const ROW_X: [f32; 3] = [100., 350., 600.];
-    const DEPTH_STAGGER: [f32; 3] = [50., 50., -50.];
-    const LEADING_ROW_Z: [f32; 8] = [0., -250., 250., -450., -650., 450., 650., -800.];
-    const SINGLE_MEMBER_Z: [f32; 3] = [150., -150., 150.];
     const MEMBER_WIDTH_SPACING: f32 = 250.;
     const GROUP_CENTERING_STEP: f32 = 200.;
     // Large rosters occupy a compact grid instead of extending a row beyond
@@ -54,54 +64,42 @@ fn enemy_rows(lanes: &[usize]) -> Vec<[f32; 2]> {
             })
             .collect();
     }
-    let leading_lane = lanes.iter().copied().min();
-    lanes
-        .iter()
-        .enumerate()
-        .map(|(index, &lane)| {
-            let count = lanes.iter().filter(|&&other| other == lane).count();
-            let ordinal = lanes[..index]
-                .iter()
-                .filter(|&&other| other == lane)
-                .count();
-            let z = if Some(lane) == leading_lane {
-                LEADING_ROW_Z[ordinal]
-            } else if count == 1 {
-                SINGLE_MEMBER_Z[lane]
-            } else {
-                GROUP_CENTERING_STEP * (count / 2) as f32 - MEMBER_WIDTH_SPACING * ordinal as f32
-            };
-            [ROW_X[lane] + DEPTH_STAGGER[lane] * ordinal as f32, z]
-        })
-        .collect()
+    rows(
+        lanes,
+        lanes.iter().min(),
+        [100., 350., 600.],
+        [50., 50., -50.],
+        |count, i| GROUP_CENTERING_STEP * (count / 2) as f32 - MEMBER_WIDTH_SPACING * i,
+    )
 }
 
-pub(super) fn party_positions(menus: &MenuData, party: &Party) -> Result<Vec<[f32; 3]>> {
+pub(super) fn party_positions(menus: &MenuData, party: &Party) -> Result<Vec<(usize, [f32; 3])>> {
     ensure!(!party.formation.is_empty(), "empty battle formation");
-    let lanes = party
-        .formation
-        .iter()
-        .take(4)
-        .enumerate()
-        .map(|(slot, character)| {
-            ensure!(
-                !party.formation[..slot].contains(character),
-                "duplicate battle character {character}"
-            );
-            let member = party.member(character).context("missing party member")?;
-            ensure!(
-                menus.strategy.default_positions.contains_key(character),
-                "missing character battle position strategy"
-            );
-            ensure!(member.strategy[2] < 7, "invalid battle position strategy");
-            let lane = menus.strategy.lane(character, member.strategy[2]);
-            ensure!(lane < 3, "invalid party lane");
-            Ok(lane)
-        })
-        .collect::<Result<Vec<_>>>()?;
-    Ok(party_rows(&lanes)
+    let mut lanes = Vec::new();
+    let mut members = Vec::new();
+    for character in party.formation.iter().take(4) {
+        let index = party
+            .member_index(character)
+            .map_err(anyhow::Error::msg)
+            .context("missing party member")?;
+        ensure!(
+            !members.contains(&index),
+            "duplicate battle character {character}"
+        );
+        ensure!(
+            menus.strategy.default_positions.contains_key(character),
+            "missing character battle position strategy"
+        );
+        let strategy = party.members[index].strategy[2];
+        ensure!(strategy < 7, "invalid battle position strategy");
+        let lane = menus.strategy.lane(character, strategy);
+        ensure!(lane < 3, "invalid party lane");
+        members.push(index);
+        lanes.push(lane);
+    }
+    Ok(members
         .into_iter()
-        .map(|[x, z]| [x, 0., z])
+        .zip(party_rows(&lanes).into_iter().map(|[x, z]| [x, 0., z]))
         .collect())
 }
 

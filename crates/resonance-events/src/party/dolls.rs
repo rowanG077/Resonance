@@ -1,22 +1,50 @@
 //! A single copy of each form's progression travels between the bag and the wearer.
-use super::{ArteKey, ExSkillKey, ItemKey, Member, Party, SessionData, ex_skills::skill_allowed};
+use super::{
+    ArteBinding, ArteKey, ExSkillKey, ItemKey, Member, Party, SessionData, ex_skills::skill_allowed,
+};
 use anyhow::{Context, Result, ensure};
 use resonance_content::{arte::MAX_USES, menu_data::BattleForm, session::NARIKIRI_SLOT};
 use std::collections::{BTreeMap, BTreeSet};
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct DollProgress {
-    pub arte_bindings: Vec<resonance_content::input::ArteBinding>,
-    pub learned: BTreeSet<ArteKey>,
-    pub unison_arte: Option<ArteKey>,
+// A doll stores the same gameplay choices under its own stable save keys.
+// Define both routes to a choice together so a write cannot target a different
+// form from a read. Bindings and learned artes have additional ownership rules.
+macro_rules! doll_progress {
+    ($($(#[$attr:meta])* $slot:ident: $ty:ty => $member:ident
+        $(, read $read_vis:vis fn $read:ident)? $(, write $write_vis:vis fn $write:ident)?;)*) => {
+        #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+        #[serde(deny_unknown_fields)]
+        pub struct DollProgress {
+            $($(#[$attr])* pub $slot: $ty,)*
+        }
+        impl Member {
+            $(
+                $($read_vis fn $read(&self) -> &$ty {
+                    self.doll_progress.as_ref().map_or(&self.$member, |d| &d.$slot)
+                })?
+                $($write_vis fn $write(&mut self) -> &mut $ty {
+                    self.doll_progress.as_mut().map_or(&mut self.$member, |d| &mut d.$slot)
+                })?
+            )*
+        }
+    };
+}
+
+doll_progress! {
+    arte_bindings: Vec<ArteBinding> => arte_bindings, write pub(super) fn directional_bindings;
+    learned: BTreeSet<ArteKey> => techniques;
+    unison_arte: Option<ArteKey> => unison_arte,
+        read pub(super) fn unison_slot, write pub(super) fn unison_slot_mut;
     #[serde(deserialize_with = "super::recovery::counts")]
-    pub uses: BTreeMap<ArteKey, u16>,
-    pub gems: [u8; 4],
-    pub skills: [Option<ExSkillKey>; 4],
-    pub compounds: BTreeSet<ExSkillKey>,
-    pub recent: BTreeSet<ExSkillKey>,
-    pub balance: i8,
+    uses: BTreeMap<ArteKey, u16> => technique_uses;
+    gems: [u8; 4] => ex_gems, read pub fn active_gems, write pub fn active_gems_mut;
+    skills: [Option<ExSkillKey>; 4] => ex_skills,
+        read pub fn active_skills, write pub fn active_skills_mut;
+    compounds: BTreeSet<ExSkillKey> => compound_ex_skills, read pub fn known_compounds;
+    recent: BTreeSet<ExSkillKey> => recent_compound_ex_skills,
+        read pub fn recent_compounds, write pub(super) fn recent_compounds_mut;
+    balance: i8 => technique_balance,
+        read fn balance, write pub(super) fn active_balance_mut;
 }
 
 pub(super) fn form<'a>(data: &'a SessionData, id: &ItemKey) -> Option<&'a BattleForm> {
@@ -106,6 +134,14 @@ impl Party {
             .find_map(|(doll, index)| (doll == key).then_some(index))
     }
 
+    pub(super) fn doll_progress(&self, key: &ItemKey) -> Option<&DollProgress> {
+        self.stored_dolls.get(key).or_else(|| {
+            self.members[self.absent_doll_wearer(key)?]
+                .doll_progress
+                .as_ref()
+        })
+    }
+
     pub(super) fn swap_doll(
         &mut self,
         data: &SessionData,
@@ -113,24 +149,17 @@ impl Party {
         old: Option<&ItemKey>,
         id: Option<&ItemKey>,
     ) -> Result<()> {
-        if let Some(key) = id {
-            ensure!(
-                !self
-                    .members
-                    .iter()
-                    .any(|m| m.narikiri_doll.as_ref() == Some(key)),
-                "That Narikiri Doll is already equipped."
-            );
-        }
+        ensure!(
+            !id.is_some_and(|key| self.wears_doll(key)),
+            "That Narikiri Doll is already equipped."
+        );
         let member = &mut self.members[wearer];
         if let Some(key) = old {
-            self.stored_dolls.insert(
-                key.clone(),
-                member
-                    .doll_progress
-                    .take()
-                    .context("missing doll progress")?,
-            );
+            let saved = member
+                .doll_progress
+                .take()
+                .context("missing doll progress")?;
+            self.stored_dolls.insert(key.clone(), saved);
         }
         if let Some(key) = id {
             let desc = form(data, key).context("missing battle form")?;
@@ -147,19 +176,16 @@ impl Party {
     pub(super) fn recover_dolls(&mut self, data: &SessionData) {
         let mut worn = BTreeSet::new();
         for member in &mut self.members {
-            let Some(key) = member.narikiri_doll.take() else {
+            let key = member
+                .narikiri_doll
+                .take()
+                .filter(|k| worn.insert(k.clone()));
+            let Some(key) = key else {
                 member.doll_progress = None;
                 continue;
             };
-            if !worn.insert(key.clone()) {
-                member.doll_progress = None;
-                continue;
-            }
             if let Some(desc) = form(data, &key)
-                && data
-                    .items
-                    .get(&key)
-                    .is_some_and(|item| item.fits_slot(&member.character, NARIKIRI_SLOT))
+                && super::fits(data, &member.character, NARIKIRI_SLOT, &key)
             {
                 self.items.remove(&key);
                 let stored = self.stored_dolls.remove(&key);
@@ -202,9 +228,7 @@ impl Party {
                         "duplicate doll {key}"
                     );
                     ensure!(
-                        data.items
-                            .get(key)
-                            .is_some_and(|item| item.fits_slot(&member.character, NARIKIRI_SLOT)),
+                        super::fits(data, &member.character, NARIKIRI_SLOT, key),
                         "invalid doll {key}"
                     );
                     progress.validate(form(data, key).context("unknown equipped doll")?)?;
@@ -219,8 +243,6 @@ impl Party {
 
 impl Member {
     pub fn active_balance(&self) -> i8 {
-        self.doll_progress
-            .as_ref()
-            .map_or(self.technique_balance, |d| d.balance)
+        *self.balance()
     }
 }

@@ -2,6 +2,7 @@ use super::{AnimatedPose, Clock, Playback, secondary};
 use crate::ResourceId;
 use anyhow::{Context, Result, ensure};
 use glam::{EulerRot, Mat4, Quat, Vec3};
+use resonance_content::battle_effect::ModelAnimation;
 use resonance_content::{
     animation::{Matrix, Motion, Skeleton},
     secondary_motion::{Chain, Simulation},
@@ -16,13 +17,25 @@ pub struct EffectModelDefinition {
     pub secondary_motion: Vec<Chain>,
 }
 
-/// Shared model data with playback owned by one encounter instance.
-#[derive(Debug, Clone)]
-pub struct PreparedEffectModel {
-    resource_override: Option<ResourceId>,
-    definition: Arc<EffectModelDefinition>,
-    animation: Option<(u16, AnimatedPose, Arc<EffectModelDefinition>)>,
-    layers: Vec<PreparedEffectModel>,
+state_record! {
+    /// Shared model data with playback owned by one encounter instance.
+    #[derive(Debug, Clone)]
+    pub struct PreparedEffectModel {
+        pub fn new(definition: Arc<EffectModelDefinition>) -> Result<Self> {
+            definition.skeleton.validate()?;
+            for motion in definition.motions.values() {
+                motion.validate(&definition.skeleton)?;
+            }
+            for chain in &definition.secondary_motion {
+                chain.validate(definition.skeleton.bones.len())?;
+            }
+        }
+
+        resource_override: Option<ResourceId>,
+        definition: Arc<EffectModelDefinition> = definition,
+        animation: Option<(u16, AnimatedPose, Arc<Motion>)>,
+        layers: Vec<PreparedEffectModel>,
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -53,27 +66,23 @@ pub struct EffectModelAttachment {
     pub local: Matrix,
 }
 
+fn repeating(clip: u16, repeat: bool) -> ModelAnimation {
+    ModelAnimation {
+        model: 0,
+        clip,
+        frame: 0.,
+        rate: 0.5,
+        repeat,
+        blend_ticks: 0,
+    }
+}
+
 impl PreparedEffectModel {
     pub(crate) fn same_definition(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.definition, &other.definition)
     }
     pub fn resource(&self) -> ResourceId {
         self.resource_override.unwrap_or(self.definition.resource)
-    }
-    pub fn new(definition: Arc<EffectModelDefinition>) -> Result<Self> {
-        definition.skeleton.validate()?;
-        for motion in definition.motions.values() {
-            motion.validate(&definition.skeleton)?;
-        }
-        for chain in &definition.secondary_motion {
-            chain.validate(definition.skeleton.bones.len())?;
-        }
-        Ok(Self {
-            resource_override: None,
-            definition,
-            animation: None,
-            layers: Vec::new(),
-        })
     }
 
     /// Rebind an independent instance while retaining its verified immutable
@@ -100,13 +109,10 @@ impl PreparedEffectModel {
 
     /// Start an equipment layer's own loop before any particle borrows the model.
     pub fn with_playback(mut self, playback: Playback) -> Result<Self> {
-        self.play(resonance_content::battle_effect::ModelAnimation {
-            model: 0,
-            clip: playback.clip,
+        self.play(ModelAnimation {
             frame: playback.frame,
             rate: playback.rate,
-            repeat: playback.repeat,
-            blend_ticks: 0,
+            ..repeating(playback.clip, playback.repeat)
         })?;
         Ok(self)
     }
@@ -130,14 +136,7 @@ impl PreparedEffectModel {
     }
 
     pub(crate) fn play_repeating(&mut self, clip: u16, repeat: bool) -> Result<()> {
-        self.play(resonance_content::battle_effect::ModelAnimation {
-            model: 0,
-            clip,
-            frame: 0.,
-            rate: 0.5,
-            repeat,
-            blend_ticks: 0,
-        })
+        self.play(repeating(clip, repeat))
     }
 
     /// A geometry-only selection keeps the declaration's motion resource.
@@ -147,59 +146,41 @@ impl PreparedEffectModel {
         clip: u16,
         repeat: bool,
     ) -> Result<()> {
-        self.play_from(
-            source.definition.clone(),
-            resonance_content::battle_effect::ModelAnimation {
-                model: 0,
-                clip,
-                frame: 0.,
-                rate: 0.5,
-                repeat,
-                blend_ticks: 0,
-            },
-        )
+        self.play_from(Some(&source.definition), repeating(clip, repeat))
     }
 
-    pub(crate) fn play(
-        &mut self,
-        playback: resonance_content::battle_effect::ModelAnimation,
-    ) -> Result<()> {
-        self.play_from(self.definition.clone(), playback)
+    pub(crate) fn play(&mut self, playback: ModelAnimation) -> Result<()> {
+        self.play_from(None, playback)
     }
 
     fn play_from(
         &mut self,
-        source: Arc<EffectModelDefinition>,
-        playback: resonance_content::battle_effect::ModelAnimation,
+        source: Option<&EffectModelDefinition>,
+        playback: ModelAnimation,
     ) -> Result<()> {
         playback.validate()?;
         let clip = playback.clip;
         let motion = source
+            .unwrap_or(&self.definition)
             .motions
             .get(&clip)
             .context("unprepared effect model motion")?;
-        let frame = if playback.repeat && playback.frame > motion.duration_frames {
-            playback.frame.rem_euclid(motion.duration_frames)
-        } else {
-            playback.frame
-        };
-        let play = Playback {
+        let mut play = Playback {
             clip,
-            frame,
+            frame: playback.frame,
             rate: playback.rate,
             repeat: playback.repeat,
         };
+        if play.repeat && play.frame > motion.duration_frames {
+            play.frame = play.frame.rem_euclid(motion.duration_frames);
+        }
         if let Some((requested, animation, motion_source)) = &mut self.animation {
             if playback.blend_ticks > 1 {
                 // Capture the outgoing effect pose from this update before blending.
-                animation.advance(
-                    &self.definition.skeleton,
-                    &motion_source.motions[requested],
-                    None,
-                )?;
+                animation.visit(&self.definition.skeleton, motion_source, None, true)?;
             }
             *requested = clip;
-            *motion_source = source.clone();
+            *motion_source = motion.clone();
             animation.start(Clock::new(
                 play,
                 motion.duration_frames,
@@ -219,7 +200,7 @@ impl PreparedEffectModel {
                     play,
                     &self.definition.secondary_motion,
                 )?,
-                source,
+                motion.clone(),
             ));
         }
         for layer in &mut self.layers {
@@ -240,10 +221,8 @@ impl PreparedEffectModel {
     }
 
     pub(crate) fn advance(&mut self) -> Result<()> {
-        if let Some((clip, animation, source)) = &mut self.animation {
-            let skeleton = &self.definition.skeleton;
-            let motion = &source.motions[clip];
-            animation.advance(skeleton, motion, None)?;
+        if let Some((_, animation, motion)) = &mut self.animation {
+            animation.visit(&self.definition.skeleton, motion, None, true)?;
         }
         for layer in &mut self.layers {
             layer.advance()?;
@@ -338,11 +317,10 @@ impl PreparedEffectModel {
         secondary: &mut [Simulation],
         advance: bool,
     ) -> Result<resonance_content::animation::pose::Palette> {
-        let mut pose = if let Some((_, animation, _)) = &self.animation {
-            animation.pose(&self.definition.skeleton, [false; 3])?.0
-        } else {
-            resonance_content::animation::pose::Palette::bind(&self.definition.skeleton)?
-        };
+        let mut pose = AnimatedPose::palette(
+            &self.definition.skeleton,
+            self.animation.as_ref().map(|(_, motion, _)| motion),
+        )?;
         if self.animation.is_some() && !self.definition.secondary_motion.is_empty() {
             secondary::apply(
                 &self.definition.secondary_motion,

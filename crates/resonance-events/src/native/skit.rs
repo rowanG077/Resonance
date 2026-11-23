@@ -13,6 +13,12 @@ fn native_timeline(catalog: &SkitCatalog, selector: i32) -> Result<Option<u16>, 
 }
 
 impl ResourceLibrary {
+    pub(crate) fn skit_catalogue(&self) -> Result<&SkitCatalog, String> {
+        self.skits
+            .as_deref()
+            .ok_or_else(|| "skit catalogue missing".into())
+    }
+
     /// The native selector, when supplied, is also reported by the media clock.
     pub(super) fn resolve_skit_voice(
         &self,
@@ -21,7 +27,7 @@ impl ResourceLibrary {
         match value {
             NativeValue::Scalar(id) => {
                 let original = *id as u32;
-                let catalog = self.skits.as_ref().ok_or("skit catalogue missing")?;
+                let catalog = self.skit_catalogue()?;
                 let sound = catalog
                     .voice_bindings
                     .target(original)
@@ -34,17 +40,27 @@ impl ResourceLibrary {
 }
 
 impl NativeHost<'_> {
-    pub(super) fn request_skit(
-        &mut self,
-        op: NativeCall,
-        a: &[NativeValue],
-        _: &mut Memory,
-    ) -> Result<NativeResult, String> {
-        let catalog = self
-            .resources
-            .skits
-            .as_ref()
-            .ok_or("skit catalogue missing")?;
+    commands! { register_skits: typed;
+        PlaySkit | PreviewSkit(h, a, op) => h.request_skit(op, a);
+        LoadPortrait(h, args) => {
+            let resource = h.portrait_source(&args[0])?;
+            let scene = h.world.skit.as_mut().ok_or("portrait outside a skit")?;
+            answer(scene.load_portrait(resource)?)
+        };
+        CreatePortrait(h, args) => {
+            let resource = h.portrait_resource(&args[1])?;
+            let mut a = [0; symphonia_script::vm::ARGUMENT_STACK_LIMIT];
+            for (i, value) in args.iter().enumerate() {
+                if i != 1 {
+                    a[i] = value.as_scalar()?;
+                }
+            }
+            h.create_portrait(&a, resource)
+        };
+    }
+
+    fn request_skit(&mut self, op: NativeCall, a: &[NativeValue]) -> Reply {
+        let catalog = self.resources.skit_catalogue()?;
         let key = self
             .resources
             .key::<resonance_content::skit::document::Definition>(&a[0])?;
@@ -58,7 +74,7 @@ impl NativeHost<'_> {
                 .as_ref()
                 .is_some_and(|p| p.viewed_skits.contains(&key))
         {
-            return Ok(NativeResult::Continue(None));
+            return DONE;
         }
         require(
             self.world.skit_request.is_none() && self.world.skit.is_none(),
@@ -69,7 +85,7 @@ impl NativeHost<'_> {
         self.suspend(Wait::Complete(operation))
     }
 
-    pub(crate) fn skit_voice(&mut self, value: &NativeValue) -> Result<NativeResult, String> {
+    pub(crate) fn skit_voice(&mut self, value: &NativeValue) -> Reply {
         if value == &NativeValue::Scalar(-1) {
             self.world
                 .skit
@@ -79,13 +95,9 @@ impl NativeHost<'_> {
             self.world
                 .audio_commands
                 .push(crate::AudioCommand::StopVoice);
-            return Ok(NativeResult::Continue(None));
+            return DONE;
         }
-        let catalog = self
-            .resources
-            .skits
-            .as_ref()
-            .ok_or("skit catalogue missing")?;
+        let catalog = self.resources.skit_catalogue()?;
         let (original, sound) = self.resources.resolve_skit_voice(value)?;
         let media = catalog
             .voices
@@ -131,11 +143,7 @@ impl NativeHost<'_> {
     }
 
     fn portrait_source(&self, value: &NativeValue) -> Result<u32, String> {
-        let catalog = self
-            .resources
-            .skits
-            .as_ref()
-            .ok_or("skit catalogue missing")?;
+        let catalog = self.resources.skit_catalogue()?;
         let resource = match value {
             NativeValue::Scalar(original) => catalog.native_portrait(*original as u32),
             NativeValue::Asset(_) => {
@@ -153,39 +161,8 @@ impl NativeHost<'_> {
         Ok(resource)
     }
 
-    pub(super) fn skit_values(
-        &mut self,
-        op: NativeCall,
-        args: &[NativeValue],
-        _: &mut Memory,
-    ) -> Result<NativeResult, String> {
-        let resource = match op {
-            NativeCall::LoadPortrait => {
-                let resource = self.portrait_source(&args[0])?;
-                let scene = self.world.skit.as_mut().ok_or("portrait outside a skit")?;
-                return answer(scene.load_portrait(resource)?);
-            }
-            NativeCall::CreatePortrait => self.portrait_resource(&args[1])?,
-            _ => return Err("unsupported typed portrait service".into()),
-        };
-        let args = args
-            .iter()
-            .enumerate()
-            .map(
-                |(index, value)| {
-                    if index == 1 { Ok(0) } else { value.as_scalar() }
-                },
-            )
-            .collect::<Result<Vec<_>, _>>()?;
-        self.create_portrait(&args, resource)
-    }
-
-    fn create_portrait(&mut self, a: &[i32], resource: u32) -> Result<NativeResult, String> {
-        let catalog = self
-            .resources
-            .skits
-            .as_ref()
-            .ok_or("skit catalogue missing")?;
+    fn create_portrait(&mut self, a: &[i32], resource: u32) -> Reply {
+        let catalog = self.resources.skit_catalogue()?;
         let counters = self.world.portrait_counters();
         let scene = self
             .world
@@ -225,29 +202,10 @@ impl NativeHost<'_> {
                 ..Portrait::new(a[0], resource, asset)
             },
         );
-        Ok(NativeResult::Continue(None))
+        DONE
     }
 
-    pub(super) fn skit(
-        &mut self,
-        op: NativeCall,
-        a: &[i32],
-        memory: &mut Memory,
-    ) -> Result<NativeResult, String> {
-        if op == NativeCall::SetSkitSubtitle {
-            require(self.world.skit.is_some(), "portrait service outside a skit")?;
-            let resolved = self.resolve_message(a[2], memory)?;
-            let mut subtitle = String::new();
-            for token in resolved.tokens {
-                match token {
-                    crate::dialogue::TextToken::Text { text } => subtitle.push_str(&text),
-                    other => return Err(format!("unsupported skit subtitle token {other:?}")),
-                }
-            }
-            let scene = self.world.skit.as_mut().unwrap();
-            scene.set_subtitle(subtitle, self.world.tick);
-            return Ok(NativeResult::Continue(None));
-        }
+    pub(super) fn skit(&mut self, op: NativeCall, a: &[i32]) -> Reply {
         let catalog = self
             .resources
             .skits
@@ -263,97 +221,21 @@ impl NativeHost<'_> {
                 scene.portraits.retain(|_, p| p.id != a[0]);
             }
             NativeCall::SetActorProperty | NativeCall::GetActorProperty => {
-                use ActorProperty::*;
-                let property =
-                    ActorProperty::try_from(a[1]).map_err(|_| "unsupported portrait property")?;
-                require(
-                    matches!(
-                        property,
-                        PositionX
-                            | PositionY
-                            | WanderRadius
-                            | ScaleX
-                            | ScaleY
-                            | TiltX
-                            | TiltY
-                            | ImmediateHeading
-                            | PortraitTimeline
-                            | PortraitEyes
-                            | PortraitMouth
-                    ),
-                    "unsupported portrait property",
-                )?;
-                if let Some(portrait) = scene.portraits.values_mut().find(|p| p.id == a[0]) {
-                    let scalar = match property {
-                        PositionX | PositionY => Some(
-                            &mut portrait.position[(property.raw() - PositionX.raw()) as usize],
-                        ),
-                        // Portraits reuse the radius slot for a signed fade
-                        // rate and the scale axes for current and target size.
-                        WanderRadius => Some(&mut portrait.fade_step),
-                        ScaleX => Some(&mut portrait.scale),
-                        ScaleY => Some(&mut portrait.scale_target),
-                        TiltX | TiltY => {
-                            Some(&mut portrait.tilt[(property.raw() - TiltX.raw()) as usize])
-                        }
-                        ImmediateHeading => Some(&mut portrait.angle),
-                        _ => None,
-                    };
-                    if let Some(scalar) = scalar {
-                        let units = if matches!(property, ScaleX | ScaleY) {
-                            100.
-                        } else {
-                            1.
-                        };
-                        // Convert scale to a percentage in double precision
-                        // before truncating to an integer.
-                        let old = (f64::from(*scalar) * units) as i32;
-                        if op == NativeCall::SetActorProperty {
-                            *scalar = (f64::from(a[2]) / units) as f32;
-                        }
-                        return answer(old);
-                    }
-                    if property == PortraitTimeline {
-                        if op == NativeCall::SetActorProperty {
-                            portrait.timeline = native_timeline(catalog, a[2])?;
-                        }
-                        return answer(0);
-                    }
-                    let channel = (property.raw() - PortraitEyes.raw()) as usize;
-                    if op == NativeCall::SetActorProperty {
-                        let cursor = a[2] as u8;
-                        let forced = (cursor != u8::MAX).then_some(usize::from(cursor));
-                        if let Some(index) = portrait.timeline {
-                            let track = &catalog.native_portraits.recipes[&index].tracks[channel];
-                            require(
-                                track.is_empty()
-                                    || forced.is_none_or(|cursor| cursor < track.len()),
-                                "portrait expression index out of range",
-                            )?;
-                        }
-                        portrait.forced[channel] = forced;
-                    }
-                }
-                return answer(0);
+                let portrait = scene.portraits.values_mut().find(|p| p.id == a[0]);
+                return portrait_property(catalog, portrait, a);
             }
-            NativeCall::SetActorPosition => {
-                if let Some(portrait) = scene.portraits.values_mut().find(|p| p.id == a[0]) {
-                    portrait.position = [a[1] as f32, a[2] as f32, a[3] as f32];
-                }
-            }
-            NativeCall::MoveActor => {
-                if let Some(portrait) = scene.portraits.values_mut().find(|p| p.id == a[0]) {
-                    let target = [a[1] as f32, a[2] as f32, a[3] as f32];
-                    portrait.motion =
-                        Some(crate::ActorMotion::toward(portrait.position, target, a[4])?);
-                }
-            }
-            NativeCall::ScalePortrait => {
-                let Some(portrait) = scene.portraits.values_mut().find(|p| p.id == a[0]) else {
-                    return Ok(NativeResult::Continue(None));
+            NativeCall::SetActorPosition | NativeCall::MoveActor | NativeCall::ScalePortrait => {
+                let Some(p) = scene.portraits.values_mut().find(|p| p.id == a[0]) else {
+                    return DONE;
                 };
-                portrait.scale_target = a[1] as f32 / 100.;
-                portrait.scale_step = (portrait.scale_target - portrait.scale) / a[2].max(1) as f32;
+                if op == NativeCall::ScalePortrait {
+                    p.scale_target = a[1] as f32 / 100.;
+                    p.scale_step = (p.scale_target - p.scale) / a[2].max(1) as f32;
+                } else if op == NativeCall::MoveActor {
+                    p.motion = Some(crate::ActorMotion::toward(p.position, xyz(a, 1), a[4])?);
+                } else {
+                    p.position = xyz(a, 1);
+                }
             }
             NativeCall::SetPortraitTalking => {
                 let mode = PortraitTalkMode::try_from(a[1] as u32).ok();
@@ -377,6 +259,61 @@ impl NativeHost<'_> {
             }
             _ => return Err(format!("unsupported skit native {op:?}")),
         }
-        Ok(NativeResult::Continue(None))
+        DONE
     }
+}
+
+fn portrait_property(catalog: &SkitCatalog, portrait: Option<&mut Portrait>, a: &[i32]) -> Reply {
+    use ActorProperty::*;
+    let property = ActorProperty::try_from(a[1]).map_err(|_| "unsupported portrait property")?;
+    let write = a.get(2).copied();
+    let scalar = match property {
+        PositionX | PositionY => {
+            portrait.map(|p| &mut p.position[(property.raw() - PositionX.raw()) as usize])
+        }
+        // Portraits reuse the radius slot for a signed fade rate and the
+        // scale axes for current and target size.
+        WanderRadius => portrait.map(|p| &mut p.fade_step),
+        ScaleX => portrait.map(|p| &mut p.scale),
+        ScaleY => portrait.map(|p| &mut p.scale_target),
+        TiltX | TiltY => portrait.map(|p| &mut p.tilt[(property.raw() - TiltX.raw()) as usize]),
+        ImmediateHeading => portrait.map(|p| &mut p.angle),
+        PortraitTimeline => {
+            if let (Some(p), Some(value)) = (portrait, write) {
+                p.timeline = native_timeline(catalog, value)?;
+            }
+            None
+        }
+        PortraitEyes | PortraitMouth => {
+            if let (Some(p), Some(value)) = (portrait, write) {
+                let channel = (property.raw() - PortraitEyes.raw()) as usize;
+                let cursor = value as u8;
+                let forced = (cursor != u8::MAX).then_some(usize::from(cursor));
+                if let Some(index) = p.timeline {
+                    let track = &catalog.native_portraits.recipes[&index].tracks[channel];
+                    require(
+                        track.is_empty() || forced.is_none_or(|cursor| cursor < track.len()),
+                        "portrait expression index out of range",
+                    )?;
+                }
+                p.forced[channel] = forced;
+            }
+            None
+        }
+        _ => return Err("unsupported portrait property".into()),
+    };
+    let Some(scalar) = scalar else {
+        return answer(0);
+    };
+    // Convert scale to a percentage in double precision before truncation.
+    let units = if matches!(property, ScaleX | ScaleY) {
+        100.
+    } else {
+        1.
+    };
+    let old = (f64::from(*scalar) * units) as i32;
+    if let Some(value) = write {
+        *scalar = (f64::from(value) / units) as f32;
+    }
+    answer(old)
 }

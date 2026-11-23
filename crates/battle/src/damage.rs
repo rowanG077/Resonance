@@ -228,9 +228,32 @@ pub struct HitResult {
 }
 
 impl HitResult {
+    pub(crate) fn clear_protection(&mut self, target: &mut Actor, forced: bool) {
+        target.guard.active = false;
+        self.guard = GuardResult::None;
+        self.protection = crate::HitProtection::None;
+        self.reaction_suppressed = false;
+        self.reaction_forced |= forced;
+    }
+
+    pub(crate) fn nullified(self) -> bool {
+        matches!(self.affinity, Affinity::Absorb | Affinity::Immune)
+    }
+
+    /// Trail and steal eligibility use nominal contact, independent of actual HP loss.
+    pub(crate) fn unprotected(self) -> bool {
+        !self.nullified()
+            && self.protection == crate::HitProtection::None
+            && !self.reaction_suppressed
+    }
+
+    pub(crate) fn effective(self) -> bool {
+        self.amount > 0 && self.unprotected() && self.guard == GuardResult::None
+    }
+
     pub fn is_damage(self) -> bool {
         (self.hp_change < 0 || self.reaction_forced)
-            && !matches!(self.affinity, Affinity::Absorb | Affinity::Immune)
+            && !self.nullified()
             && self.protection != crate::HitProtection::Avoided
     }
 
@@ -253,6 +276,16 @@ const VARIANCE_SPREAD: i16 = 5;
 
 fn percentage(amount: i64, percent: i64) -> i64 {
     amount.saturating_mul(percent) / 100
+}
+
+/// Truncate each enabled multiplier separately in the listed order.
+fn scaled(mut amount: i64, modifiers: &[(bool, i64, i64)]) -> i64 {
+    for &(enabled, numerator, denominator) in modifiers {
+        if enabled {
+            amount = amount.saturating_mul(numerator) / denominator;
+        }
+    }
+    amount
 }
 
 fn adjusted(amount: i64, adjustment: i8) -> i64 {
@@ -347,149 +380,119 @@ fn calculate_amount(
     roll: &mut dyn FnMut(Draw) -> u16,
 ) -> (i64, bool, bool) {
     let element = resolve_element(rule.element, owner);
+    use Condition::*;
     let physical = rule.kind != DamageKind::Magic;
-    let attack_traits = &owner.equipment.damage;
-    let defense_traits = &target.equipment.damage;
+    let atk = &owner.equipment.damage;
+    let def = &target.equipment.damage;
     let attacking = owner.conditions.effective();
     let defending = target.conditions.effective();
-
+    let protected = attacking.intersects(crate::conditions::PROTECTION);
+    let strength = i64::from(strength_percent);
+    let power = |value| match rule.power {
+        Power::Percent(percent) => percentage(value, i64::from(percent)),
+        _ => value,
+    };
+    let stats = &target.equipment.stats;
+    let attack_adj = owner.combat_adjustments;
+    let defense_adj = target.combat_adjustments;
     let mut critical = false;
     let amount = if let Power::Fixed(amount) = rule.power {
         let amount = i64::from(amount);
         if physical {
             amount
         } else {
-            let mut mitigation = 100;
-            if defending.contains(Condition::MagicDefenseUp) {
-                mitigation -= 20;
-            }
-            if defending.contains(Condition::MagicDefenseDown) {
-                mitigation += 20;
-            }
+            let mitigation = 100 - 20 * i64::from(defending.contains(MagicDefenseUp))
+                + 20 * i64::from(defending.contains(MagicDefenseDown));
             guard::soften_magic(target, (amount * mitigation + 50) / 100)
         }
     } else {
         let mut base = if physical {
+            let stat = |value: i32, parts: i32, extra: i8, modifier| {
+                adjusted(
+                    i64::from(value) + i64::from(value / parts) * i64::from(extra),
+                    modifier,
+                )
+            };
             let attack = owner
                 .conditions
                 .attack_with_conditions(physical_attack(owner, rule.kind));
-            let defense = target
-                .conditions
-                .defense_with_conditions(target.equipment.stats.defense);
-            let attack = i64::from(attack)
-                + i64::from(attack / 4) * i64::from(owner.combat_adjustments.attack_quarters);
-            let defense = i64::from(defense)
-                + i64::from(defense / 8) * i64::from(target.combat_adjustments.defense_eighths);
-            let attack = adjusted(attack, owner.combat_adjustments.attack);
-            let defense = adjusted(defense, target.combat_adjustments.defense);
+            let defense = target.conditions.defense_with_conditions(stats.defense);
+            let attack = stat(attack, 4, attack_adj.attack_quarters, attack_adj.attack);
+            let defense = stat(defense, 8, defense_adj.defense_eighths, defense_adj.defense);
             let accuracy = physical_accuracy(owner, target, attacking);
-            let evasion = target
-                .conditions
-                .evasion_with_conditions(target.equipment.stats.evasion);
+            let evasion = target.conditions.evasion_with_conditions(stats.evasion);
             let accuracy_percent = if activity == crate::Activity::Stunned {
                 100
             } else {
                 90 + ((accuracy - i64::from(evasion) - 5) >> 1).clamp(-10, 10)
             };
-            let base = ((attack >> 1) - defense).max(1);
-            let base = percentage(base, i64::from(strength_percent));
-            let mut base = vary(base, roll);
-            if attacking.contains(Condition::Flare) {
-                base = base * 12 / 10;
-            }
-            if defending.contains(Condition::Guard) {
-                base = base * 10 / 12;
-            }
-            if attacking.intersects(crate::conditions::PROTECTION) {
-                base = percentage(base, 80);
-            }
-            if attack_traits.physical_damage_boost {
-                base = percentage(base, 110);
-            }
-            if defense_traits.physical_damage_reduction {
-                base = percentage(base, 90);
-            }
-            if rule.arte && attack_traits.physical_arte_boost {
-                base += percentage(base, 20);
-            }
-            if attack_traits.alone && available_counts[owner.side as usize] == 1 {
-                base = base * 12 / 10;
-            }
-            if defense_traits.alone && available_counts[target.side as usize] == 1 {
-                base = base * 10 / 12;
-            }
-            percentage(base, accuracy_percent)
+            let base = percentage(((attack >> 1) - defense).max(1), strength);
+            let attacking_alone = atk.alone && available_counts[owner.side as usize] == 1;
+            let defending_alone = def.alone && available_counts[target.side as usize] == 1;
+            scaled(
+                vary(base, roll),
+                &[
+                    (attacking.contains(Flare), 12, 10),
+                    (defending.contains(Guard), 10, 12),
+                    (protected, 80, 100),
+                    (atk.physical_damage_boost, 110, 100),
+                    (def.physical_damage_reduction, 90, 100),
+                    (rule.arte && atk.physical_arte_boost, 120, 100),
+                    (attacking_alone, 12, 10),
+                    (defending_alone, 10, 12),
+                    (true, accuracy_percent, 100),
+                ],
+            )
         } else {
             let intelligence = proficient(
                 owner.equipment.stats.intelligence,
                 i64::from(owner.proficiency),
             );
-            let intelligence = adjusted(
-                i64::from(intelligence),
-                owner.combat_adjustments.intelligence,
-            );
-            let intelligence = match rule.power {
-                Power::Percent(percent) => percentage(intelligence, i64::from(percent)),
-                _ => intelligence,
+            let intelligence = power(adjusted(i64::from(intelligence), attack_adj.intelligence));
+            let level = u16::from(stats.level);
+            let bonus = if level == 0 {
+                0
+            } else {
+                roll(Draw::MagicResistance) % level
             };
-            let level = u16::from(target.equipment.stats.level);
-            let resistance = (i64::from(target.equipment.stats.intelligence) >> 3)
-                + if level == 0 {
-                    0
-                } else {
-                    i64::from(roll(Draw::MagicResistance) % level)
-                };
-            let resistance = adjusted(resistance, target.combat_adjustments.intelligence);
-            let mut base = percentage(intelligence - resistance, i64::from(strength_percent));
-            // Steam truncates each multiplier separately before the critical roll.
-            if attack_traits.magic_damage_boost {
-                base = percentage(base, 110);
-            }
-            if attacking.contains(Condition::MagicAttackUp) {
-                let bonus = match owner.conditions.magnitude(Condition::MagicAttackUp) {
-                    // Intrinsic and equipment flags have no timed magnitude.
-                    0 => i64::from(resonance_content::battle_conditions::MAGIC_ATTACK_UP_PERCENT),
-                    percent => i64::from(percent),
-                };
-                base = percentage(base, 100 + bonus);
-            }
-            if attacking.contains(Condition::MagicAttackDown) {
-                base = base * 10 / 12;
-            }
-            if defending.contains(Condition::MagicDefenseDown) {
-                base = base * 12 / 10;
-            }
-            if defending.contains(Condition::MagicDefenseUp) {
-                base = base * 10 / 12;
-            }
-            if attacking.intersects(crate::conditions::PROTECTION) {
-                base = percentage(base, 80);
-            }
-            base
+            let resistance = (i64::from(stats.intelligence) >> 3) + i64::from(bonus);
+            let resistance = adjusted(resistance, defense_adj.intelligence);
+            let base = percentage(intelligence - resistance, strength);
+            let magic_up = match owner.conditions.magnitude(MagicAttackUp) {
+                // Intrinsic and equipment flags have no timed magnitude.
+                0 => i64::from(resonance_content::battle_conditions::MAGIC_ATTACK_UP_PERCENT),
+                percent => i64::from(percent),
+            };
+            scaled(
+                base,
+                &[
+                    (atk.magic_damage_boost, 110, 100),
+                    (attacking.contains(MagicAttackUp), 100 + magic_up, 100),
+                    (attacking.contains(MagicAttackDown), 10, 12),
+                    (defending.contains(MagicDefenseDown), 12, 10),
+                    (defending.contains(MagicDefenseUp), 10, 12),
+                    (protected, 80, 100),
+                ],
+            )
         };
         if physical || owner.equipment.recovery.lucky {
             let chance = (BASE_CRITICAL_CHANCE
                 + (i32::from(owner.equipment.luck) - i32::from(target.equipment.luck)).max(0)
                     / LUCK_PER_CRITICAL_POINT
-                + i32::from(attack_traits.critical_chance_bonus)
+                + i32::from(atk.critical_chance_bonus)
                 + i32::from(roll(Draw::CriticalChance) % CRITICAL_CHANCE_SPREAD))
             .clamp(0, 100);
             critical = i32::from(roll(Draw::Critical) % 100) < chance
-                || (physical
-                    && attack_traits.physical_counter
-                    && activity == crate::Activity::Action);
+                || (physical && atk.physical_counter && activity == crate::Activity::Action);
             if critical {
                 base += base >> 1;
             }
         }
         if physical {
-            if let Power::Percent(percent) = rule.power {
-                base = percentage(base, i64::from(percent));
-            }
+            power(base)
         } else {
-            base = vary(strike_bonus(owner, guard::soften_magic(target, base)), roll);
+            vary(strike_bonus(owner, guard::soften_magic(target, base)), roll)
         }
-        base
     };
     let (mut amount, boosted) = if physical {
         physical_bonuses(owner, target.species, element, amount)
@@ -617,10 +620,7 @@ pub(crate) fn resolve_contact(
             hit.amount = contact_amount(scale.apply(amount));
             hit.critical = critical;
             hit.boosted = boosted;
-            hit.protection = HitProtection::None;
-            hit.reaction_suppressed = false;
-            hit.reaction_forced = true;
-            target.guard.active = false;
+            hit.clear_protection(target, true);
         }
         return (hit, nullified.then_some(ConditionLabel::ExSkillEffect));
     }
@@ -718,18 +718,8 @@ pub(crate) fn resolve_contact(
         hit.critical = critical;
         hit.boosted = boosted;
     }
-    if target.hp == 0 {
-        target.guard.active = false;
-        hit.guard = GuardResult::None;
-        hit.protection = HitProtection::None;
-        hit.reaction_suppressed = false;
-    }
-    if unison && affinity != Affinity::Immune {
-        hit.guard = GuardResult::None;
-        hit.protection = HitProtection::None;
-        hit.reaction_suppressed = false;
-        hit.reaction_forced = true;
-        target.guard.active = false;
+    if target.hp == 0 || unison {
+        hit.clear_protection(target, unison);
     }
     if !held && hit.is_unblocked_damage() && target.hp > 0 {
         if !hit.reaction_suppressed || !target.guard.active {
@@ -748,11 +738,7 @@ pub(crate) fn resolve_contact(
     }
     // Keep HP mitigation, condition eligibility and stagger decisions already made.
     if force_reaction {
-        hit.guard = GuardResult::None;
-        hit.protection = HitProtection::None;
-        hit.reaction_suppressed = false;
-        hit.reaction_forced = true;
-        target.guard.active = false;
+        hit.clear_protection(target, true);
     }
     (hit, label)
 }
@@ -1333,12 +1319,25 @@ mod tests {
     fn recovery_uses_full_vital_ranges_without_signed_narrowing() {
         let mut target = actor(Side::Party);
         target.set_test_vitals((10, 200_000), (40_000, u16::MAX));
-        assert_eq!(target.recovered_hp(50), (100_010, 100_000));
-        assert_eq!(target.recovered_tp(50), (u16::MAX, 32_767));
+        use crate::RecoveryKind::{Hp, Tp};
+        let after = |target: &Actor, kind, amount| {
+            let mut probe = target.clone();
+            let cue = probe.recover_percent(crate::ActorId(0), kind, amount, true);
+            let crate::Cue::Recovered { nominal, .. } = cue else {
+                panic!("missing recovery cue")
+            };
+            let value = match kind {
+                Hp => probe.hp,
+                Tp => i32::from(probe.tp),
+            };
+            (value, nominal)
+        };
+        assert_eq!(after(&target, Hp, 50), (100_010, 100_000));
+        assert_eq!(after(&target, Tp, 50), (i32::from(u16::MAX), 32_767));
         target.equipment.recovery.boost = true;
-        assert_eq!(target.recovered_hp(50), (120_010, 120_000));
+        assert_eq!(after(&target, Hp, 50), (120_010, 120_000));
         target.equipment.max_hp = i32::MAX;
-        assert_eq!(target.recovered_hp(i32::MAX), (i32::MAX, i32::MAX));
+        assert_eq!(after(&target, Hp, i32::MAX), (i32::MAX, i32::MAX));
         for amount in [i32::MAX, -1] {
             target.recover_flat_hp(amount);
             target.recover_flat_tp(amount);

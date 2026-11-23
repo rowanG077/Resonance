@@ -45,7 +45,7 @@ field_api! {
     effects::station_transfer(ACTOR, ACTOR) => |h, a, _| {
         // The interaction can retire either actor before the lights start.
         if h.actor_id(a[0]).is_err() || h.actor_id(a[1]).is_err() {
-            return Ok(NativeResult::Continue(None));
+            return DONE;
         }
         let operation = h.world.operations.begin()?;
         h.world
@@ -64,11 +64,10 @@ field_api! {
         let key = h.actor_id(actor)? as u32;
         let kind = symphonia_constants::EventKind::ActorInteraction;
         let Some(entry) = h.scenario.event(kind.into(), key) else {
-            return Ok(NativeResult::Continue(None));
+            return DONE;
         };
         let completion = h.world.operations.begin()?;
-        h.queue_spawn(Spawn::Callback {
-            entry,
+        h.queue_child(entry, ChildStart::Callback {
             key,
             actor,
             completion: completion.clone(),

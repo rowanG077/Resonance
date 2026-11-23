@@ -26,25 +26,8 @@ impl Candidate {
         character: &CharacterKey,
     ) -> Result<ActorId> {
         setup
-            .actors
-            .iter()
-            .find(|(_, saved)| saved == character)
-            .map(|&(actor, _)| actor)
+            .actor(character)
             .context("Tech character has no live actor")
-    }
-
-    pub(in crate::battle) fn queue_tech_target(
-        &mut self,
-        battle: &mut Battle,
-        target: crate::battle::command::TechTarget,
-    ) -> Result<bool> {
-        let Some(selected) = target.selected else {
-            return Ok(false);
-        };
-        let Some(prepared) = battle.prepared_technique(target.actor, target.technique) else {
-            return Ok(false);
-        };
-        battle.queue_technique_target_from(target.actor, prepared.action, selected, target.issuer)
     }
 
     pub(super) fn apply_tech_effect(&self, battle: &mut Battle, edit: Edit) -> Result<()> {

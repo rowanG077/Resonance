@@ -114,11 +114,7 @@ impl Battle {
             RescueKind::Revive => crate::conditions::ConditionLabel::Revive,
             _ => crate::conditions::ConditionLabel::ExSkillEffect,
         };
-        cues.push(Cue::ConditionLabel {
-            actor: id,
-            kind: label,
-            position: self.actors[index].condition_label_origin(),
-        });
+        cues.push(self.actors[index].condition_label(id, label));
         match kind {
             RescueKind::AngelTear => self.runtime[index].angel_tear_armed = false,
             RescueKind::Revive => self.actors[index].conditions.consume_revive(),

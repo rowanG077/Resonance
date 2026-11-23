@@ -1,5 +1,11 @@
 use crate::state::ActorTask;
-use crate::{ActorId, Battle, Cue, PreparedBattle};
+use crate::{
+    ActorId, Battle,
+    Control::{Manual, SemiAuto},
+    ControlInput, Cue,
+    Locomotion::Action,
+    PreparedBattle,
+};
 use anyhow::{Result, ensure};
 
 pub const MAX_UNISON_GAUGE: i16 = 3200;
@@ -36,29 +42,22 @@ impl Battle {
         (self.unison_gauge.clamp(0, MAX_UNISON_GAUGE) / SAVED_GAUGE_SCALE) as u8
     }
 
+    fn taunt_ticks(&mut self, actor: ActorId, remaining: u32) {
+        self.set_task(actor.index(), ActorTask::Taunt { remaining });
+    }
     pub(crate) fn begin_taunt(&mut self, actor: ActorId, cues: &mut Vec<Cue>) {
-        let index = actor.index();
-        self.set_task(
-            index,
-            ActorTask::Taunt {
-                remaining: TAUNT_DURATION_TICKS,
-            },
-        );
-        if let Some(control) = &mut self.runtime[index].control {
+        self.taunt_ticks(actor, TAUNT_DURATION_TICKS);
+        if let Some(control) = self.controller_mut(actor) {
             control.run_ticks = 0;
         }
-        let owner = &mut self.actors[index];
-
+        let owner = &mut self.actors[actor.index()];
         owner.guard.active = false;
         if owner.equipment.taunt_guard {
             owner.reaction.protection.armor(TAUNT_DURATION_TICKS);
         }
-        owner.movement.locomotion = crate::Locomotion::Action;
-        owner.movement.gravity = if owner.movement.flying { 0. } else { -1. };
-        self.model_requests.push(crate::ModelRequest::Common {
-            actor,
-            pose: crate::CommonPose::Taunt,
-        });
+        owner.movement.locomotion = Action;
+        owner.movement.restore_gravity();
+        self.request_common(actor, crate::CommonPose::Taunt);
         cues.push(Cue::Taunted { actor });
     }
 
@@ -66,80 +65,42 @@ impl Battle {
         &mut self,
         actor: ActorId,
         remaining: u32,
-        input: crate::ControlInput,
+        input: ControlInput,
         cues: &mut Vec<Cue>,
     ) -> bool {
-        let index = actor.index();
-        if matches!(
-            self.actors[index].control,
-            crate::Control::Manual | crate::Control::SemiAuto
-        ) && self.actors[index].equipment.taunt_cancel
-            && input.guard.held
-        {
-            self.cancel_taunt(actor);
-            self.integrate_taunt(actor);
+        let i = actor.index();
+        let owner = &self.actors[i];
+        let cancel = matches!(owner.control, Manual | SemiAuto)
+            && owner.equipment.taunt_cancel
+            && input.guard.held;
+        if cancel {
+            self.enter_player_guard(i);
+            self.set_task(i, ActorTask::None);
+            self.leave_locomotion(i);
+        } else if remaining <= 1 {
+            if owner.side == crate::Side::Party {
+                self.add_unison_gauge(TAUNT_GAUGE_GAIN, cues);
+            }
+            self.complete_taunt_recovery(actor, cues);
+            self.actors[i].movement.direction = self.actors[i].facing_direction;
+            self.enter_idle(actor);
             return true;
-        }
-        if remaining <= 1 {
-            self.finish_taunt(actor, cues);
         } else {
-            self.set_task(
-                index,
-                ActorTask::Taunt {
-                    remaining: remaining - 1,
-                },
-            );
-            self.integrate_taunt(actor);
-            self.advance_hover(index, true);
+            self.taunt_ticks(actor, remaining - 1);
         }
-        true
-    }
-
-    fn cancel_taunt(&mut self, actor: ActorId) {
-        let index = actor.index();
-        self.enter_player_guard(index);
-        self.set_task(index, ActorTask::None);
-        let control = self.runtime[index].control.as_mut().unwrap();
-        self.actors[index].movement.locomotion = crate::control::Locomotion::Action;
-        control.run_ticks = 0;
-    }
-
-    fn finish_taunt(&mut self, actor: ActorId, cues: &mut Vec<Cue>) {
-        let index = actor.index();
-        if self.actors[index].side == crate::Side::Party {
-            self.add_unison_gauge(TAUNT_GAUGE_GAIN, cues);
+        let owner = &mut self.actors[i];
+        if let Some(ticks) = self.prepared.actor_setup[i].turn_ticks() {
+            crate::control::face(owner, owner.facing_direction, 180. / f32::from(ticks));
         }
-        self.complete_taunt_recovery(actor, cues);
-        let owner = &mut self.actors[index];
-        owner.movement.direction = owner.facing_direction;
-        self.enter_idle(actor);
-    }
-
-    fn integrate_taunt(&mut self, actor: ActorId) {
-        let index = actor.index();
-        let setup = &self.prepared.actor_setup[index];
-        let turn_ticks = setup
-            .control
-            .as_ref()
-            .map(|definition| definition.turn_ticks)
-            .or_else(|| {
-                setup
-                    .enemy_decision
-                    .as_ref()
-                    .map(|definition| definition.turn_ticks)
-            });
-        let owner = &mut self.actors[index];
-        if let Some(ticks) = turn_ticks {
-            let direction = owner.facing_direction;
-            crate::control::face(owner, direction, 180. / f32::from(ticks));
-        }
-        owner
-            .movement
-            .integrate_along(&mut owner.position, owner.movement.direction);
+        owner.movement.integrate(&mut owner.position);
         owner
             .movement
             .brake(owner.position[1], crate::Activity::Taunting);
         crate::movement::floor(owner);
+        if !cancel {
+            self.advance_hover(i, true);
+        }
+        true
     }
 
     pub(crate) fn add_unison_gauge(&mut self, amount: i16, cues: &mut Vec<Cue>) {

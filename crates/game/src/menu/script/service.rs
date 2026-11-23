@@ -20,14 +20,14 @@ const KIND: Type = variants! {
     Shop = 0, Crafting = 1, Blackjack = 2, Slots = 3,
 };
 
-pub(super) fn number(value: impl TryInto<i32>) -> Result<i32, String> {
+pub(super) fn number(value: impl TryInto<i32>) -> Reply<i32> {
     value
         .try_into()
         .map_err(|_| "service value exceeds i32".into())
 }
 
 impl<'a> Host<'a> {
-    pub(super) fn service_view(&self) -> Result<ServiceView<'a>, String> {
+    pub(super) fn service_view(&self) -> Reply<ServiceView<'a>> {
         self.service.ok_or_else(|| "no active field service".into())
     }
 }

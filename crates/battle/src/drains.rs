@@ -22,30 +22,8 @@ impl Battle {
         let bonus = if boosted { i64::from(ex_bonus) } else { 0 };
         let nominal = (i64::from(damage) * i64::from(percent) / 100 + bonus)
             .clamp(1, i64::from(i32::MAX)) as i32;
-        let applied = match kind {
-            RecoveryKind::Hp => {
-                let before = actor.hp;
-                actor.recover_flat_hp(nominal);
-                actor.hp - before
-            }
-            RecoveryKind::Tp => {
-                let before = actor.tp;
-                actor.recover_flat_tp(nominal);
-                i32::from(actor.tp) - i32::from(before)
-            }
-        };
-        cues.push(Cue::Recovered {
-            floating: true,
-            actor: owner,
-            kind,
-            nominal,
-            applied,
-        });
-        cues.push(Cue::ConditionLabel {
-            actor: owner,
-            position: actor.condition_label_origin(),
-            kind: ConditionLabel::Drain(kind),
-        });
+        cues.push(actor.recover_flat(owner, kind, nominal, true));
+        cues.push(actor.condition_label(owner, ConditionLabel::Drain(kind)));
         Ok(())
     }
 }

@@ -1,6 +1,11 @@
-use crate::{ActorId, Battle, Control, PreparedBattle};
+//! Prepared technique identities, command policy, targeting and queued release.
+use crate::{
+    ActionDefinition, ActionExecution::Attack, ActionKey, Actor, ActorId, Battle,
+    BattlePhase::Combat, Control, Cue, PreparedBattle, Random, Side, control::PendingTechnique,
+};
 use anyhow::{Context, Result, ensure};
 use std::collections::BTreeSet;
+use std::sync::Arc;
 
 pub use resonance_content::arte::{
     ArteFamily, RegalArteFamily, TechniqueCapabilities, TechniqueTarget,
@@ -9,7 +14,7 @@ pub use resonance_content::arte::{
 impl crate::Actor {
     /// Only a live companion can be ordered to cast by another player.
     pub fn accepts_assist(&self) -> bool {
-        self.side == crate::Side::Party && self.control == Control::Auto && self.available()
+        self.side == Side::Party && self.control == Control::Auto && self.available()
     }
 }
 
@@ -32,7 +37,7 @@ impl std::fmt::Display for TechniqueId {
 /// Immutable technique metadata shared by player commands and autonomous policy.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PreparedTechnique {
-    pub action: crate::ActionKey,
+    pub action: ActionKey,
     pub catalogue: TechniqueId,
     pub player_range: [f32; 2],
     pub ai_range: [f32; 2],
@@ -62,22 +67,21 @@ impl crate::ActorSetup {
 }
 
 impl crate::prepare::BattleResources {
-    pub(crate) fn is_spirit_summon(&self, action: crate::ActionKey) -> bool {
+    pub(crate) fn is_spirit_summon(&self, action: ActionKey) -> bool {
         self.casting(action)
             .is_some_and(|cast| cast.release.summon.is_some())
     }
 
     pub(crate) fn meets_activation_requirements(
         &self,
-        owner: &crate::Actor,
+        owner: &Actor,
         technique: PreparedTechnique,
     ) -> bool {
         // Spirit summons spend Over Limit on release, finishers spend it on admission.
-        let requires_overlimit =
-            technique.capabilities.requires_overlimit || self.is_spirit_summon(technique.action);
+        let caps = technique.capabilities;
+        let requires_overlimit = caps.requires_overlimit || self.is_spirit_summon(technique.action);
         (!requires_overlimit || owner.overlimit.is_active())
-            && technique
-                .capabilities
+            && caps
                 .hp_below_percent
                 .is_none_or(|limit| owner.hp_percent() < i16::from(limit))
     }
@@ -91,13 +95,10 @@ impl crate::prepare::BattleResources {
     pub(crate) fn technique(
         &self,
         actor: ActorId,
-        action: crate::ActionKey,
+        action: ActionKey,
     ) -> Option<&PreparedTechnique> {
-        self.actor_setup
-            .get(actor.index())?
-            .techniques
-            .iter()
-            .find(|row| row.action == action)
+        let setup = self.actor_setup.get(actor.index())?;
+        setup.techniques.iter().find(|row| row.action == action)
     }
 }
 
@@ -118,7 +119,17 @@ impl PreparedBattle {
 
     pub(crate) fn validate_actor_techniques(&self) -> Result<()> {
         let mut substitutions = BTreeSet::new();
-        for (&variant, &(base, element, _)) in &self.resources.elemental_variants {
+        let data = &self.resources;
+        let attack = |key| {
+            data.actions
+                .get(key)
+                .is_some_and(|a| matches!(a.execution, Attack(_)))
+        };
+        let spell = |key| {
+            data.casting(key)
+                .is_some_and(|cast| cast.release.summon.is_none())
+        };
+        for (&variant, &(base, element, _)) in &data.elemental_variants {
             ensure!(
                 self.resources.elemental_base(base).is_none(),
                 "an elemental variant cannot itself be a base"
@@ -145,48 +156,40 @@ impl PreparedBattle {
                 }
                 row.capabilities
                     .validate_elemental_variant(source.capabilities)?;
+                let pair = [source.action, row.action];
                 if row.capabilities.spell {
                     ensure!(
-                        [source, row].iter().all(|arte| self
-                            .resources
-                            .casting(arte.action)
-                            .is_some_and(|cast| cast.release.summon.is_none())),
+                        pair.into_iter().all(spell),
                         "elemental substitution needs two prepared non-summon casts"
                     );
-                    continue;
+                } else {
+                    ensure!(
+                        pair.into_iter().all(attack),
+                        "elemental substitution needs two prepared attacks"
+                    );
                 }
-                let attack = |key| {
-                    self.resources.actions.get(key).is_some_and(|action| {
-                        matches!(action.execution, crate::ActionExecution::Attack(_))
-                    })
-                };
-                ensure!(
-                    attack(source.action) && attack(row.action),
-                    "elemental substitution needs two prepared attacks"
-                );
             }
             ensure!(admitted, "elemental variant is not prepared");
         }
         for (index, setup) in self.resources.actor_setup.iter().enumerate() {
             ensure!(
-                setup.techniques.is_empty() || self.actors[index].side == crate::Side::Party,
+                setup.techniques.is_empty() || self.actors[index].side == Side::Party,
                 "techniques require a party actor"
             );
+            let cast = |key| {
+                data.casting(key).is_some() && setup.techniques.iter().any(|r| r.action == key)
+            };
             for rule in &setup.cast_replacements {
+                let valid =
+                    |&(id, n): &(TechniqueId, _)| n > 0 && setup.technique_by_id(id).is_some();
+                use crate::CastReplacementTrigger::Chance;
                 ensure!(
                     rule.input != rule.output
-                        && !matches!(
-                            rule.trigger,
-                            crate::CastReplacementTrigger::Chance { one_in: 0 }
-                        )
+                        && !matches!(rule.trigger, Chance { one_in: 0 })
                         && !rule.required_uses.is_empty()
-                        && [rule.input, rule.output].iter().all(|&action| {
-                            self.resources.casting(action).is_some()
-                                && setup.techniques.iter().any(|row| row.action == action)
-                        })
-                        && rule.required_uses.iter().all(|&(arte, minimum)| {
-                            minimum > 0 && setup.technique_by_id(arte).is_some()
-                        }),
+                        && cast(rule.input)
+                        && cast(rule.output)
+                        && rule.required_uses.iter().all(valid),
                     "invalid prepared cast replacement"
                 );
             }
@@ -204,23 +207,21 @@ impl PreparedBattle {
                     actions.insert(row.action) && catalogues.insert(row.catalogue),
                     "duplicate prepared technique identity"
                 );
-                for [minimum, maximum] in [row.player_range, row.ai_range] {
+                let self_target = row.capabilities.target == TechniqueTarget::SelfTarget;
+                for [min, max] in [row.player_range, row.ai_range] {
+                    let stationary = self_target && min == 0. && max == 0.;
                     ensure!(
-                        minimum.is_finite()
-                            && maximum.is_finite()
-                            && minimum >= 0.
-                            && (maximum > minimum
-                                || row.capabilities.target == TechniqueTarget::SelfTarget
-                                    && minimum == 0.
-                                    && maximum == 0.),
+                        min.is_finite()
+                            && max.is_finite()
+                            && min >= 0.
+                            && (max > min || stationary),
                         "invalid prepared technique range"
                     );
                 }
                 ensure!(
-                    self.resources
-                        .actions
+                    data.actions
                         .get(row.action)
-                        .is_some_and(|action| action.normal.is_none()),
+                        .is_some_and(|a| a.normal.is_none()),
                     "technique needs a prepared action distinct from normal attacks"
                 );
             }
@@ -233,7 +234,7 @@ impl Battle {
     pub(crate) fn learned_technique(
         &self,
         actor: ActorId,
-        action: crate::ActionKey,
+        action: ActionKey,
     ) -> Option<PreparedTechnique> {
         let row = self.prepared.technique(actor, action)?;
         (!self.is_form_finisher(actor, action)
@@ -291,8 +292,8 @@ impl Battle {
         &self,
         actor: ActorId,
         command: PreparedTechnique,
-        mut random: crate::Random,
-        selection: Option<crate::ActionKey>,
+        mut random: Random,
+        selection: Option<ActionKey>,
     ) -> PreparedTechnique {
         // A finisher takes precedence over an elemental or lucky substitution.
         // Its source command must still be legal in the combo.
@@ -310,17 +311,13 @@ impl Battle {
         &self,
         actor: ActorId,
         command: PreparedTechnique,
-        random: &mut crate::Random,
-    ) -> (
-        PreparedTechnique,
-        Option<&std::sync::Arc<crate::ActionDefinition>>,
-    ) {
+        random: &mut Random,
+    ) -> (PreparedTechnique, Option<&Arc<ActionDefinition>>) {
         let Some((variant, uses)) = self.elemental_variant(actor, &command) else {
             return (command, None);
         };
         // A lucky alternate takes precedence over the weapon element.
-        if let crate::ActionExecution::Attack(attack) =
-            &self.prepared.actions[command.action].execution
+        if let Attack(attack) = &self.prepared.actions[command.action].execution
             && let Some(entry) = &attack.entry
             && entry.roll_lucky(uses, self.actors[actor.index()].equipment.luck, random)
         {
@@ -333,11 +330,8 @@ impl Battle {
     pub(crate) fn elemental_action(
         &mut self,
         actor: ActorId,
-        action: crate::ActionKey,
-    ) -> (
-        crate::ActionKey,
-        Option<std::sync::Arc<crate::ActionDefinition>>,
-    ) {
+        action: ActionKey,
+    ) -> (ActionKey, Option<Arc<ActionDefinition>>) {
         let Some(&command) = self.prepared.technique(actor, action) else {
             return (action, None);
         };
@@ -366,18 +360,237 @@ impl Battle {
             .technique_by_id(catalogue)
     }
 
+    pub(crate) fn assigned_action(
+        &self,
+        actor: ActorId,
+        catalogue: TechniqueId,
+    ) -> Option<ActionKey> {
+        self.prepared_technique(actor, catalogue)
+            .filter(|row| self.learned_technique(actor, row.action).is_some())
+            .map(|row| row.action)
+    }
+
+    pub fn technique_enabled(&self, actor: ActorId, action: ActionKey) -> bool {
+        self.controller(actor)
+            .is_none_or(|control| !control.disabled_techniques.contains(&action))
+    }
+
+    /// Keep prepared bindings and existing work intact when editing the live policy.
+    pub fn set_technique_enabled(
+        &mut self,
+        actor: ActorId,
+        action: ActionKey,
+        enabled: bool,
+    ) -> Result<bool> {
+        ensure!(
+            self.phase() == Combat,
+            "Tech enable edit requires active combat"
+        );
+        ensure!(self.party_member(actor), "Tech actor is not a party member");
+        ensure!(
+            self.learned_technique(actor, action).is_some(),
+            "Tech action is not prepared"
+        );
+        let control = self
+            .controller_mut(actor)
+            .context("Tech actor has no live controller")?;
+        let disabled = &mut control.disabled_techniques;
+        Ok(if enabled {
+            disabled.remove(&action)
+        } else {
+            disabled.insert(action)
+        })
+    }
+
+    pub fn forget_technique(&mut self, actor: ActorId, action: ActionKey) -> Result<()> {
+        self.validate_forget_technique(actor, action)?;
+        let binding = self
+            .prepared
+            .technique(actor, action)
+            .context("forgotten technique has no prepared identity")?;
+        let catalogue = binding.catalogue;
+        self.learning_member_mut(actor)
+            .context("Tech forget needs a learning member")?
+            .forget(catalogue)?;
+        let control = self
+            .controller_mut(actor)
+            .context("Tech actor has no live controller")?;
+        control.disabled_techniques.insert(action);
+        Ok(())
+    }
+
+    pub fn validate_forget_technique(&self, actor: ActorId, action: ActionKey) -> Result<()> {
+        ensure!(
+            self.current_techniques(actor).is_some(),
+            "Tech forget needs a learning member"
+        );
+        ensure!(self.phase() == Combat, "Tech forget requires active combat");
+        ensure!(
+            self.learned_technique(actor, action).is_some(),
+            "Tech forget action is not prepared"
+        );
+        let control = self
+            .controller(actor)
+            .context("Tech actor has no live controller")?;
+        ensure!(
+            self.runtime[actor.index()].combo.buffered.is_none()
+                && control.queued_technique.is_none(),
+            "Tech cannot forget a queued technique"
+        );
+        ensure!(
+            self.party_member(actor),
+            "Tech forget owner is not a party member"
+        );
+        Ok(())
+    }
+
+    /// Queue a prepared player action for the next eligible callback. This is
+    /// deliberately separate from immediate `start_actor_command`: the page
+    /// closes while the current action/cast/target/RNG owner remains intact.
+    pub fn queue_technique(&mut self, actor: ActorId, action: ActionKey) -> Result<bool> {
+        self.queue_technique_from(actor, action, actor)
+    }
+
+    /// Current deterministic price, without reserving TP or drawing a payment waiver.
+    pub fn technique_tp_cost(&self, actor: ActorId, action: ActionKey) -> Option<u32> {
+        self.actors.get(actor.index())?;
+        self.prepared.actions.get(action)?;
+        let selected = if self.prepared.actor_setup[actor.index()].battle_form {
+            self.technique_readiness(actor, action).unwrap_or(action)
+        } else {
+            action
+        };
+        Some(self.action_quote(actor, selected))
+    }
+
+    pub fn technique_queue_admitted(&self, actor: ActorId, action: ActionKey) -> bool {
+        self.phase() == Combat
+            && self.actors.get(actor.index()).is_some_and(Actor::available)
+            && self.technique_ready(actor, action)
+    }
+
+    pub fn queue_technique_from(
+        &mut self,
+        actor: ActorId,
+        action: ActionKey,
+        issuer: ActorId,
+    ) -> Result<bool> {
+        // Auto support chooses its patient on release. Other commands keep the
+        // current eligible target, falling back to actor order at queue time.
+        let ally = |r: &PreparedTechnique| {
+            r.capabilities.target == TechniqueTarget::Ally && !r.capabilities.revives
+        };
+        let deferred = self.prepared.casting(action).is_some()
+            && self.prepared.technique(actor, action).is_some_and(ally)
+            && self.actors[actor.index()].control == Control::Auto;
+        if deferred {
+            return self.queue_technique_command(actor, action, None, issuer);
+        }
+        let current = self.target(actor).into_iter();
+        let target = current
+            .chain(self.actor_ids())
+            .find(self.technique_filter(actor, action));
+        if target.is_none() {
+            return Ok(false);
+        }
+        self.queue_technique_command(actor, action, target, issuer)
+    }
+
+    /// Queue an explicit Tech command against the page's selected target.
+    /// The normal combo buffer keeps its own target and remains untouched.
+    pub fn queue_technique_target(
+        &mut self,
+        actor: ActorId,
+        action: ActionKey,
+        target: ActorId,
+    ) -> Result<bool> {
+        self.queue_technique_target_from(actor, action, target, actor)
+    }
+
+    pub fn queue_technique_target_from(
+        &mut self,
+        actor: ActorId,
+        action: ActionKey,
+        target: ActorId,
+        issuer: ActorId,
+    ) -> Result<bool> {
+        self.queue_technique_command(actor, action, Some(target), issuer)
+    }
+
+    pub(crate) fn queue_technique_command(
+        &mut self,
+        actor: ActorId,
+        action: ActionKey,
+        target: Option<ActorId>,
+        issuer: ActorId,
+    ) -> Result<bool> {
+        let issuer = self.actor(issuer)?;
+        ensure!(
+            issuer.side == Side::Party,
+            "invalid Tech issuing controller"
+        );
+        let issuer = issuer.control_slot;
+        ensure!(self.phase() == Combat, "Tech queue requires active combat");
+        ensure!(
+            self.party_member(actor),
+            "Tech queue owner is not a party member"
+        );
+        let has_target = {
+            let eligible = self.technique_filter(actor, action);
+            match target {
+                Some(id) => eligible(&id),
+                None => self.actor_ids().any(|id| eligible(&id)),
+            }
+        };
+        if !self.actors[actor.index()].available() || !has_target {
+            return Ok(false);
+        }
+        if let Err(reason) = self.technique_readiness(actor, action) {
+            if reason == crate::Rejection::InsufficientTp {
+                self.pending_cues.push(Cue::Rejected { actor, reason });
+            }
+            return Ok(false);
+        }
+        let control = self
+            .controller_mut(actor)
+            .context("Tech queue owner has no live controller")?;
+        if control.queued_technique.is_some() {
+            return Ok(false);
+        }
+        // The explicit menu command is independent of the companion policy
+        // toggle. Disabled techniques only gate automatic admissions.
+        control.queued_technique = Some(PendingTechnique {
+            action,
+            target,
+            issuer: Some(issuer),
+            dive_selection: None,
+        });
+        self.pending_cues.push(Cue::TechniqueQueued { actor });
+        Ok(true)
+    }
+
+    // Resolve the learned command and its current substitution once per roster scan.
+    fn technique_filter(
+        &self,
+        actor: ActorId,
+        action: ActionKey,
+    ) -> impl Fn(&ActorId) -> bool + '_ {
+        let selected = self
+            .learned_technique(actor, action)
+            .map(|row| self.selection_technique(actor, row));
+        move |&id| selected.is_some_and(|row| self.prepared_target_eligible(actor, &row, id))
+    }
+
     /// Shared by menu confirmation and command admission. Revival selects a
     /// fallen actor. Other casts may select an unavailable actor only when
     /// their targeted recovery can help that actor.
     pub fn technique_target_eligible(
         &self,
         actor: ActorId,
-        action: crate::ActionKey,
+        action: ActionKey,
         target: ActorId,
     ) -> bool {
-        self.learned_technique(actor, action).is_some_and(|row| {
-            self.prepared_target_eligible(actor, &self.selection_technique(actor, row), target)
-        })
+        self.technique_filter(actor, action)(&target)
     }
 
     /// An admitted cast can become a hidden finisher the actor hasn't learned.
@@ -404,29 +617,28 @@ impl Battle {
         if !side_matches || (revival && recipient.availability != crate::ActorAvailability::Dead) {
             return false;
         }
-        if recipient.available() {
-            return true;
-        }
-        let Some(cast) = self.prepared.casting(row.action) else {
-            return revival;
-        };
-        cast.release
-            .targeted_recovery(&self.actors, actor, target)
-            .any(|pulse| pulse.accepts(recipient))
+        recipient.available()
+            || self
+                .spell_recovers(actor, row.action, target)
+                .unwrap_or(revival)
     }
 
-    pub(crate) fn queued_technique(
+    pub(crate) fn spell_recovers(
         &self,
         actor: ActorId,
-    ) -> Option<crate::control::PendingTechnique> {
-        self.runtime
-            .get(actor.index())?
-            .control
-            .as_ref()?
-            .queued_technique
+        action: ActionKey,
+        target: ActorId,
+    ) -> Option<bool> {
+        let cast = self.prepared.casting(action)?;
+        let mut pulses = cast.release.targeted_recovery(&self.actors, actor, target);
+        Some(pulses.any(|pulse| pulse.accepts(&self.actors[target.index()])))
     }
 
-    pub fn pending_technique(&self, actor: ActorId) -> Option<crate::ActionKey> {
+    pub(crate) fn queued_technique(&self, actor: ActorId) -> Option<PendingTechnique> {
+        self.controller(actor)?.queued_technique
+    }
+
+    pub fn pending_technique(&self, actor: ActorId) -> Option<ActionKey> {
         Some(self.queued_technique(actor)?.action)
     }
 
@@ -441,20 +653,13 @@ impl Battle {
     }
 
     pub(crate) fn clear_technique_command(&mut self, actor: ActorId) {
-        if let Some(control) = &mut self.runtime[actor.index()].control {
+        if let Some(control) = self.controller_mut(actor) {
             control.queued_technique = None;
         }
     }
 
-    pub(crate) fn clear_matching_technique_command(
-        &mut self,
-        actor: ActorId,
-        action: crate::ActionKey,
-    ) {
-        if self
-            .pending_technique(actor)
-            .is_some_and(|pending| pending == action)
-        {
+    pub(crate) fn clear_matching_technique_command(&mut self, actor: ActorId, action: ActionKey) {
+        if self.pending_technique(actor) == Some(action) {
             self.clear_technique_command(actor);
         }
     }
@@ -462,7 +667,7 @@ impl Battle {
     pub(crate) fn resolve_queued_target(
         &mut self,
         actor: ActorId,
-        command: crate::control::PendingTechnique,
+        command: PendingTechnique,
     ) -> Result<Option<ActorId>> {
         if let Some(target) = command.target {
             return Ok(Some(target));
@@ -478,26 +683,26 @@ impl Battle {
                 .target;
             return self.decision_target(actor, policy);
         }
-        let mut eligible = self.actors.iter().enumerate().filter(|(index, _)| {
-            self.technique_target_eligible(actor, action, ActorId(*index as u8))
-        });
-        let recipient = if row.capabilities.revives {
+        let mut eligible = self
+            .actor_ids()
+            .filter(self.technique_filter(actor, action));
+        Ok(if row.capabilities.revives {
             eligible.next()
         } else {
-            eligible.min_by_key(|(_, candidate)| {
+            eligible.min_by_key(|id| {
+                let actor = &self.actors[id.index()];
                 (
-                    candidate.hp_percent(),
-                    std::cmp::Reverse(candidate.control_slot.index()),
+                    actor.hp_percent(),
+                    std::cmp::Reverse(actor.control_slot.index()),
                 )
             })
-        };
-        Ok(recipient.map(|(index, _)| ActorId(index as u8)))
+        })
     }
 
     pub(crate) fn request_queued_technique(
         &mut self,
         actor: ActorId,
-        cues: &mut Vec<crate::Cue>,
+        cues: &mut Vec<Cue>,
     ) -> Result<bool> {
         let index = actor.index();
         if self.actors[index].control != Control::Auto || !self.decision_ready(actor) {
@@ -511,80 +716,50 @@ impl Battle {
             return Ok(false);
         };
         // Activation requirements can expire while waiting. Keep ordinary TP and status retries.
-        if !self
-            .prepared
-            .meets_activation_requirements(&self.actors[index], binding)
-        {
-            self.clear_technique_command(actor);
-            return Ok(false);
-        }
-        let Some(target) = self.resolve_queued_target(actor, pending)? else {
-            // Another party member may have revived the last fallen ally while we waited.
-            if binding.capabilities.revives {
+        let owner = &self.actors[index];
+        let active = self.prepared.meets_activation_requirements(owner, binding);
+        let target = if active {
+            self.resolve_queued_target(actor, pending)?
+        } else {
+            None
+        };
+        // Another party member may have revived the last fallen ally while we waited.
+        let eligible = target.filter(self.technique_filter(actor, action));
+        let Some(target) = eligible else {
+            if !active || target.is_some() || binding.capabilities.revives {
                 self.clear_technique_command(actor);
             }
             return Ok(false);
         };
-        if !self.technique_target_eligible(actor, action, target) {
-            self.clear_technique_command(actor);
-            return Ok(false);
-        }
         if self.prepared.special_guard(actor) == Some(action) {
             return self.start_special_guard(actor, action, cues);
         }
         let range = self.selection_technique(actor, binding).player_range;
         // A queued dive jumps on arrival and checks its attack height on descent.
-        let jump_before_attack = binding.capabilities.target == TechniqueTarget::Enemy
-            && self.pending_aerial_jump(actor, Some(action));
+        let offensive = binding.capabilities.target == TechniqueTarget::Enemy;
+        let jump_before_attack = offensive && self.pending_aerial_jump(actor, Some(action));
         let Ok(candidate) = self.approach_candidate(actor, action, range, jump_before_attack, None)
         else {
             return Ok(false);
         };
-        if binding.capabilities.target != TechniqueTarget::Enemy {
-            let request = crate::ActionRequest {
-                actor,
-                target,
-                action,
-            };
-            if self.action_rejection(request)?.is_some() {
-                return Ok(false);
+        if offensive {
+            let command = crate::approach::ApproachCommand::Ground(candidate);
+            let accepted = self.begin_approach(actor, target, command)?;
+            if accepted {
+                self.set_decision_target(actor, target)?;
             }
-            if crate::conditions::paralysis_controller_roll(&self.actors[index], &mut self.random) {
-                self.clear_technique_command(actor);
-                self.begin_paralysis(actor, cues);
-                return Ok(true);
-            }
+            return Ok(accepted);
+        }
+        let request = actor.request(candidate.action, target);
+        if self.action_rejection(request)?.is_some() {
+            return Ok(false);
+        }
+        if self.check_command_paralysis(actor, cues).is_none() {
             self.runtime[index].support_target = target;
             self.actors[index].movement.forward = 0.;
             self.start_admitted_action(request, cues)?;
-            return Ok(true);
         }
-        let definition = self.prepared.actor_setup[index]
-            .control
-            .as_ref()
-            .context("queued command has no controller")?;
-        let parameters = crate::ApproachParameters {
-            minimum: candidate.range[0],
-            maximum: candidate.range[1],
-            motion: definition.motions.map(|motions| motions.run),
-            motion_rate: 0.5,
-            speed: definition.run_speed,
-            turn_ticks: definition.turn_ticks,
-        };
-        let accepted = self.begin_approach(
-            crate::ActionRequest {
-                actor,
-                target,
-                action,
-            },
-            None,
-            parameters,
-            self.approach_range_required(actor),
-        )?;
-        if accepted {
-            self.set_decision_target(actor, target)?;
-        }
-        Ok(accepted)
+        Ok(true)
     }
 
     pub(crate) fn queue_pending_technique_chain(&mut self, actor: ActorId) -> Result<Option<bool>> {
@@ -605,14 +780,14 @@ impl Battle {
         owner: ActorId,
         actor: ActorId,
         technique: TechniqueId,
-        cues: &mut Vec<crate::Cue>,
+        cues: &mut Vec<Cue>,
     ) -> Result<()> {
-        if self.phase() != crate::BattlePhase::Combat
+        if self.phase() != Combat
             || actor == owner
             || !self
                 .actors
                 .get(actor.index())
-                .is_some_and(crate::Actor::accepts_assist)
+                .is_some_and(Actor::accepts_assist)
         {
             return Ok(());
         }

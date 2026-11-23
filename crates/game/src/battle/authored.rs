@@ -5,10 +5,13 @@ use resonance_content::{
     action as source, battle_action::ActionPose, battle_normal::Event, battle_rules::ProfileKey,
     prepared::Files, sound,
 };
-use std::{collections::BTreeMap, sync::Arc};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
 
 /// Empty model slots are intentional no-ops on every other action.
-fn next_motion_slot(last: Option<u16>, empty: &std::collections::BTreeSet<u16>) -> Result<u16> {
+fn next_motion_slot(last: Option<u16>, empty: &BTreeSet<u16>) -> Result<u16> {
     last.map_or(Some(0), |slot| slot.checked_add(1))
         .and_then(|start| (start..=u16::MAX).find(|slot| !empty.contains(slot)))
         .context("scene motion slots exhausted")
@@ -35,12 +38,9 @@ pub(super) fn equips_skill_weapon(action: &source::Definition, profile: &Profile
 }
 
 /// A shared action can carry clips for several incompatible skeletons.
-fn technique_slots(
-    action: &source::Definition,
-    profile: &ProfileKey,
-) -> Option<std::collections::BTreeSet<u16>> {
+fn technique_slots(action: &source::Definition, profile: &ProfileKey) -> Option<BTreeSet<u16>> {
     let (track, alternate) = action.technique_tracks(Some(profile))?;
-    let mut slots = std::collections::BTreeSet::new();
+    let mut slots = BTreeSet::new();
     for row in std::iter::once(track).chain(alternate) {
         slots.extend(row.pose_sequence.iter().map(|step| step.pose.clip));
         slots.extend(row.finish_pose.map(|pose| pose.clip));
@@ -86,13 +86,17 @@ fn shared_technique_binds_only_the_selected_users_tracks() -> Result<()> {
     Ok(())
 }
 
+/// Action-local clips are allocated within a model. Rebinding the same
+/// resource must recover its earlier slots, even on a fresh instance.
 #[derive(Default)]
-pub struct MotionBindings(
-    BTreeMap<
-        (engine::ResourceId, source::Key, String),
-        (u16, Arc<resonance_content::animation::Motion>),
-    >,
-);
+pub struct MotionBindings(BTreeMap<engine::ResourceId, ModelClips>);
+
+#[derive(Default)]
+struct ModelClips {
+    last: Option<u16>,
+    actions:
+        BTreeMap<source::Key, BTreeMap<String, (u16, Arc<resonance_content::animation::Motion>)>>,
+}
 impl MotionBindings {
     /// The caller's scene model is cloned before action-local clips are installed.
     pub fn bind(
@@ -101,7 +105,7 @@ impl MotionBindings {
         owner: &source::Key,
         action: &source::Definition,
         profile: Option<&ProfileKey>,
-        null_motions: &std::collections::BTreeSet<u16>,
+        null_motions: &BTreeSet<u16>,
         model: &mut Arc<engine::ModelDefinition>,
     ) -> Result<()> {
         if action.motions.is_empty() {
@@ -109,6 +113,9 @@ impl MotionBindings {
         }
         let used = profile.and_then(|key| technique_slots(action, key));
         let model = Arc::make_mut(model);
+        let bank = self.0.entry(model.resource).or_default();
+        bank.last = bank.last.max(model.motions.keys().next_back().copied());
+        let clips = bank.actions.entry(owner.clone()).or_default();
         let bones = model
             .skeleton
             .bones
@@ -123,17 +130,16 @@ impl MotionBindings {
                 .named(&selected)
         };
         for (name, motion) in &action.motions {
-            let original = if let Some(slots) = &used {
-                let slot = resonance_content::battle_motion::slot(name)?;
-                if !slots.contains(&slot) {
-                    continue;
-                }
-                Some(slot)
-            } else {
-                None
-            };
-            let key = (model.resource, owner.clone(), name.clone());
-            let (slot, prepared) = if let Some((slot, motion)) = self.0.get(&key) {
+            let original = used
+                .as_ref()
+                .map(|_| resonance_content::battle_motion::slot(name))
+                .transpose()?;
+            if let (Some(slots), Some(slot)) = (&used, original)
+                && !slots.contains(&slot)
+            {
+                continue;
+            }
+            let (slot, prepared) = if let Some((slot, motion)) = clips.get(name) {
                 ensure!(
                     model
                         .motions
@@ -143,18 +149,7 @@ impl MotionBindings {
                 );
                 (*slot, Arc::clone(motion))
             } else {
-                let last = model
-                    .motions
-                    .keys()
-                    .copied()
-                    .chain(
-                        self.0
-                            .iter()
-                            .filter(|(key, _)| key.0 == model.resource)
-                            .map(|(_, (slot, _))| *slot),
-                    )
-                    .max();
-                let slot = next_motion_slot(last, null_motions)?;
+                let slot = next_motion_slot(bank.last, null_motions)?;
                 let decoded = decode(&motion.file).with_context(|| {
                     format!("action {owner} motion {name} file {}", motion.file)
                 })?;
@@ -172,7 +167,8 @@ impl MotionBindings {
                     );
                 }
                 prepared.validate(&model.skeleton)?;
-                self.0.insert(key, (slot, Arc::clone(&prepared)));
+                bank.last = Some(slot);
+                clips.insert(name.clone(), (slot, Arc::clone(&prepared)));
                 (slot, prepared)
             };
             model.motions.insert(slot, prepared);
@@ -186,12 +182,15 @@ impl MotionBindings {
         &self,
         model: &engine::ModelDefinition,
         owner: &source::Key,
-        action: &source::Definition,
     ) -> Result<BTreeMap<u16, u16>> {
         let mut slots = BTreeMap::new();
-        for name in action.motions.keys() {
-            if let Some(&(clip, _)) = self.0.get(&(model.resource, owner.clone(), name.clone())) {
-                slots.insert(resonance_content::battle_motion::slot(name)?, clip);
+        if let Some(clips) = self
+            .0
+            .get(&model.resource)
+            .and_then(|bank| bank.actions.get(owner))
+        {
+            for (name, (clip, _)) in clips {
+                slots.insert(resonance_content::battle_motion::slot(name)?, *clip);
             }
         }
         Ok(slots)
@@ -204,7 +203,8 @@ impl MotionBindings {
         name: &str,
     ) -> Result<u16> {
         self.0
-            .get(&(model.resource, owner.clone(), name.to_owned()))
+            .get(&model.resource)
+            .and_then(|bank| bank.actions.get(owner)?.get(name))
             .map(|(slot, _)| *slot)
             .with_context(|| format!("action {owner} has no bound motion {name}"))
     }
@@ -278,29 +278,33 @@ impl super::encounter::resources::Resources<'_> {
         (self.sound)(self.voices.sound(key, role)?)?.context("required action sound was suppressed")
     }
 
-    fn hit(&mut self, source: &source::Hit) -> Result<engine::HitRule> {
-        let mut hit = super::hit::rules(source, self.recoil)?;
-        hit.effect = source
-            .effect
+    fn optional_effect(
+        &mut self,
+        source: &Option<source::EffectRef>,
+    ) -> Result<Option<engine::EffectAppearance>> {
+        source
             .as_ref()
             .map(|key| self.named_effect(key))
-            .transpose()?;
-        hit.sound = source
-            .sound
+            .transpose()
+    }
+    fn effect_sound(&mut self, source: &Option<sound::Key>) -> Result<Option<engine::Sound>> {
+        source
             .as_ref()
             .map(|key| self.named_sound(key, sound::Role::Effect))
-            .transpose()?;
+            .transpose()
+    }
+
+    fn hit(&mut self, source: &source::Hit) -> Result<engine::HitRule> {
+        let mut hit = super::hit::rules(source, self.recoil)?;
+        hit.effect = self.optional_effect(&source.effect)?;
+        hit.sound = self.effect_sound(&source.sound)?;
         Ok(hit)
     }
     fn feedback(&mut self, source: &source::Feedback) -> Result<engine::ProjectileContactFeedback> {
         Ok(engine::ProjectileContactFeedback {
             appearance: self.named_effect(&source.effect)?,
             on_guard: source.on_guard,
-            sound: source
-                .sound
-                .as_ref()
-                .map(|key| self.named_sound(key, sound::Role::Effect))
-                .transpose()?,
+            sound: self.effect_sound(&source.sound)?,
         })
     }
     pub(super) fn projectile(
@@ -318,22 +322,15 @@ impl super::encounter::resources::Resources<'_> {
             // once so contact rules still apply and rebounds keep their own hit.
             let source = hit_override.take().unwrap_or(&refs.hit);
             let hit = self.hit(source)?;
+            let feedback = feedback_override.take().or(refs.feedback.as_ref());
+            let trail = match &refs.trail {
+                Some((key, interval)) => Some((self.named_effect(key)?, *interval)),
+                None => None,
+            };
             let effects = engine::ProjectileEffects {
-                trail: refs
-                    .trail
-                    .as_ref()
-                    .map(|(key, interval)| -> Result<_> {
-                        Ok((self.named_effect(key)?, *interval))
-                    })
-                    .transpose()?,
-                ground: refs
-                    .ground
-                    .as_ref()
-                    .map(|key| self.named_effect(key))
-                    .transpose()?,
-                contact: feedback_override
-                    .take()
-                    .or(refs.feedback.as_ref())
+                trail,
+                ground: self.optional_effect(&refs.ground)?,
+                contact: feedback
                     .map(|feedback| self.feedback(feedback))
                     .transpose()?,
                 ..Default::default()
@@ -345,11 +342,7 @@ impl super::encounter::resources::Resources<'_> {
         for (doc, hit, cooldown, mut effects) in bindings.into_iter().rev() {
             effects.rebound_projectile = rebound;
             let refs = &doc.bindings;
-            let birth = refs
-                .birth
-                .as_ref()
-                .map(|key| self.named_effect(key))
-                .transpose()?;
+            let birth = self.optional_effect(&refs.birth)?;
             rebound = Some(Arc::new(engine::ProjectileDefinition::from_document(
                 doc,
                 refs.offset,
@@ -380,34 +373,19 @@ impl super::encounter::resources::Resources<'_> {
                 &name,
             )
         };
-        let mut timeline = source
-            .events
-            .iter()
-            .cloned()
-            .map(|(at, event)| Ok((at, event.try_map_motion(clip)?)))
-            .collect::<Result<Vec<_>>>()?;
-        let poses = source
-            .pose_sequence
-            .iter()
-            .map(|step| {
-                Ok(resonance_content::battle_martial::PoseStep {
-                    start: step.start,
-                    pose: step.pose.clone().try_map(clip)?,
-                })
-            })
-            .collect::<Result<Vec<_>>>()?;
-        append_poses(
-            &poses,
-            &mut timeline,
-            |clip| {
-                model?
-                    .motions
-                    .get(&clip)
-                    .map(|motion| motion.duration_frames)
-            },
-            false,
-            Vec::new(),
-        )?;
+        let mut timeline = Vec::with_capacity(source.events.len() + source.pose_sequence.len());
+        for (at, event) in &source.events {
+            timeline.push((*at, event.clone().try_map_motion(clip)?));
+        }
+        let mut poses = Vec::with_capacity(source.pose_sequence.len());
+        for step in &source.pose_sequence {
+            poses.push(resonance_content::battle_martial::PoseStep {
+                start: step.start,
+                pose: step.pose.clone().try_map(clip)?,
+            });
+        }
+        let duration = |clip| Some(model?.motions.get(&clip)?.duration_frames);
+        append_poses(&poses, &mut timeline, duration, false, Vec::new())?;
         // Preserve explicit commands before sequence poses on ties.
         timeline.sort_by_key(|(at, _)| *at);
         let mut events = Vec::new();
@@ -470,31 +448,6 @@ impl super::encounter::resources::Resources<'_> {
         spell: &source::Spell,
         aim: resonance_content::arte::TechniqueTarget,
     ) -> Result<engine::PreparedSpell> {
-        let projectiles = spell
-            .projectiles
-            .iter()
-            .map(|shot| {
-                Ok(engine::SpellProjectile {
-                    at: shot.at,
-                    definition: self.projectile(&shot.projectile, None, None)?,
-                    origin_offset: shot.offset,
-                    launch: engine::SpellLaunch::Live,
-                })
-            })
-            .collect::<Result<_>>()?;
-        let effects = spell
-            .effects
-            .iter()
-            .map(|(at, key)| {
-                Ok(engine::SpellEffect {
-                    at: *at,
-                    appearance: self.named_effect(key)?,
-                    placement: engine::SpellEffectPlacement::Scene([0.; 3]),
-                    deferred: false,
-                    captured_heading_offset: Some(0.),
-                })
-            })
-            .collect::<Result<_>>()?;
         let origin = match spell.origin {
             source::Origin::Caster => engine::SpellOrigin::Caster,
             source::Origin::CasterRoot => engine::SpellOrigin::CasterRoot,
@@ -503,17 +456,31 @@ impl super::encounter::resources::Resources<'_> {
             }
             source::Origin::Fixed { position } => engine::SpellOrigin::FixedAtRelease { position },
         };
-        Ok(engine::PreparedSpell {
-            sounds: spell
+        let mut release = engine::PreparedSpell::new(origin, spell.duration);
+        for shot in &spell.projectiles {
+            release.projectiles.push(engine::SpellProjectile {
+                at: shot.at,
+                definition: self.projectile(&shot.projectile, None, None)?,
+                origin_offset: shot.offset,
+                launch: engine::SpellLaunch::Live,
+            });
+        }
+        for (at, key) in &spell.effects {
+            release.effects.push(engine::SpellEffect {
+                at: *at,
+                appearance: self.named_effect(key)?,
+                placement: engine::SpellEffectPlacement::Scene([0.; 3]),
+                deferred: false,
+                captured_heading_offset: Some(0.),
+            });
+        }
+        for (at, key) in &spell.sounds {
+            release
                 .sounds
-                .iter()
-                .map(|(at, key)| Ok((*at, self.named_sound(key, sound::Role::Effect)?)))
-                .collect::<Result<_>>()?,
-            projectiles,
-            effects,
-            recovery: super::stored_recovery::timeline(spell, aim),
-            ..engine::PreparedSpell::new(origin, spell.duration)
-        })
+                .push((*at, self.named_sound(key, sound::Role::Effect)?));
+        }
+        release.recovery = super::stored_recovery::timeline(spell, aim);
+        Ok(release)
     }
 
     pub(super) fn timeline_cast(

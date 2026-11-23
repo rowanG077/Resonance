@@ -1,5 +1,5 @@
 //! A prepared action reserves admissions using the existing action lifetime.
-use crate::{ActionId, ActorId, Battle, Side};
+use crate::{ActionId, Activity, Actor, ActorId, Battle, Cue, Side};
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Reservation {
@@ -9,7 +9,90 @@ pub(crate) struct Reservation {
     pub hit_target: bool,
 }
 
+/// A cinematic returns actors to either the Unison plane with their saved aim
+/// or the natural floor (including hover height) facing their saved heading.
+#[derive(Clone, Copy)]
+pub(crate) struct Placement {
+    position: [f32; 3],
+    heading: f32,
+    aim: Option<([f32; 3], ActorId)>,
+}
+
+impl Cue {
+    pub(crate) fn effect_notice(actor: ActorId, text: &str, duration: u16) -> Self {
+        Self::EffectNotice {
+            actor,
+            text: text.to_owned(),
+            duration,
+        }
+    }
+}
+
 impl Battle {
+    pub(crate) fn cutin(
+        &mut self,
+        action: ActionId,
+        scene: crate::ArteScene,
+        image: u8,
+        duration: u16,
+        hold_ticks: u16,
+    ) -> Cue {
+        self.request_timed_hold(hold_ticks, None);
+        Cue::Cutin {
+            action,
+            scene,
+            image,
+            duration,
+        }
+    }
+
+    pub(crate) fn formation(&self, unison_height: Option<f32>) -> Vec<Placement> {
+        self.actors
+            .iter()
+            .zip(&self.runtime)
+            .map(|(actor, state)| {
+                let [x, _, z] = actor.position;
+                let height = unison_height.unwrap_or(if actor.movement.flying {
+                    actor.movement.hover_height
+                } else {
+                    crate::movement::GROUND_TOLERANCE
+                });
+                Placement {
+                    position: [x, height, z],
+                    heading: actor.heading,
+                    aim: unison_height.map(|_| (actor.facing_direction, state.target)),
+                }
+            })
+            .collect()
+    }
+
+    pub(crate) fn restore_placement(&mut self, index: usize, saved: Placement) -> &mut Actor {
+        let actor = &mut self.actors[index];
+        actor.position = saved.position;
+        actor.heading = saved.heading;
+        actor.movement.forward = 0.;
+        actor.movement.vertical = 0.;
+        actor.movement.acceleration = 0.;
+        if let Some((facing, target)) = saved.aim {
+            actor.facing_direction = facing;
+            actor.movement.direction = facing;
+            self.runtime[index].target = target;
+        } else {
+            actor.facing_direction = crate::direction_from_heading(saved.heading);
+        }
+        actor
+    }
+
+    pub(crate) fn retire_scene_attacks(&mut self, cues: &mut Vec<Cue>) {
+        for action in std::mem::take(&mut self.volleys).into_keys() {
+            cues.push(Cue::Interrupted { action });
+        }
+        for projectile in self.projectiles.keys().copied().collect::<Vec<_>>() {
+            self.expire_projectile(projectile, cues);
+        }
+        self.retire_weapon_flights();
+    }
+
     /// Actors currently holding martial or spell scene reservations.
     pub fn scene_owners(&self) -> impl Iterator<Item = ActorId> {
         self.action_scenes.iter().map(|scene| scene.owner).chain(
@@ -58,16 +141,14 @@ impl Battle {
             let id = ActorId(index as u8);
             // Native scene entry drops queued party techniques, without
             // interrupting the action or spell that is already running.
-            if self.actors[index].side == Side::Party {
-                self.clear_technique_command(id);
+            if self.actors[index].side != Side::Party {
+                continue;
             }
-            if self.actors[index].side == Side::Party
-                && self.actors[index].available()
+            self.clear_technique_command(id);
+            if self.actors[index].available()
                 && !matches!(
                     self.activity(id),
-                    crate::Activity::Hurt
-                        | crate::Activity::KnockedDown
-                        | crate::Activity::GettingUp
+                    Activity::Hurt | Activity::KnockedDown | Activity::GettingUp
                 )
             {
                 self.actors[index]

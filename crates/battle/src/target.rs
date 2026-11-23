@@ -1,4 +1,11 @@
-use crate::{ActorId, Side};
+//! Automatic and player-controlled target selection.
+use crate::{
+    Activity, ActorId,
+    BattlePhase::Combat,
+    ControlInput, Cue,
+    Side::{self, Party},
+    TechniqueId, distance,
+};
 use anyhow::{Result, ensure};
 
 #[derive(Debug, Clone, Copy)]
@@ -59,160 +66,293 @@ pub(crate) fn select_target_pool(
     allies: bool,
     random: &mut impl FnMut() -> u16,
 ) -> Result<Option<ActorId>> {
-    let owner = owner.index();
-    ensure!(owner < actors.len(), "invalid target owner");
+    use TargetPolicy::*;
+    let n = actors.len();
+    ensure!(owner.index() < n, "invalid target owner");
+    ensure!(n <= usize::from(u8::MAX) + 1, "too many target actors");
     ensure!(
-        actors.len() <= usize::from(u8::MAX) + 1,
-        "too many target actors"
-    );
-    ensure!(
-        actors.iter().all(|actor| actor
-            .target
-            .is_none_or(|target| target.index() < actors.len())
-            && actor.position.iter().all(|value| value.is_finite())),
+        actors
+            .iter()
+            .all(|a| a.target.is_none_or(|id| id.index() < n)
+                && a.position.iter().all(|v| v.is_finite())),
         "invalid targeting roster"
     );
-    let side = actors[owner].side;
-    let eligible = |actor: &TargetActor| actor.available && !actor.hidden && !actor.dying;
-    if policy == TargetPolicy::SelfTarget {
-        return Ok(eligible(&actors[owner]).then_some(ActorId(owner as u8)));
+
+    let get = |id: ActorId| &actors[id.index()];
+    let side = get(owner).side;
+    let active = |a: &TargetActor| a.available && !a.dying;
+    let eligible = |a: &TargetActor| active(a) && !a.hidden;
+    if policy == SelfTarget {
+        return Ok(eligible(get(owner)).then_some(owner));
     }
-    let mut candidates: Vec<_> = actors
-        .iter()
-        .enumerate()
-        .filter(|(_, actor)| {
-            (actor.side == side) == allies
-                && match policy {
-                    TargetPolicy::Random => true,
-                    TargetPolicy::NearestIncapacitated => {
-                        actor.hp <= 0 && actor.dying && !actor.hidden
-                    }
-                    _ => eligible(actor),
-                }
-        })
-        .map(|(index, _)| index)
-        .collect();
-    let Some(&first) = candidates.first() else {
+    let ids = || (0..n).map(|i| ActorId(i as u8));
+    let team = || ids().filter(|&id| get(id).side == side);
+    let pool = || ids().filter(|&id| (get(id).side == side) == allies);
+
+    // Random and Spread sample the full roster, including unavailable actors.
+    let sample = |draw: u16, count: usize| pool().nth(usize::from(draw) % count).unwrap();
+    if policy == Random {
+        let count = pool().count();
+        return Ok((count != 0).then(|| sample(random(), count)));
+    }
+    let candidate = |id| {
+        let a = get(id);
+        if policy == NearestIncapacitated {
+            a.hp <= 0 && a.dying && !a.hidden
+        } else {
+            eligible(a)
+        }
+    };
+    let candidates = || pool().filter(|&id| candidate(id));
+    let Some(first) = candidates().next() else {
         return Ok(None);
     };
-    if policy == TargetPolicy::Random {
-        // One draw from the full opposing roster, including unavailable actors.
-        return Ok(Some(ActorId(
-            candidates[usize::from(random()) % candidates.len()] as u8,
-        )));
-    }
-    // Count active participants regardless of visibility. If all visible
-    // candidates are down, keep the first as fallback after Spread's retries.
-    if !matches!(
-        policy,
-        TargetPolicy::Leader | TargetPolicy::NearestIncapacitated
-    ) && actors
-        .iter()
-        .filter(|actor| (actor.side == side) == allies && actor.available && !actor.dying)
-        .nth(1)
-        .is_some()
-    {
-        candidates.retain(|&index| !actors[index].knocked_down);
-    }
-    let distance = |from: usize, to: usize| {
-        let a = actors[from].position;
-        let b = actors[to].position;
-        (f64::from(a[0]) - f64::from(b[0])).hypot(f64::from(a[2]) - f64::from(b[2]))
+    // Count active actors even when hidden. If all visible candidates are
+    // down keep the first as fallback, after any retries.
+    let skip_down = !matches!(policy, Leader | NearestIncapacitated)
+        && pool().filter(|&id| active(get(id))).nth(1).is_some();
+    let allowed = |id| candidate(id) && (!skip_down || !get(id).knocked_down);
+    let legal = || pool().filter(|&id| allowed(id));
+    let by_distance = |from: ActorId| {
+        move |a: &ActorId, b: &ActorId| {
+            let gap = |to| crate::distance::planar_gap64(get(from).position, get(to).position);
+            gap(*a).total_cmp(&gap(*b))
+        }
     };
-    let nearest = |from, candidates: &[usize]| {
-        candidates
-            .iter()
-            .copied()
-            .min_by(|&a, &b| distance(from, a).total_cmp(&distance(from, b)))
-    };
+    let nearest = || legal().min_by(by_distance(owner));
     let mut spread = || {
-        let roster: Vec<_> = actors
-            .iter()
-            .enumerate()
-            .filter(|(_, actor)| (actor.side == side) == allies)
-            .map(|(index, _)| index)
-            .collect();
-        // Sample the whole roster, including invalid and already
-        // claimed entries. Sixteen rejected draws precede nearest fallback.
-        for _ in 0..16 {
-            let candidate = roster[usize::from(random()) % roster.len()];
-            if candidates.contains(&candidate)
-                && !actors.iter().enumerate().any(|(index, actor)| {
-                    index != owner
-                        && actor.side == side
-                        && actor.available
-                        && !actor.dying
-                        && actor
-                            .target
-                            .is_some_and(|target| target.index() == candidate)
-                })
-            {
-                return Some(candidate);
+        // Sixteen rejected draws precede nearest fallback.
+        let mut claimed = crate::ActorSet::default();
+        for ally in team().filter(|&id| id != owner && active(get(id))) {
+            if let Some(target) = get(ally).target {
+                claimed.insert(target);
             }
         }
-        nearest(owner, &candidates)
-    };
-    let target = match policy {
-        TargetPolicy::Nearest | TargetPolicy::NearestIncapacitated => nearest(owner, &candidates),
-        TargetPolicy::Farthest => candidates
-            .iter()
-            .copied()
-            .max_by(|&a, &b| distance(owner, a).total_cmp(&distance(owner, b))),
-        TargetPolicy::LowestHp => candidates
-            .iter()
-            .copied()
-            .min_by_key(|&index| actors[index].hp),
-        TargetPolicy::Leader => actors
-            .iter()
-            .find(|actor| actor.side == side)
-            .and_then(|actor| actor.target)
-            .map(ActorId::index)
-            .filter(|target| candidates.contains(target))
-            .or_else(|| nearest(owner, &candidates)),
-        TargetPolicy::Protect => actors
-            .iter()
-            .enumerate()
-            .filter(|(_, actor)| actor.side == side)
-            .rev()
-            .min_by_key(|(_, actor)| actor.hp_percent)
-            .and_then(|(ally, _)| {
-                // Resolve both ties in roster order: the last equally
-                // injured ally and last equally close opponent win.
-                candidates
-                    .iter()
-                    .copied()
-                    .rev()
-                    .min_by(|&a, &b| distance(ally, a).total_cmp(&distance(ally, b)))
-            }),
-        TargetPolicy::Flying => {
-            let preferred: Vec<_> = candidates
-                .iter()
-                .copied()
-                .filter(|&index| actors[index].flying)
-                .collect();
-            nearest(owner, &preferred).or_else(spread)
+        let count = pool().count();
+        for _ in 0..16 {
+            let id = sample(random(), count);
+            if !claimed.contains(id) && allowed(id) {
+                return Some(id);
+            }
         }
-        // Block Magic uses the acting character's spell history, even when
-        // no opponent is chanting.
-        TargetPolicy::Casting if actors[owner].has_cast_spell => nearest(owner, &candidates),
-        TargetPolicy::Casting | TargetPolicy::Spread => spread(),
-        TargetPolicy::SelfTarget | TargetPolicy::Random => unreachable!(),
+        nearest()
     };
-    Ok(Some(ActorId(target.unwrap_or(first) as u8)))
+    let selected = match policy {
+        Nearest | NearestIncapacitated => nearest(),
+        Farthest => legal().max_by(by_distance(owner)),
+        LowestHp => legal().min_by_key(|&id| get(id).hp),
+        Leader => team()
+            .next()
+            .and_then(|id| get(id).target)
+            .filter(|&id| (get(id).side == side) == allies && allowed(id))
+            .or_else(nearest),
+        // Both ties prefer the last roster entry.
+        Protect => team()
+            .rev()
+            .min_by_key(|&id| get(id).hp_percent)
+            .and_then(|ally| legal().rev().min_by(by_distance(ally))),
+        Flying => legal()
+            .filter(|&id| get(id).flying)
+            .min_by(by_distance(owner))
+            .or_else(spread),
+        // Block Magic uses the acting character's history even with no active chant.
+        Casting if get(owner).has_cast_spell => nearest(),
+        Casting | Spread => spread(),
+        SelfTarget | Random => unreachable!(),
+    };
+    Ok(selected.or(Some(first)))
 }
 
 impl crate::Battle {
-    pub(crate) fn target_roster(&self) -> Vec<TargetActor> {
-        self.actors
+    pub fn target(&self, actor: ActorId) -> Option<ActorId> {
+        self.runtime.get(actor.index()).map(|state| state.target)
+    }
+
+    pub(crate) fn target_available(&self, actor: ActorId, target: ActorId) -> bool {
+        if self.target_excluded(target) {
+            return false;
+        }
+        let target = &self.actors[target.index()];
+        target.side != self.actors[actor.index()].side && target.available()
+    }
+
+    /// The issuer owns the cursor, but the caster's effective arte decides
+    /// which opponents it can select. Keep the ordinary controller target intact.
+    pub fn select_command_target(
+        &mut self,
+        issuer: ActorId,
+        caster: ActorId,
+        technique: TechniqueId,
+        previous: Option<ActorId>,
+        step: i8,
+    ) -> Result<Option<ActorId>> {
+        ensure!(self.phase() == Combat, "command target requires combat");
+        ensure!(
+            self.actor(issuer)?.side == Party && self.actor(caster)?.side == Party,
+            "command target requires a party member"
+        );
+        let candidates = self.command_targets_in_screen_order(caster, technique);
+        let selected = Self::target_step(&candidates, previous, step);
+        self.command_target = selected.map(|target| (issuer, target));
+        Ok(selected)
+    }
+
+    pub fn clear_command_target(&mut self) {
+        self.command_target = None;
+    }
+
+    pub(crate) fn nearest_target(&self, actor: ActorId, avoid: Option<ActorId>) -> Option<ActorId> {
+        let origin = self.actors[actor.index()].position;
+        let available = || {
+            self.actor_ids()
+                .filter(|&id| self.target_available(actor, id))
+        };
+        // Keep the sole opponent even when the player asked to cycle away.
+        let skip = avoid.filter(|_| available().nth(1).is_some());
+        available()
+            .filter(|&id| Some(id) != skip)
+            .filter_map(|id| {
+                let gap = distance::planar_gap(self.actors[id.index()].position, origin);
+                (gap < f32::MAX).then_some((id, gap))
+            })
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+            .map(|(id, _)| id)
+    }
+
+    pub(crate) fn screen_x(&self, point: [f32; 3]) -> f32 {
+        self.camera
+            .as_ref()
+            .map_or(point[0], |c| crate::project_screen_x(c.frame(), point))
+    }
+    /// Both tap-to-cycle and selector input restart the settlement clock on
+    /// a direction edge, even if the sole opponent stays selected.
+    pub(crate) fn set_player_target(
+        &mut self,
+        actor: ActorId,
+        target: ActorId,
+        directed: bool,
+    ) -> Option<Cue> {
+        let state = &mut self.runtime[actor.index()];
+        let changed = state.target != target;
+        state.set_target(target);
+        if directed {
+            state.target_settle_remaining = crate::state::TARGET_SETTLE_UPDATES;
+        }
+        (directed && changed).then_some(Cue::TargetChanged { actor, target })
+    }
+
+    pub(crate) fn control_target_selector(
+        &mut self,
+        inputs: &[ControlInput],
+    ) -> Result<Option<Cue>> {
+        let actor = self.target_selector.unwrap();
+        let input = inputs
             .iter()
-            .enumerate()
-            .map(|(index, actor)| {
+            .find(|input| input.actor == actor)
+            .copied()
+            .unwrap_or_else(|| ControlInput::neutral(actor));
+        let Some(target) = self.select_target_step(actor, self.target(actor), input.target_step)
+        else {
+            self.target_selector = None;
+            return Ok(None);
+        };
+        let changed = self.set_player_target(actor, target, input.target_step != 0);
+        self.step_camera(crate::camera::Update::Selecting(target))?;
+        if !input.target.held {
+            self.target_selector = None;
+            self.refresh_selector_facing(actor, target);
+        }
+        Ok(changed)
+    }
+
+    pub(crate) fn render_command_target(&mut self) -> Result<()> {
+        if let Some((_, target)) = self.command_target {
+            self.step_camera(crate::camera::Update::Selecting(target))?;
+        }
+        Ok(())
+    }
+
+    /// Live opponents in the order they appear on screen.
+    pub fn targets_in_screen_order(&self, actor: ActorId) -> Vec<ActorId> {
+        if self.actors.get(actor.index()).is_none() {
+            return Vec::new();
+        }
+        self.targets_where(|target| self.target_available(actor, target))
+    }
+
+    /// The command script may also select fallen opponents when the arte can revive them.
+    pub fn command_targets_in_screen_order(
+        &self,
+        caster: ActorId,
+        technique: TechniqueId,
+    ) -> Vec<ActorId> {
+        let Some(&row) = self.prepared_technique(caster, technique) else {
+            return Vec::new();
+        };
+        let effective = self.selection_technique(caster, row);
+        self.targets_where(|target| {
+            effective.capabilities.target == crate::TechniqueTarget::Enemy
+                && self.prepared_target_eligible(caster, &effective, target)
+        })
+    }
+
+    fn targets_where(&self, eligible: impl Fn(ActorId) -> bool) -> Vec<ActorId> {
+        let mut candidates: Vec<_> = self
+            .actor_ids()
+            .filter(|&target| eligible(target))
+            .collect();
+        let x = |id: &ActorId| self.screen_x(self.actors[id.index()].target_center());
+        // Stable sort leaves exact ties in roster order.
+        candidates.sort_by(|a, b| x(a).total_cmp(&x(b)));
+        candidates
+    }
+
+    /// Choose among live opponents in screen order. The caller owns the selected target.
+    pub fn select_target_step(
+        &self,
+        actor: ActorId,
+        previous: Option<ActorId>,
+        step: i8,
+    ) -> Option<ActorId> {
+        Self::target_step(&self.targets_in_screen_order(actor), previous, step)
+    }
+
+    fn target_step(candidates: &[ActorId], previous: Option<ActorId>, step: i8) -> Option<ActorId> {
+        let index =
+            previous.and_then(|selected| candidates.iter().position(|&target| target == selected));
+        let Some(index) = index else {
+            return candidates.first().copied();
+        };
+        let next =
+            (index as isize + isize::from(step.signum())).rem_euclid(candidates.len() as isize);
+        Some(candidates[next as usize])
+    }
+
+    pub(crate) fn refresh_selector_facing(&mut self, actor: ActorId, target: ActorId) {
+        let activity = self.activity(actor);
+        let target = self.actors[target.index()].position;
+        let owner = &mut self.actors[actor.index()];
+        if owner.airborne() || matches!(activity, Activity::Action | Activity::Guarding) {
+            return;
+        }
+        let direction = distance::planar_direction(target, owner.position, owner.facing_direction);
+        owner.move_and_face(direction);
+        owner.movement.ground_turn_origin = None;
+        if let Some(control) = &mut self.runtime[actor.index()].control {
+            control.selector_turn_pending = true;
+        }
+    }
+
+    pub(crate) fn target_roster(&self) -> Vec<TargetActor> {
+        self.actor_ids()
+            .map(|id| {
+                let i = id.index();
                 TargetActor::new(
-                    actor,
-                    self.activity(ActorId(index as u8)),
-                    self.prepared.actor_setup[index].target_excluded,
-                    self.runtime[index].has_cast_spell,
-                    self.target(ActorId(index as u8)),
+                    &self.actors[i],
+                    self.activity(id),
+                    self.target_excluded(id),
+                    self.runtime[i].has_cast_spell,
+                    self.target(id),
                 )
             })
             .collect()
@@ -225,42 +365,27 @@ impl crate::Battle {
     // After payment the order is gone and the element can change. Only the
     // admitted spell can decide which unavailable target to keep until release.
     pub(crate) fn recovering_opponent(&self, actor: ActorId, target: ActorId) -> bool {
-        self.runtime[actor.index()]
-            .task()
-            .action()
-            .is_some_and(|(_, sequence)| {
-                sequence.target == target
-                    && self.prepared.casting(sequence.action).is_some_and(|cast| {
-                        cast.release
-                            .targeted_recovery(&self.actors, actor, target)
-                            .any(|pulse| pulse.accepts(&self.actors[target.index()]))
-                    })
-            })
+        let Some((_, s)) = self.runtime[actor.index()].task().action() else {
+            return false;
+        };
+        s.target == target && self.spell_recovers(actor, s.action, target) == Some(true)
     }
 
     pub(crate) fn retarget_after_defeat(&mut self, victim: crate::ActorId) -> Result<()> {
         let side = self.actors[victim.index()].side;
-        if !self
-            .actors
-            .iter()
-            .any(|actor| actor.side == side && actor.available())
-        {
+        if !self.actors.iter().any(|a| a.side == side && a.available()) {
             return Ok(());
         }
         let actors = self.target_roster();
-        for index in 0..self.actors.len() {
-            let owner = crate::ActorId(index as u8);
-            if self.actors[index].side != side
-                && self.target(owner) == Some(victim)
+        let mut no_draw = || unreachable!("nearest target draws no RNG");
+        for (i, actor) in actors.iter().enumerate() {
+            let owner = ActorId(i as u8);
+            if actor.side != side
+                && actor.target == Some(victim)
                 && !self.recovering_opponent(owner, victim)
+                && let Some(target) =
+                    select_target(&actors, owner, TargetPolicy::Nearest, &mut no_draw)?
             {
-                let Some(target) =
-                    select_target(&actors, owner, TargetPolicy::Nearest, &mut || {
-                        unreachable!("nearest target draws no RNG")
-                    })?
-                else {
-                    continue;
-                };
                 self.set_decision_target(owner, target)?;
             }
         }
@@ -274,12 +399,9 @@ impl crate::Battle {
         let Some(leader) = self.preferred_party_leader() else {
             return Ok(());
         };
-        if self
-            .actors
-            .iter()
-            .filter(|actor| actor.side == Side::Party && actor.control != crate::Control::Auto)
-            .nth(1)
-            .is_some()
+        let players =
+            |a: &&crate::Actor| a.side == Side::Party && a.control != crate::Control::Auto;
+        if self.actors.iter().filter(players).nth(1).is_some()
             || !self.actors[leader.index()].available()
         {
             return Ok(());
@@ -295,7 +417,7 @@ impl crate::Battle {
         }
         let a = self.actors[leader.index()].position;
         let b = self.actors[selected.index()].position;
-        if crate::distance::length([a[0] - b[0], 0., a[2] - b[2]]) < 350. {
+        if crate::distance::planar_gap(a, b) < 350. {
             self.set_decision_target(selected, leader)?;
         }
         Ok(())

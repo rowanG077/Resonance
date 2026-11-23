@@ -52,7 +52,40 @@ impl ContactState {
     }
 }
 
+impl Cue {
+    pub(crate) fn sound(actor: ActorId, sound: Sound, position: [f32; 3], priority: u8) -> Self {
+        Self::Sound {
+            actor,
+            sound,
+            position,
+            priority,
+        }
+    }
+}
+
 impl crate::Battle {
+    /// Centered announcements and stored releases are recorded by scene feedback.
+    /// Core commands use voice_cue to count the request immediately.
+    pub(crate) fn voice_request(
+        &self,
+        actor: ActorId,
+        sound: Sound,
+        priority: VoicePriority,
+        action: Option<crate::ActionId>,
+        centered: bool,
+        timing: VoiceTiming,
+    ) -> Cue {
+        Cue::Voice {
+            actor,
+            action,
+            sound,
+            priority,
+            position: self.actors[actor.index()].audio_position(),
+            centered,
+            timing,
+        }
+    }
+
     pub(crate) fn contact_voices(
         &mut self,
         owner: ActorId,
@@ -127,15 +160,14 @@ impl crate::Battle {
         priority: VoicePriority,
         action: Option<crate::ActionId>,
     ) -> Cue {
-        let cue = Cue::Voice {
+        let cue = self.voice_request(
             actor,
-            action,
             sound,
             priority,
-            position: self.actors[actor.index()].audio_position(),
-            centered: false,
-            timing: Default::default(),
-        };
+            action,
+            false,
+            VoiceTiming::Immediate,
+        );
         self.record_voice_requests(std::slice::from_ref(&cue));
         cue
     }
@@ -197,12 +229,8 @@ impl crate::Battle {
             "result sound outside results"
         );
         let position = self.actor(actor)?.audio_position();
-        self.pending_cues.push(Cue::Sound {
-            actor,
-            sound,
-            position,
-            priority: 1,
-        });
+        self.pending_cues
+            .push(Cue::sound(actor, sound, position, 1));
         Ok(())
     }
 
@@ -211,16 +239,15 @@ impl crate::Battle {
             self.phase() == crate::BattlePhase::Results,
             "result voice outside results"
         );
-        let position = self.actor(actor)?.audio_position();
-        self.pending_cues.push(Cue::Voice {
+        self.actor(actor)?;
+        self.pending_cues.push(self.voice_request(
             actor,
-            action: None,
-            sound: line,
-            priority: VoicePriority::Announcement,
-            position,
-            centered: false,
-            timing: VoiceTiming::Victory,
-        });
+            line,
+            VoicePriority::Announcement,
+            None,
+            false,
+            VoiceTiming::Victory,
+        ));
         Ok(())
     }
 }

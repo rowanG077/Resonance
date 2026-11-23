@@ -9,7 +9,7 @@ pub(super) struct Treasures {
 }
 impl Treasures {
     pub fn target(world: &resonance_events::GameWorld) -> Option<usize> {
-        let player = world.actors.get(&world.controlled_actor)?;
+        let player = super::player(world)?;
         let heading = player.heading.to_radians();
         world
             .treasures

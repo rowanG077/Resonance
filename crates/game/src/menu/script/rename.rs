@@ -5,7 +5,7 @@ use super::*;
 const EDIT: Type = variants!("game::rename::Edit", Key(I32) = 0, Erase = 1);
 
 impl Host<'_> {
-    fn require_editor(&self) -> Result<(), String> {
+    fn require_editor(&self) -> Reply<()> {
         self.require_update()?;
         self.require_page(self.menu.page() == Page::Rename)
     }
@@ -42,19 +42,42 @@ menu_api! {
             None
         };
         h.menu.drafts_mut().rename.replace_cell(position, glyph)?;
-        Ok(DONE)
     };
     rename::reset(preset: Bool) -> I32 => |h| {
+        // The button shortcut uses a localized preset, the restore command uses
+        // the character's current saved name.
         h.require_editor()?;
-        h.menu
-            .restore_rename(preset).script()?;
-        scalar(h.menu.drafts().rename.value.chars().count() as i32)
+        let menu = &mut h.menu;
+        let data = &menu.resources.as_ref().ok_or("missing name resources")?.data;
+        let party = &menu.progress().ok_or("missing name checkpoint")?.party;
+        let index = menu.drafts().rename.character;
+        let member = party.members.get(index).ok_or("missing name editor character")?;
+        let value = if preset {
+            let defaults = &menu.rename_data().script()?.defaults;
+            defaults.get(&member.character).or_else(|| data.initial_names.get(&member.character))
+                .map(String::as_str)
+        } else {
+            member.display_name(data)
+        }.ok_or("missing name editor default")?.to_owned();
+        let length = value.chars().count();
+        menu.drafts_mut().rename.value = value;
+        length as i32
     };
     rename::save() -> Bool => |h| {
+        // Validate the stored override independently of how the editor was driven.
         h.require_editor()?;
-        h.stage_party()?;
-        let saved = h.menu.save_rename().script()?;
-        scalar(saved)
+        let menu = h.stage_party()?;
+        let draft = &menu.scripts.drafts().rename;
+        let name = &draft.value;
+        reject!(name.is_empty() || name.chars().any(char::is_control) || !menu.can_rename());
+        let data = &menu.resources.as_ref().ok_or("missing name resources")?.data;
+        let party = &mut menu.checkpoint.as_mut().ok_or("missing name checkpoint")?.progress_mut().party;
+        let actor = party.members.get_mut(draft.character).ok_or("missing name editor character")?;
+        let initial = data.initial_names.get(&actor.character).ok_or("missing initial character name")?;
+        menu.party_changed |= name != actor.name.as_deref().unwrap_or(initial);
+        // Only the saved override has a twelve-character limit.
+        actor.name = (name != initial).then(|| name.chars().take(12).collect());
+        true
     };
 }
 

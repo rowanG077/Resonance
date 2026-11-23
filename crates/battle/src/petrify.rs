@@ -12,19 +12,7 @@ impl Battle {
             movement.forward = 0.;
             movement.acceleration = 0.;
         }
-        self.release_capture_links(target);
-        self.cancel_pending_item(target);
-        self.clear_technique_command(target);
-        self.interrupt_actor(target, cues);
-        let actor = &mut self.actors[target.index()];
-        if actor.conditions.retain_petrified() {
-            actor.elements.enchantment = None;
-        }
-        actor.availability = ActorAvailability::Petrified;
-        actor.guard.active = false;
-        actor.guard.recovery = 0;
-        actor.reaction.combo_hits = 0;
-        actor.reaction.combo_damage = 0;
+        self.disable_actor(target, ActorAvailability::Petrified, cues);
     }
 
     pub(crate) fn apply_cure(&mut self, target: ActorId, cure: Cure, cues: &mut Vec<Cue>) {

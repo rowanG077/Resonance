@@ -3,7 +3,8 @@
 //! ownership check when opening a book after its transition.
 use super::*;
 use crate::menu::{equipment, items::ItemRow};
-use resonance_content::menu_data::{Element, ItemUse, ItemView, MenuSpan};
+use resonance_content::items::Key as ItemKey;
+use resonance_content::menu_data::{Element, ItemUse, ItemView, MenuData, MenuSpan};
 use std::collections::BTreeMap;
 use symphonia_constants::{EquipmentClass, InventoryTab, ItemCategory};
 
@@ -11,31 +12,25 @@ const fn link(view: ItemView) -> i32 {
     view as i32 + 1
 }
 
-const LINK: Type = variants! {
-    "game::items::Link",
-    None = 0,
-    CollectorsBook = link(ItemView::CollectorsBook),
-    MonsterList = link(ItemView::MonsterList),
-    FigurineBook = link(ItemView::FigurineBook),
-    TrainingManual = link(ItemView::TrainingManual),
-    SylvarantMap = link(ItemView::SylvarantMap),
-    TetheallaMap = link(ItemView::TetheallaMap),
-    NameEditor = link(ItemView::NameEditor),
-};
+// Keep the advertised links and their destination screens in lockstep.
+// Script tags are one-based because zero is the absent link.
+macro_rules! books {
+    ($($view:ident => $page:ident),+) => {
+        const LINK: Type = variants!("game::items::Link",
+            None = 0, $($view = link(ItemView::$view)),+);
+        fn destination_page(view: ItemView) -> Page {
+            match view { $(ItemView::$view => Page::$page,)+ }
+        }
+    };
+}
+books! {
+    CollectorsBook => Collection, MonsterList => Monsters, FigurineBook => Figurines,
+    TrainingManual => Manual, SylvarantMap => WorldMap, TetheallaMap => WorldMap, NameEditor => Rename
+}
 
-menu_enum!(
-    USE,
-    "game::items::Use",
-    Use {
-        None,
-        Equipment,
-        Single,
-        Group,
-        Transform,
-        HolyAura,
-        DarkAura,
-    }
-);
+menu_enum! { USE = items::Use as Use {
+    None, Equipment, Single, Group, Transform, HolyAura, DarkAura,
+} }
 
 const PROMPT: Type = variants!("game::items::Prompt", Group = 0, BottleCount = 1);
 
@@ -57,23 +52,17 @@ pub(super) struct Cache {
     battle_forms: Option<bool>,
 }
 
-fn handle(id: i32) -> Result<u16, String> {
+fn handle(id: i32) -> Reply<u16> {
     id.try_into().map_err(|_| "invalid inventory handle".into())
 }
 
 // Catalogue handles start at one. All menu queries use zero for an absent item.
-pub(super) fn optional_id(
-    data: &resonance_content::menu_data::MenuData,
-    key: Option<&resonance_content::items::Key>,
-) -> Result<i32, String> {
+pub(super) fn optional_id(data: &MenuData, key: Option<&ItemKey>) -> Reply<i32> {
     key.map_or(Ok(0), |key| data.item_ui_handle(key).map(i32::from))
         .script()
 }
 
-pub(super) fn item_key(
-    data: &resonance_content::menu_data::MenuData,
-    id: i32,
-) -> Result<&resonance_content::items::Key, String> {
+pub(super) fn item_key(data: &MenuData, id: i32) -> Reply<&ItemKey> {
     data.item_ui_key(handle(id)?)
         .ok_or_else(|| "unknown inventory item".into())
 }
@@ -81,7 +70,7 @@ pub(super) fn item_key(
 fn resolve_wearer<'a>(
     h: &'a impl read::Read,
     args: &[i32],
-) -> Result<Option<&'a resonance_events::party::Member>, String> {
+) -> Reply<Option<&'a resonance_events::party::Member>> {
     match args {
         [0, _] => Ok(None),
         [1, position] => gameplay::resolve_actor(h, &[0, *position]).map(Some),
@@ -89,16 +78,17 @@ fn resolve_wearer<'a>(
     }
 }
 
-fn inventory<'a>(host: &'a Host<'_>) -> Result<&'a Menu, String> {
+fn inventory<'a>(host: &'a Host<'_>) -> Reply<&'a Menu> {
     host.require_service(Service::Items)?;
     host.saved()?;
     Ok(host.menu)
 }
 
-fn field_action(menu: &Menu, id: u16, transforming: bool) -> Result<(bool, i32, Use, i32), String> {
+fn field_action(menu: &Menu, id: u16, transforming: bool) -> Reply<(bool, i32, Use, i32)> {
     let crate::menu::Resources { data, session, .. } = menu.resources.as_deref().unwrap();
     let key = item_key(data, id.into())?;
     let item = &data.items[key];
+    let rules = &session.items;
     let action = match item.field_use {
         Some(ItemUse::Recover { party: true, .. }) => {
             if menu.party().can_use_group_item(data, key) {
@@ -111,25 +101,14 @@ fn field_action(menu: &Menu, id: u16, transforming: bool) -> Result<(bool, i32, 
         Some(ItemUse::EncounterRate { rate: 1 }) => Use::HolyAura,
         Some(ItemUse::EncounterRate { .. }) => Use::DarkAura,
         Some(_) => Use::Single,
-        None if session
-            .items
-            .get(key)
-            .is_some_and(|rule| rule.equipment_kind.is_some()) =>
-        {
-            Use::Equipment
-        }
+        None if rules.get(key).and_then(|r| r.equipment_kind).is_some() => Use::Equipment,
         None => Use::None,
     };
     // The target may be at its stack limit. The party rechecks on confirmation.
     let result = if transforming {
-        let key = item
-            .transforms_to
-            .as_ref()
-            .ok_or("invalid transformation source")?;
-        let rule = session
-            .items
-            .get(key)
-            .ok_or("unknown transformation result")?;
+        let result = item.transforms_to.as_ref();
+        let key = result.ok_or("invalid transformation source")?;
+        let rule = rules.get(key).ok_or("unknown transformation result")?;
         let party = menu.party();
         if party.items.get(key).copied().unwrap_or(0) >= party.item_limit(rule) {
             -1
@@ -172,50 +151,49 @@ menu_record! {
 }
 
 fn destination(
-    menu: &mut Menu,
-    id: u16,
+    h: &mut Host<'_>,
+    id: i32,
     target: usize,
     requested: Option<i32>,
-) -> Result<Option<Page>, String> {
+) -> Reply<Option<Page>> {
+    h.require_page(h.menu.page() == Page::Items)?;
+    inventory(h)?;
+    h.require_update()?;
+    let menu = &mut h.menu;
     let resources = menu.resources.as_ref().unwrap();
-    let key = item_key(&resources.data, id.into())?;
+    let key = item_key(&resources.data, id)?;
     let view = resources.data.items[key]
         .view
         .filter(|&view| {
             requested.is_none_or(|tag| tag == link(view)) && menu.party().items.contains_key(key)
         })
         .ok_or("item does not open the requested page")?;
-    let page = match view {
-        ItemView::CollectorsBook => Page::Collection,
-        ItemView::MonsterList => Page::Monsters,
-        ItemView::FigurineBook if menu.party().figurines.is_empty() => return Ok(None),
-        ItemView::FigurineBook => Page::Figurines,
-        ItemView::TrainingManual => Page::Manual,
-        ItemView::SylvarantMap | ItemView::TetheallaMap => Page::WorldMap,
-        ItemView::NameEditor => {
-            let party = menu.party();
-            let character =
-                party.member_index(party.formation.get(target).ok_or("invalid rename target")?)?;
-            return Ok(menu.open_rename(character).then_some(Page::Rename));
+    let page = destination_page(view);
+    let party = menu.party();
+    Ok(match page {
+        Page::Figurines if party.figurines.is_empty() => None,
+        Page::Rename => {
+            let key = party.formation.get(target).ok_or("invalid rename target")?;
+            menu.open_rename(party.member_index(key)?).then_some(page)
         }
-    };
-    Ok(menu.admit_page(page).then_some(page))
+        _ => menu.admit_page(page).then_some(page),
+    })
 }
 
 fn transaction(
     host: &mut Host<'_>,
-    apply: impl FnOnce(&mut Menu) -> Result<Option<ServiceCue>, String>,
-) -> Result<NativeResult, String> {
+    apply: impl FnOnce(&mut Menu) -> Reply<Option<ServiceCue>>,
+) -> Reply {
     inventory(host)?;
-    host.stage_service(Service::Items)?;
-    let cue = match apply(host.menu) {
+    let menu = host.stage_service(Service::Items)?;
+    let cue = match apply(menu) {
         Ok(Some(cue)) => {
-            host.menu.party_changed = true;
+            menu.party_changed = true;
             cue
         }
         Ok(None) => ServiceCue::Error,
         Err(message) => {
-            host.menu.notice = Some(message);
+            menu.notice = Some(message);
             ServiceCue::Error
         }
     };
@@ -226,10 +204,10 @@ fn transaction(
 fn check_text(
     host: &mut Host<'_>,
     context: &str,
-    check: impl FnOnce(&resonance_content::menu_data::MenuData) -> anyhow::Result<()>,
-) -> Result<NativeResult, String> {
+    check: impl FnOnce(&MenuData) -> anyhow::Result<()>,
+) -> Reply {
     host.require_writable()?;
-    let data = &inventory(host)?.resources.as_ref().unwrap().data;
+    let data = inventory(host)?.data();
     if let Err(error) = check(data) {
         host.menu.report_failure(context, error);
         return scalar(false);
@@ -243,15 +221,11 @@ menu_reads! {
             return values(entry(None, rows, row, false)?);
         }
         let (menu, cache) = h.cached_service(Service::Items)?;
-        if menu.resources.is_none() || menu.checkpoint.is_none() {
-            return Err("missing field inventory".into());
-        }
-        if category >= InventoryTab::ALL.len() {
-            return Err("invalid inventory category".into());
-        }
+        reject!(menu.resources.is_none() || menu.checkpoint.is_none(), "missing field inventory");
+        reject!(category >= InventoryTab::ALL.len(), "invalid inventory category");
         let rows = cache.items.rows.entry((category, transforming))
             .or_insert_with(|| menu.inventory_rows(category, transforming));
-        values(entry(Some(menu), rows, row, transforming)?)
+        entry(Some(menu), rows, row, transforming)?
     };
     items::bottle_span(index: usize) => |h, t| {
         let spans = h.data()?.item_bottle_count().script()?;
@@ -324,31 +298,22 @@ menu_reads! {
     };
     items::id(item: gameplay::ITEM) -> I32 => values |h| {
         let key = h.game_key::<resonance_content::items::Entry>(item)?;
-        scalar(h.text_data()?.item_ui_handle(&key).script()?)
+        h.text_data()?.item_ui_handle(&key).script()?
     };
     items::owned(item_id) -> I32 => |h| {
         let key = item_key(h.data()?, item_id)?;
-        scalar(h.party()?.items.get(key).copied().unwrap_or(0))
+        h.party()?.items.get(key).copied().unwrap_or(0)
     };
 }
 
 menu_api! {
     items::prepare(item_id, link: LINK, target_slot: usize) -> Bool => |h| {
-        h.require_page(h.menu.page() == Page::Items)?;
-        inventory(h)?;
-        h.require_update()?;
-        let admitted =
-            destination(h.menu, handle(item_id)?, target_slot, Some(link))?.is_some();
-        scalar(admitted)
+        destination(h, item_id, target_slot, Some(link))?.is_some()
     };
     items::open(item_id, target_slot: usize) => |h| {
-        h.require_page(h.menu.page() == Page::Items)?;
-        inventory(h)?;
-        h.require_update()?;
-        let page = destination(h.menu, handle(item_id)?, target_slot, None)?
+        let page = destination(h, item_id, target_slot, None)?
             .ok_or("item page unavailable")?;
         h.navigate(Transition::Show(Key::new(page.screen()).unwrap(), Some(page)))?;
-        Ok(DONE)
     };
     items::apply(item_id, target_slot: usize) -> I32 => |h| {
         transaction(h, |menu| menu.apply_item(handle(item_id)?, target_slot))
@@ -360,9 +325,7 @@ menu_api! {
         transaction(h, |menu| menu.transform_item(handle(bottle_id)?, handle(ingredient_id)?))
     };
     items::check_notice(caption: [paint::CAPTION], item_id) -> Bool => values |h| {
-        if caption[0].as_scalar()? != 0 {
-            return Err("item notices require a caption key".into());
-        }
+        reject!(caption[0].as_scalar()? != 0, "item notices require a caption key");
         let key = h.string(&caption[1])?
             .strip_prefix("data.")
             .ok_or("item notices require a menu data caption")?;

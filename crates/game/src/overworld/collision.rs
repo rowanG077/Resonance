@@ -5,7 +5,10 @@ use resonance_content::{
     field::CollisionGroup,
     overworld::{CollisionSettings, TILE_SIZE, TerrainSurface},
 };
-use std::collections::BTreeMap;
+use std::{
+    collections::BTreeMap,
+    f32::consts::{FRAC_PI_2, FRAC_PI_3, PI, TAU},
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
@@ -131,42 +134,35 @@ impl Terrain {
             "invalid world terrain query radius"
         );
         let p = origin.local();
-        let south = p[1] - radius < -TILE_SIZE / 2.;
-        let north = p[1] + radius >= TILE_SIZE / 2.;
-        let mut offsets = vec![[0, 0]];
-        if south {
-            offsets.push([0, 1]);
-        }
-        if north {
-            offsets.push([0, -1]);
-        }
-        let horizontal = if p[0] - radius < -TILE_SIZE / 2. {
-            -1
-        } else if p[0] + radius >= TILE_SIZE / 2. {
-            1
-        } else {
-            0
-        };
-        if horizontal != 0 {
-            offsets.push([horizontal, 0]);
-            if south {
-                offsets.push([horizontal, 1]);
-            } else if north {
-                offsets.push([horizontal, -1]);
+        // A radius below half a tile can reach only one neighbor per axis.
+        let side = |value| {
+            if value - radius < -TILE_SIZE / 2. {
+                -1
+            } else if value + radius >= TILE_SIZE / 2. {
+                1
+            } else {
+                0
             }
-        }
+        };
+        let (x, y) = (side(p[0]), -side(p[1]));
+        let offsets = [
+            Some([0, 0]),
+            (y != 0).then_some([0, y]),
+            (x != 0).then_some([x, 0]),
+            (x != 0 && y != 0).then_some([x, y]),
+        ];
         let tile = origin.tile();
         let mut faces = Vec::new();
-        for offset in offsets {
+        for offset in offsets.into_iter().flatten() {
             let mesh = self
                 .tiles
                 .get(&tile.neighbor(offset))
                 .context("world collision neighbor is not prepared")?;
-            let translation = [
+            let [dx, dy] = [
                 f32::from(offset[0]) * TILE_SIZE,
                 -f32::from(offset[1]) * TILE_SIZE,
             ];
-            let local = [p[0] - translation[0], p[1] - translation[1]];
+            let local = [p[0] - dx, p[1] - dy];
             for face in &mesh.faces {
                 let [a, b, c] = face.points;
                 // The native broad phase uses the midpoint between C and AB's
@@ -188,9 +184,7 @@ impl Terrain {
                     break;
                 }
                 faces.push(Face {
-                    points: face
-                        .points
-                        .map(|v| [v[0] + translation[0], v[1] + translation[1], v[2]]),
+                    points: face.points.map(|[x, y, z]| [x + dx, y + dy, z]),
                     surface: face.surface,
                 });
             }
@@ -228,23 +222,26 @@ impl Query<'_> {
                     return bound;
                 }
                 let distance = (point[0] - origin[0]).hypot(point[1] - origin[1]);
-                bound.min(std::f32::consts::PI - (point[2] - origin[2]).atan2(distance))
+                bound.min(PI - (point[2] - origin[2]).atan2(distance))
             })
     }
+    fn at(&self, point: [f32; 3]) -> impl Iterator<Item = Face> + '_ {
+        self.faces
+            .iter()
+            .copied()
+            .filter(move |face| face.contains(point))
+    }
     fn face(&self, point: [f32; 3], mode: Mode) -> Option<Face> {
+        if mode == Mode::Ground {
+            return self.at(point).find(|face| face.surface.walkable());
+        }
+        // Any overlapping land invalidates water, regardless of order.
         let mut water = None;
-        for face in &self.faces {
-            if mode == Mode::Ship {
-                if face.contains(point) {
-                    // Any overlapping land invalidates water, regardless of order.
-                    if face.surface != TerrainSurface::Water {
-                        return None;
-                    }
-                    water = Some(*face);
-                }
-            } else if face.surface.walkable() && face.contains(point) {
-                return Some(*face);
+        for face in self.at(point) {
+            if face.surface != TerrainSurface::Water {
+                return None;
             }
+            water = Some(face);
         }
         water
     }
@@ -266,9 +263,7 @@ impl Query<'_> {
     }
     /// Flight clearance includes terrain that cannot be walked on or landed on.
     pub fn flight_floor(&self) -> f32 {
-        self.faces
-            .iter()
-            .filter(|face| face.contains(self.origin))
+        self.at(self.origin)
             .map(|face| face.ground(self.origin).height)
             .fold(0., f32::max)
     }
@@ -283,14 +278,10 @@ impl Query<'_> {
             distance.is_finite() && distance >= 0. && heading.is_finite(),
             "invalid world motion"
         );
-        let heading = heading.rem_euclid(std::f32::consts::TAU);
-        for angle in [
-            heading,
-            heading + std::f32::consts::FRAC_PI_3,
-            heading - std::f32::consts::FRAC_PI_3,
-        ] {
-            let angle = angle.rem_euclid(std::f32::consts::TAU);
-            let delta = [distance * sine(angle), -distance * cosine(angle)];
+        let heading = heading.rem_euclid(TAU);
+        for angle in [heading, heading + FRAC_PI_3, heading - FRAC_PI_3] {
+            let [x, z] = radial(distance, angle.rem_euclid(TAU));
+            let delta = [x, -z];
             let trial = [
                 self.origin[0] + delta[0],
                 self.origin[1] + delta[1],
@@ -315,9 +306,7 @@ impl Query<'_> {
             }
         }
         let correction = self
-            .faces
-            .iter()
-            .filter(|f| f.contains(self.origin))
+            .at(self.origin)
             .map(|f| f.correction(self.origin))
             .fold(-self.origin[2], f32::max);
         Ok(Motion {
@@ -348,43 +337,21 @@ pub struct Motion {
 }
 
 // Native world locomotion uses these polynomials rather than platform sin/cos.
-pub(super) fn sine(angle: f32) -> f32 {
-    use std::f32::consts::{FRAC_PI_2, PI};
-    let (x, sign) = if angle <= PI {
-        (
-            if angle <= FRAC_PI_2 {
-                angle
-            } else {
-                FRAC_PI_2 - (angle - FRAC_PI_2)
-            },
-            1.,
-        )
-    } else {
-        (
-            if angle < PI + FRAC_PI_2 {
-                angle - PI
-            } else {
-                FRAC_PI_2 - (angle - (PI + FRAC_PI_2))
-            },
-            -1.,
-        )
-    };
-    ((0.00761 * (x * x) - 0.16605) * (x * x) + 1.) * x * sign
-}
-pub(super) fn cosine(angle: f32) -> f32 {
-    use std::f32::consts::{FRAC_PI_2, PI};
-    let (x, sign) = if angle <= PI {
-        if angle <= FRAC_PI_2 {
-            (angle, 1.)
-        } else {
-            (FRAC_PI_2 - (angle - FRAC_PI_2), -1.)
-        }
+// Keep the original argument reduction, including negative landmark angles.
+pub(super) fn radial(radius: f32, angle: f32) -> [f32; 2] {
+    let (x, sin_sign, cos_sign) = if angle <= FRAC_PI_2 {
+        (angle, 1., 1.)
+    } else if angle <= PI {
+        (FRAC_PI_2 - (angle - FRAC_PI_2), 1., -1.)
     } else if angle < PI + FRAC_PI_2 {
-        (angle - PI, -1.)
+        (angle - PI, -1., -1.)
     } else {
-        (FRAC_PI_2 - (angle - (PI + FRAC_PI_2)), 1.)
+        (FRAC_PI_2 - (angle - (PI + FRAC_PI_2)), -1., 1.)
     };
-    ((0.03705 * (x * x) - 0.4967) * (x * x) + 1.) * sign
+    let square = x * x;
+    let sin = ((0.00761 * square - 0.16605) * square + 1.) * x * sin_sign;
+    let cos = ((0.03705 * square - 0.4967) * square + 1.) * cos_sign;
+    [radius * sin, radius * cos]
 }
 
 #[cfg(test)]

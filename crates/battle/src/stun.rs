@@ -52,27 +52,22 @@ impl crate::PreparedBattle {
 
 impl Battle {
     pub(crate) fn enter_action_stun(&mut self, id: ActorId, cues: &mut Vec<Cue>) {
-        self.enter_stun(id, cues);
         // The command's entry visit precedes the ordinary stun countdown.
-        if let ActorTask::Stunned { remaining, .. } = self.runtime[id.index()].task() {
-            self.set_task(
-                id.index(),
-                ActorTask::Stunned {
-                    remaining: remaining + 1,
-                    struggle_ticks: 0,
-                },
-            );
-        }
+        self.begin_stun(id, cues, 1);
     }
 
     pub(crate) fn enter_stun(&mut self, id: ActorId, cues: &mut Vec<Cue>) {
+        self.begin_stun(id, cues, 0);
+    }
+
+    fn begin_stun(&mut self, id: ActorId, cues: &mut Vec<Cue>, extra: u32) {
         let index = id.index();
         self.interrupt_actor(id, cues);
         let actor = &mut self.actors[index];
 
         actor.reaction.protection = Default::default();
         actor.reaction.armor.threshold = 0;
-        let remaining = duration(&actor.conditions);
+        let remaining = duration(&actor.conditions) + extra;
         self.set_task(
             index,
             ActorTask::Stunned {
@@ -135,14 +130,7 @@ impl Battle {
         );
         if remaining == 0 {
             self.interrupt_actor(id, cues);
-            self.set_task(
-                index,
-                ActorTask::Recovering {
-                    remaining: 0,
-                    after_hit: true,
-                    idle_pose: None,
-                },
-            );
+            self.set_task(index, ActorTask::AFTER_HIT);
             // Clear the birds now; commands and the idle pose resume next update.
             if let Some(models) = &mut self.models {
                 models.preserve_pose_through(id, self.update + 1);
@@ -169,13 +157,7 @@ impl Battle {
                 pose: crate::CommonPose::Stunned,
             });
         }
-        actor
-            .movement
-            .integrate_along(&mut actor.position, actor.reaction.direction);
-        actor
-            .movement
-            .brake(actor.position[1], crate::Activity::Stunned);
-        crate::movement::floor(actor);
+        actor.advance_recoil(crate::Activity::Stunned);
     }
 }
 

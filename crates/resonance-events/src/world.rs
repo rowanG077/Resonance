@@ -1,6 +1,17 @@
 use crate::animation::{Animation, slot};
 use crate::prediction::Fork;
-use std::collections::BTreeMap;
+use crate::{Operation, ResourceLibrary};
+use resonance_content::{
+    characters::Key as CharacterKey,
+    field::{CollisionGroup, CollisionQuery, document::Key as FieldKey},
+    field_audio::ServiceCue,
+    overworld::{
+        document::{Definition as Overworld, cinematics},
+        landmarks::Key as LandmarkKey,
+    },
+    resources::{Key, NativeBindings},
+};
+use std::collections::{BTreeMap, BTreeSet};
 use symphonia_constants::{MusicControl, MusicId};
 
 /// Field entry resets the player's size. Scripts can use SetPlayerSize
@@ -155,7 +166,7 @@ pub struct Actor {
     pub(crate) update_order: usize => copy,
     pub(crate) authored_handle: Option<i32> => copy,
     pub resource: Option<u32> => copy,
-    pub character: Option<resonance_content::characters::Key> => clone,
+    pub character: Option<CharacterKey> => clone,
     pub party_member: bool => copy,
     pub(crate) costume_override: Option<CostumeOverride> => copy,
     pub native_resource: Option<u32> => copy,
@@ -252,7 +263,7 @@ pub struct Actor {
     pub(crate) attachment_uses_model_axes: bool => copy,
     /// Native equipment choreography and its actual owner survive detached throws.
     pub field_weapon: Option<FieldWeapon> => copy,
-    pub field_weapon_owner: Option<resonance_content::characters::Key> => clone,
+    pub field_weapon_owner: Option<CharacterKey> => clone,
     pub motion: Option<ActorMotion> => clone,
     pub(crate) motion_control: MotionControl = MotionControl::Scenario => copy,
     /// Native movement rate remains readable after a scripted destination ends.
@@ -264,6 +275,22 @@ pub struct Actor {
 }
 
 pub const ACTOR_CONTACT_HEIGHT: f32 = 150.;
+
+pub(crate) fn distance_squared(a: [f32; 3], b: [f32; 3]) -> f32 {
+    a.into_iter().zip(b).map(|(x, y)| (x - y).powi(2)).sum()
+}
+
+fn point_bounds(mut vertices: impl Iterator<Item = [f32; 3]>) -> Option<([f32; 3], [f32; 3])> {
+    let first = vertices.next()?;
+    let (mut low, mut high) = (first, first);
+    for point in vertices {
+        for axis in 0..3 {
+            low[axis] = low[axis].min(point[axis]);
+            high[axis] = high[axis].max(point[axis]);
+        }
+    }
+    Some((low, high))
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ActorContact {
@@ -487,11 +514,7 @@ impl Actor {
         }
     }
 
-    pub fn contains_solid(
-        &self,
-        point: [f32; 3],
-        query: resonance_content::field::CollisionQuery,
-    ) -> bool {
+    pub fn contains_solid(&self, point: [f32; 3], query: CollisionQuery) -> bool {
         self.solid_contact(point, point, query).is_some()
     }
     /// Clip a segment against every outward plane of each convex solid.
@@ -499,7 +522,7 @@ impl Actor {
         &self,
         start: [f32; 3],
         end: [f32; 3],
-        query: resonance_content::field::CollisionQuery,
+        query: CollisionQuery,
     ) -> Option<f32> {
         self.model_collision
             .as_ref()?
@@ -519,7 +542,7 @@ impl Actor {
 
     pub fn collision_triangles<'a>(
         &'a self,
-        group: &'a resonance_content::field::CollisionGroup,
+        group: &'a CollisionGroup,
     ) -> impl Iterator<Item = [[f32; 3]; 3]> + 'a {
         let transform = self.collision_transform();
         group
@@ -532,61 +555,32 @@ impl Actor {
         if let Some(bounds) = self.block_mesh_bounds() {
             return bounds;
         }
-        let points = self
-            .model_collision
-            .iter()
-            .flat_map(|mesh| {
-                if self.pushable && !mesh.floors.is_empty() {
-                    &mesh.floors
-                } else {
-                    &mesh.solids
-                }
-            })
-            .flat_map(|group| {
-                group
-                    .vertices
-                    .iter()
-                    .copied()
-                    .map(self.collision_transform())
-            });
-        let mut bounds = None;
-        for point in points {
-            let (low, high) = bounds.get_or_insert((point, point));
-            for i in 0..3 {
-                low[i] = low[i].min(point[i]);
-                high[i] = high[i].max(point[i]);
+        if let Some(mesh) = &self.model_collision {
+            let groups = if self.pushable && !mesh.floors.is_empty() {
+                &mesh.floors
+            } else {
+                &mesh.solids
+            };
+            let vertices = groups.iter().flat_map(|g| &g.vertices).copied();
+            if let Some(bounds) = point_bounds(vertices.map(self.collision_transform())) {
+                return bounds;
             }
         }
-        bounds.unwrap_or_else(|| {
-            let [x, y, z] = self.position;
-            (
-                [x - self.radius, y - self.radius, z],
-                [x + self.radius, y + self.radius, z + ACTOR_CONTACT_HEIGHT],
-            )
-        })
+        let [x, y, z] = self.position;
+        (
+            [x - self.radius, y - self.radius, z],
+            [x + self.radius, y + self.radius, z + ACTOR_CONTACT_HEIGHT],
+        )
     }
 
     pub fn block_mesh_bounds(&self) -> Option<([f32; 3], [f32; 3])> {
         if !self.pushable || !self.model_collision.as_ref()?.floors.is_empty() {
             return None;
         }
-        let [low, high] = self.model_bounds?;
-        let mut bounds = ([f32::INFINITY; 3], [f32::NEG_INFINITY; 3]);
-        let transform = self.collision_transform();
-        for corner in 0..8 {
-            let point = transform(std::array::from_fn(|axis| {
-                if corner & (1 << axis) == 0 {
-                    low[axis]
-                } else {
-                    high[axis]
-                }
-            }));
-            for (axis, value) in point.into_iter().enumerate() {
-                bounds.0[axis] = bounds.0[axis].min(value);
-                bounds.1[axis] = bounds.1[axis].max(value);
-            }
-        }
-        Some(bounds)
+        let corners = self.model_bounds?;
+        let vertices = (0..8)
+            .map(|corner: usize| std::array::from_fn(|axis| corners[(corner >> axis) & 1][axis]));
+        point_bounds(vertices.map(self.collision_transform()))
     }
 
     pub fn collision_point(&self, point: [f32; 3]) -> [f32; 3] {
@@ -697,14 +691,11 @@ impl Actor {
         Ok(())
     }
     pub fn movement_speed(&self) -> f32 {
-        self.motion.as_ref().map_or_else(
-            || {
-                self.autonomy
-                    .as_ref()
-                    .map_or(self.movement_speed, |ai| ai.speed)
-            },
-            |motion| motion.speed,
-        )
+        self.motion
+            .as_ref()
+            .map(|m| m.speed)
+            .or_else(|| self.autonomy.as_ref().map(|ai| ai.speed))
+            .unwrap_or(self.movement_speed)
     }
     pub fn set_movement_speed(&mut self, speed: f32) {
         self.movement_speed = speed;
@@ -751,17 +742,16 @@ impl Actor {
         if self.wings.is_some() {
             return;
         }
-        let speed = if controlled {
-            20.
-        } else if self.enemy.is_some() && self.motion.is_none() {
-            4.
-        } else {
-            self.turn_speed
-                * if moving && self.enemy.is_none() {
-                    2.
-                } else {
-                    1.
-                }
+        let speed = match (
+            controlled,
+            self.enemy.is_some(),
+            self.motion.is_none(),
+            moving,
+        ) {
+            (true, ..) => 20.,
+            (_, true, true, _) => 4.,
+            (_, false, _, true) => self.turn_speed * 2.,
+            _ => self.turn_speed,
         };
         let delta = self.heading_delta();
         self.target_heading = self.target_heading.rem_euclid(360.);
@@ -874,10 +864,7 @@ impl ActorMotion {
         target: [f32; 3],
         speed_or_duration: i32,
     ) -> Result<Self, String> {
-        let distance = (0..3)
-            .map(|axis| (target[axis] - from[axis]).powi(2))
-            .sum::<f32>()
-            .sqrt();
+        let distance = distance_squared(target, from).sqrt();
         let speed = if speed_or_duration < 0 {
             distance / Self::duration(speed_or_duration) as f32
         } else {
@@ -923,7 +910,7 @@ pub struct Appearance {
     pub model: Option<u32>,
     pub model_hidden: bool,
     pub secondary_motion_disabled: bool,
-    pub hidden_nodes: std::collections::BTreeSet<u16>,
+    pub hidden_nodes: BTreeSet<u16>,
     pub bone_adjustments: BTreeMap<u8, BoneAdjustment>,
 }
 #[derive(Debug, Clone, Copy, Default)]
@@ -1036,7 +1023,7 @@ pub struct CameraTrack {
 world_state! {
 pub struct GameWorld {
     /// Distinct nonfatal lookup failures, retained for diagnostics and logged once.
-    pub warnings: std::collections::BTreeSet<String> => clone,
+    pub warnings: BTreeSet<String> => clone,
     pub(crate) authored_actors: BTreeMap<i32, i32> => clone,
     pub(crate) ring: crate::ring::Controller => fork,
     pub(crate) fog_effects: BTreeMap<i32, crate::camera::FogEffect> => fork,
@@ -1046,7 +1033,7 @@ pub struct GameWorld {
     pub reset_play_time: bool => copy,
     pub effect_tick: u32 => copy,
     /// The owning scene's map, also available to its nested skit scripts.
-    pub current_field: Option<resonance_content::field::document::Key> => clone,
+    pub current_field: Option<FieldKey> => clone,
     pub ring_scenery: resonance_content::field::RingScenery => copy,
     /// Debug sessions are disabled for ordinary starts and New Game Plus.
     pub debug_session: bool => copy,
@@ -1092,7 +1079,7 @@ pub struct GameWorld {
     pub field_transition: Option<FieldTransition> => fork,
     pub world_transition: Option<WorldTransition> => fork,
     pub(crate) field_exit: Option<crate::field_exit::DoorExit> => fork,
-    pub preload_field: Option<resonance_content::field::document::Key> => clone,
+    pub preload_field: Option<FieldKey> => clone,
     pub movie: Option<crate::dialogue::Movie> => fork,
     /// Spoken dialogue duration is supplied by the game audio adapter.
     pub voice: Option<VoicePlayback> => fork,
@@ -1111,7 +1098,7 @@ pub struct GameWorld {
     /// Block retained by the player's grab action, independent of script targets.
     pub grabbed_block: Option<i32> => copy,
     pub player_size: PlayerSize => copy,
-    pub event_flags: std::collections::BTreeSet<u16> => clone,
+    pub event_flags: BTreeSet<u16> => clone,
     pub script_state: symphonia_script::authored::ScriptState => clone,
     pub event_records: BTreeMap<u8, EventRecord> => clone,
     /// Optional Unix time supplied by a replay; live events use the system clock.
@@ -1176,35 +1163,35 @@ pub struct SavePoint {
 }
 
 impl SavePoint {
-    pub fn is_open(&self, flags: &std::collections::BTreeSet<u16>) -> bool {
+    pub fn is_open(&self, flags: &BTreeSet<u16>) -> bool {
         self.unlock_flag.is_none_or(|flag| flags.contains(&flag))
     }
 }
 
 #[derive(Debug, Clone)]
 pub struct FieldTransition {
-    pub map: resonance_content::field::document::Key,
+    pub map: FieldKey,
     pub position: [f32; 3],
     pub heading: f32,
     pub camera: Option<crate::camera::EntryCamera>,
-    pub operation: crate::Operation,
+    pub operation: Operation,
 }
 
 /// A validated request carries a real resource identity after native adaptation.
 #[derive(Debug, Clone)]
 pub struct WorldTransition {
     pub target: WorldTarget,
-    pub operation: crate::Operation,
+    pub operation: Operation,
 }
 #[derive(Debug, Clone, PartialEq)]
 pub enum WorldTarget {
     Resume,
     Landmark {
-        key: resonance_content::overworld::landmarks::Key,
+        key: LandmarkKey,
         direction: i16,
     },
     Cinematic {
-        key: resonance_content::overworld::document::cinematics::Key,
+        key: cinematics::Key,
         original: Option<u16>,
         following: SceneDestination,
     },
@@ -1212,22 +1199,19 @@ pub enum WorldTarget {
 #[derive(Debug, Clone, PartialEq)]
 pub enum SceneDestination {
     Field {
-        field: resonance_content::field::document::Key,
+        field: FieldKey,
         position: [f32; 3],
         heading: f32,
     },
     Landmark {
-        key: resonance_content::overworld::landmarks::Key,
+        key: LandmarkKey,
         direction: i16,
     },
     ResumeWorld,
 }
 
 impl GameWorld {
-    pub fn party_actor(
-        &self,
-        owner: &resonance_content::characters::Key,
-    ) -> Result<Option<i32>, String> {
+    pub fn party_actor(&self, owner: &CharacterKey) -> Result<Option<i32>, String> {
         let mut actors = self.actors.iter().filter(|(_, actor)| {
             actor.party_member && !actor.retiring && actor.character.as_ref() == Some(owner)
         });
@@ -1239,8 +1223,8 @@ impl GameWorld {
     }
     pub fn party_actor_slot(
         &self,
-        resources: &crate::ResourceLibrary,
-        owner: &resonance_content::characters::Key,
+        resources: &ResourceLibrary,
+        owner: &CharacterKey,
     ) -> Result<i32, String> {
         if let Some(actor) = self.party_actor(owner)? {
             return Ok(actor);
@@ -1282,7 +1266,7 @@ impl GameWorld {
     pub fn validate_destination(
         &self,
         destination: &SceneDestination,
-        resources: &crate::ResourceLibrary,
+        resources: &ResourceLibrary,
     ) -> Result<(), String> {
         match destination {
             SceneDestination::Field {
@@ -1328,7 +1312,7 @@ impl GameWorld {
     pub fn request_destination(
         &mut self,
         destination: SceneDestination,
-        resources: &crate::ResourceLibrary,
+        resources: &ResourceLibrary,
     ) -> Result<(), String> {
         self.check_transition()?;
         self.validate_destination(&destination, resources)?;
@@ -1338,15 +1322,7 @@ impl GameWorld {
                 position,
                 heading,
             } => {
-                let operation = self.operations.begin()?;
-                self.field_transition = Some(FieldTransition {
-                    map: field,
-                    position,
-                    heading: heading.rem_euclid(360.),
-                    camera: None,
-                    operation,
-                });
-                self.input_enabled = false;
+                self.request_field(field, position, heading, None)?;
             }
             SceneDestination::Landmark { key, direction } => {
                 self.request_world_target(WorldTarget::Landmark { key, direction }, resources)?;
@@ -1360,39 +1336,33 @@ impl GameWorld {
     pub fn request_world_target(
         &mut self,
         target: WorldTarget,
-        resources: &crate::ResourceLibrary,
-    ) -> Result<crate::Operation, String> {
+        resources: &ResourceLibrary,
+    ) -> Result<Operation, String> {
         self.check_transition()?;
-        resources
-            .namespace()?
-            .catalogue::<resonance_content::overworld::document::Definition>()
-            .and_then(|catalogue| catalogue.get(&resonance_content::resources::Key::new("world")?))
-            .map_err(|e| format!("{e:#}"))?;
+        let world = Key::<Overworld>::new("world").map_err(|e| format!("{e:#}"))?;
+        resources.entry(&world)?;
         match &target {
             WorldTarget::Resume => {
                 self.validate_destination(&SceneDestination::ResumeWorld, resources)?
             }
-            WorldTarget::Landmark { key, direction } => self.validate_destination(
-                &SceneDestination::Landmark {
-                    key: key.clone(),
-                    direction: *direction,
-                },
-                resources,
-            )?,
+            WorldTarget::Landmark { key, .. } => {
+                resources.entry(key)?;
+            }
             WorldTarget::Cinematic {
                 key,
                 original,
                 following,
             } => {
-                use resonance_content::overworld::document::cinematics;
                 resources.entry(key)?;
                 if let Some(original) = original {
-                    let bindings = resources.namespace()?.document::<resonance_content::resources::NativeBindings<cinematics::Presentation>>(cinematics::BINDINGS).map_err(|e| format!("{e:#}"))?;
-                    if bindings
+                    let bindings = resources
+                        .namespace()?
+                        .document::<NativeBindings<cinematics::Presentation>>(cinematics::BINDINGS)
+                        .map_err(|e| format!("{e:#}"))?;
+                    let target = bindings
                         .target(u32::from(*original))
-                        .map_err(|e| format!("{e:#}"))?
-                        != key
-                    {
+                        .map_err(|e| format!("{e:#}"))?;
+                    if target != key {
                         return Err("cinematic provenance does not match its binding".into());
                     }
                 }
@@ -1420,8 +1390,8 @@ impl GameWorld {
         location: u16,
         direction: i16,
         following: Option<SceneDestination>,
-        resources: &crate::ResourceLibrary,
-    ) -> Result<crate::Operation, String> {
+        resources: &ResourceLibrary,
+    ) -> Result<Operation, String> {
         let target = if (513..=526).contains(&location) {
             WorldTarget::Cinematic {
                 key: resources.native_key("world_cinematic", u32::from(location))?,
@@ -1561,13 +1531,27 @@ pub enum NamedAudioCommand {
 #[derive(Debug, Clone)]
 pub struct VoiceCompletion {
     pub signal: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    pub operation: crate::Operation,
+    pub operation: Operation,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MusicMode {
     Background,
     Jingle,
+}
+
+impl GameWorld {
+    /// Field service cues play once at center pan. A zero volume means no cue.
+    pub(crate) fn service_sound(&mut self, cue: ServiceCue, volume: u8) {
+        if volume != 0 {
+            self.audio_commands.push(AudioCommand::Sound {
+                id: cue as i16,
+                volume,
+                pan: 64,
+                slot: None,
+            });
+        }
+    }
 }
 
 impl AudioCommand {
@@ -1666,7 +1650,7 @@ pub enum TreasureReward {
     Gald(u16),
 }
 impl TreasureReward {
-    pub fn from_source(value: u16, resources: &crate::ResourceLibrary) -> Result<Self, String> {
+    pub fn from_source(value: u16, resources: &ResourceLibrary) -> Result<Self, String> {
         Ok(match value.checked_sub(1024) {
             Some(amount) => Self::Gald(amount),
             None => Self::Item(
@@ -1706,18 +1690,14 @@ impl GameWorld {
             .ok_or_else(|| "scene actor instance limit exceeded".into())
     }
 
-    pub(crate) fn despawn_scene_actors(&mut self, script: i32, resources: &crate::ResourceLibrary) {
+    pub(crate) fn despawn_scene_actors(&mut self, script: i32, resources: &ResourceLibrary) {
         self.remove_emotes(script);
-        let mut ids = vec![script];
-        self.duplicate_actors.retain(|&id, key| {
-            if *key == script {
-                ids.push(id);
-                false
-            } else {
-                true
-            }
-        });
-        for id in ids {
+        let duplicates: Vec<_> = self
+            .duplicate_actors
+            .extract_if(.., |_, key| *key == script)
+            .map(|(id, _)| id)
+            .collect();
+        for id in std::iter::once(script).chain(duplicates) {
             let actor = self.actors.remove(&id);
             let clear_particles = actor
                 .as_ref()
@@ -1744,11 +1724,12 @@ impl GameWorld {
                     particle.fade = crate::effect::Fade::Proportional;
                 }
             }
-            for particle in self.refractions.values_mut() {
-                if particle.owner != Some(id) {
-                    continue;
-                }
-                if clear_particles {
+            if clear_particles {
+                for particle in self
+                    .refractions
+                    .values_mut()
+                    .filter(|p| p.owner == Some(id))
+                {
                     let age = self.tick.saturating_sub(particle.born);
                     particle.lifetime = particle.lifetime.min(age + 2);
                 }
@@ -1828,11 +1809,10 @@ impl GameWorld {
     pub fn field_model_start(&self, id: i32) -> Option<&FieldModelStart> {
         let current = self.field_model_actor(id)?;
         let start = self.field_model_starts.get(&id)?;
+        let animation = current.field_model_animation();
         (start.instance == current.instance
             && start.model_resource == current.model_resource()
-            && current
-                .field_model_animation()
-                .is_none_or(|animation| animation.start_tick <= current.first_update_tick))
+            && animation.is_none_or(|a| a.start_tick <= current.first_update_tick))
         .then_some(start)
     }
 
@@ -1880,23 +1860,25 @@ impl GameWorld {
         self.next_actor_instance += 1;
         actor.instance = self.next_actor_instance;
         actor.first_update_tick = self.tick + 1;
-        actor.visible_from = self
-            .actors
-            .get(&id)
-            .filter(|previous| {
-                previous.visible
-                    && !previous.appearance.model_hidden
-                    && previous.model_resource() == actor.model_resource()
-            })
-            .map_or(actor.first_update_tick, |previous| previous.visible_from);
-        actor.update_order = self.actors.get(&id).map_or_else(
-            || {
-                (0..=self.actors.len())
-                    .find(|order| self.actors.values().all(|a| a.update_order != *order))
-                    .unwrap()
-            },
-            |previous| previous.update_order,
-        );
+        actor.visible_from = actor.first_update_tick;
+        if let Some(previous) = self.actors.get(&id) {
+            actor.update_order = previous.update_order;
+            if previous.visible
+                && !previous.appearance.model_hidden
+                && previous.model_resource() == actor.model_resource()
+            {
+                actor.visible_from = previous.visible_from;
+            }
+        } else {
+            // At least one of the first n + 1 update slots is vacant.
+            let mut used = vec![false; self.actors.len() + 1];
+            for previous in self.actors.values() {
+                if let Some(slot) = used.get_mut(previous.update_order) {
+                    *slot = true;
+                }
+            }
+            actor.update_order = used.iter().position(|&slot| !slot).unwrap();
+        }
         actor.authored_handle = None;
         if !self.actor_order.contains(&id) {
             self.actor_order.push(id);
@@ -1919,14 +1901,7 @@ impl GameWorld {
             }
         }
         self.actor_order
-            .sort_by_key(|id| self.actors[id].update_order);
-        if let Some(index) = self
-            .actor_order
-            .iter()
-            .position(|id| *id == self.controlled_actor)
-        {
-            self.actor_order[..=index].rotate_right(1);
-        }
+            .sort_by_key(|id| (*id != self.controlled_actor, self.actors[id].update_order));
     }
     pub fn random(&mut self) -> u32 {
         // Scene state owns the random seed, independent of rendering.
@@ -2068,15 +2043,10 @@ impl SpriteOverlay {
     pub(crate) fn step(&mut self, target: u8) {
         self.drawn_alpha = self.alpha as u8;
         self.alpha += self.alpha_step;
-        if self.alpha_step != 0. {
-            if self.alpha >= f32::from(target) {
-                self.alpha = f32::from(target);
-                self.alpha_step = 0.;
-            }
-            if self.alpha < 0. {
-                self.alpha = 0.;
-                self.alpha_step = 0.;
-            }
+        let target = f32::from(target);
+        if self.alpha_step != 0. && (self.alpha >= target || self.alpha < 0.) {
+            self.alpha = self.alpha.clamp(0., target);
+            self.alpha_step = 0.;
         }
     }
 }

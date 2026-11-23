@@ -25,14 +25,14 @@ impl Cache {
         self.rows.get_or_insert_with(|| menu.cooking_recipes())
     }
 
-    fn recipe(&mut self, menu: &Menu, row: i32) -> Result<&RecipeKey, String> {
+    fn recipe(&mut self, menu: &Menu, row: i32) -> Reply<&RecipeKey> {
         self.rows(menu)
             .get(row as usize)
             .ok_or_else(|| "invalid recipe row".into())
     }
 }
 
-fn meal(menu: &Menu) -> Result<&Meal, String> {
+fn meal(menu: &Menu) -> Reply<&Meal> {
     menu.drafts()
         .cooked_meal
         .as_ref()
@@ -44,7 +44,7 @@ fn chef<'a>(
     key: &RecipeKey,
     recipe: &'a Recipe,
     slot: i32,
-) -> Result<(u8, u8, &'a [RecipeIngredient]), String> {
+) -> Reply<(u8, u8, &'a [RecipeIngredient])> {
     let owner = party
         .formation
         .get(slot as usize)
@@ -58,11 +58,7 @@ fn chef<'a>(
     Ok((cook.map_or(0, |c| c.base_stars), grade, extras))
 }
 
-fn recipes_using(
-    data: &MenuData,
-    party: &Party,
-    id: i32,
-) -> Result<Vec<(RecipeKey, bool)>, String> {
+fn recipes_using(data: &MenuData, party: &Party, id: i32) -> Reply<Vec<(RecipeKey, bool)>> {
     let item = items::item_key(data, id)?;
     let cooking = &data.cooking;
     let contains = |ingredient: &RecipeIngredient| match ingredient {
@@ -102,7 +98,7 @@ fn recipes_using(
 }
 
 impl Host<'_> {
-    fn edit_cooking(&mut self) -> Result<(), String> {
+    fn edit_cooking(&mut self) -> Reply<&mut Menu> {
         self.saved()?;
         self.stage_service(Service::Cooking)
     }
@@ -111,17 +107,10 @@ impl Host<'_> {
 menu_reads! {
     cooking::selected() => |h| {
         let (menu, cache) = h.cached_service(Service::Cooking)?;
-        let party = &menu.checkpoint.as_ref().ok_or("no cooking checkpoint")?.progress().party;
-        let chef = party
-            .formation
-            .iter()
-            .position(|id| id == &party.cooking.chef)
-            .map_or(-1, |slot| slot as i32);
+        let party = &menu.progress().ok_or("no cooking checkpoint")?.party;
         let rows = cache.cooking.rows(menu);
-        let recipe = rows
-            .iter()
-            .position(|key| Some(key) == party.cooking.recipe.as_ref())
-            .map_or(-1, |row| row as i32);
+        let chef = index_of(&party.formation, &party.cooking.chef);
+        let recipe = party.cooking.recipe.as_ref().map_or(-1, |key| index_of(rows, key));
     } -> Selection {
         chef, recipe, count = rows.len() as i32,
     };
@@ -215,9 +204,7 @@ menu_reads! {
         let (_, list) = h.cache().cooking.uses.as_ref().unwrap();
         // A missing name marks the end, including an empty list.
         let Some((key, required)) = list.get(row).cloned() else {
-            if row != list.len() {
-                return Err("invalid recipe index".into());
-            }
+            reject!(row != list.len(), "invalid recipe index");
             let missing: IngredientRecipe = [-1, 0];
             return values(missing);
         };
@@ -229,22 +216,37 @@ menu_reads! {
 
 menu_api! {
     cooking::set_chef(chef_slot: usize) -> Bool => |h| {
-        h.edit_cooking()?;
-        scalar(h.menu.set_cooking_chef(chef_slot))
+        let menu = h.edit_cooking()?;
+        let party = menu.party_mut();
+        let Some(chef) = party.formation.get(chef_slot) else { return scalar(false) };
+        party.cooking.chef.clone_from(chef);
+        menu.party_changed = true;
+        true
     };
     cooking::set_recipe(row: usize) -> Bool => |h| {
-        h.edit_cooking()?;
-        scalar(h.menu.set_cooking_recipe(row))
+        let menu = h.edit_cooking()?;
+        let Some(recipe) = menu.cooking_recipes().into_iter().nth(row) else { return scalar(false) };
+        let party = menu.party_mut();
+        reject!(!party.cooking.knows(&recipe));
+        party.cooking.recipe = Some(recipe);
+        menu.party_changed = true;
+        true
     };
     cooking::cook() -> OUTCOME => |h| {
-        h.edit_cooking()?;
-        let outcome = match h.menu.cook_selected_meal() {
-            Ok(()) => 0,
+        let menu = h.edit_cooking()?;
+        let progress = menu.checkpoint.as_mut().unwrap().progress_mut();
+        let data = &menu.resources.as_ref().unwrap().data;
+        match progress.cook(data) {
+            // The receipt records the ingredients actually consumed and the resulting effects.
+            Ok(meal) => {
+                menu.drafts_mut().cooked_meal = Some(meal);
+                menu.party_changed = true;
+                0
+            }
             Err(CookingError::UnavailableCook) => 1,
             Err(CookingError::UnknownRecipe) => 2,
             Err(CookingError::MissingIngredients) => 3,
             Err(CookingError::Full) => 4,
-        };
-        scalar(outcome)
+        }
     };
 }

@@ -31,17 +31,17 @@ pub(crate) struct State {
 
 #[derive(Clone)]
 struct Playing {
-    definition: EnemyConversation,
-    next: usize,
+    owner: ActorId,
+    spaced: bool,
+    lines: std::vec::IntoIter<EnemyConversationLine>,
+    previous: Option<ActorId>,
     remaining: u32,
     auto_disabled: bool,
 }
 
 impl State {
     pub(crate) fn active(&self, actor: ActorId) -> bool {
-        self.playing
-            .as_ref()
-            .is_some_and(|playing| playing.definition.actor == actor)
+        self.playing.as_ref().is_some_and(|p| p.owner == actor)
     }
 
     pub(crate) fn new(pending: Vec<EnemyConversation>) -> Self {
@@ -51,39 +51,9 @@ impl State {
         }
     }
 
-    fn advance(&mut self, actors: &mut [Actor], voice_busy: Option<ActorSet>, cues: &mut Vec<Cue>) {
-        if let Some(playing) = &mut self.playing {
-            if playing.advance(actors, voice_busy, cues) {
-                self.finish(actors, cues);
-            }
-        } else if let Some(index) = self.pending.iter().position(|definition| {
-            let actor = &actors[definition.actor.index()];
-            actor.available() && actor.hp_percent() <= i16::from(definition.hp_percent)
-        }) {
-            let definition = self.pending.remove(index);
-            let owner = definition.actor;
-            let spaced = definition.timing == ConversationTiming::Spaced;
-            voice_volumes(
-                actors.len(),
-                if spaced { DUCK_PERCENT } else { 50 },
-                (!spaced).then_some(owner),
-                cues,
-            );
-            self.playing = Some(Playing {
-                definition,
-                next: 0,
-                remaining: 0,
-                auto_disabled: std::mem::replace(
-                    &mut actors[owner.index()].guard.auto_disabled,
-                    true,
-                ),
-            });
-        }
-    }
-
     pub(crate) fn finish(&mut self, actors: &mut [Actor], cues: &mut Vec<Cue>) {
         if let Some(playing) = self.playing.take() {
-            actors[playing.definition.actor.index()].guard.auto_disabled = playing.auto_disabled;
+            actors[playing.owner.index()].guard.auto_disabled = playing.auto_disabled;
             voice_volumes(actors.len(), 100, None, cues);
         }
     }
@@ -93,17 +63,14 @@ impl PreparedBattle {
     pub fn with_enemy_conversations(mut self, definitions: Vec<EnemyConversation>) -> Result<Self> {
         let mut owners = std::collections::BTreeSet::new();
         for definition in &definitions {
+            let owner = self.actors.get(definition.actor.index());
+            let known = |line: &EnemyConversationLine| line.speaker.index() < self.actors.len();
             ensure!(
-                self.actors
-                    .get(definition.actor.index())
-                    .is_some_and(|a| a.side == Side::Enemy)
+                owner.is_some_and(|a| a.side == Side::Enemy)
                     && owners.insert(definition.actor)
                     && definition.hp_percent <= 100
                     && !definition.lines.is_empty()
-                    && definition
-                        .lines
-                        .iter()
-                        .all(|line| self.actors.get(line.speaker.index()).is_some()),
+                    && definition.lines.iter().all(known),
                 "invalid enemy conversation owner, health or speaker"
             );
         }
@@ -121,10 +88,73 @@ impl Battle {
         if self.phase() != BattlePhase::Combat || self.unison.active() {
             return;
         }
-        let first_cue = cues.len();
-        self.enemy_conversations
-            .advance(&mut self.actors, voice_busy, cues);
-        self.record_voice_requests(&cues[first_cue..]);
+        let actors = &mut self.actors;
+        let state = &mut self.enemy_conversations;
+        let Some(p) = &mut state.playing else {
+            let ready = |d: &EnemyConversation| {
+                let actor = &actors[d.actor.index()];
+                actor.available() && actor.hp_percent() <= i16::from(d.hp_percent)
+            };
+            if let Some(i) = state.pending.iter().position(ready) {
+                let d = state.pending.remove(i);
+                let owner = d.actor;
+                let spaced = d.timing == ConversationTiming::Spaced;
+                let guard = &mut actors[owner.index()].guard;
+                let p = Playing {
+                    owner,
+                    spaced,
+                    lines: d.lines.into_iter(),
+                    previous: None,
+                    remaining: 0,
+                    auto_disabled: std::mem::replace(&mut guard.auto_disabled, true),
+                };
+                p.duck(actors.len(), (!spaced).then_some(owner), cues);
+                state.playing = Some(p);
+            }
+            return;
+        };
+        p.remaining = p.remaining.saturating_sub(1);
+        if p.remaining > 0 {
+            return;
+        }
+        // Continuous speech releases combat on the update after the final request,
+        // while its audio continues independently.
+        if p.lines.as_slice().is_empty() {
+            state.finish(actors, cues);
+            return;
+        }
+        if !p.spaced
+            && p.previous
+                .zip(voice_busy)
+                .is_some_and(|(id, busy)| busy.contains(id))
+        {
+            return;
+        }
+        let line = p.lines.next().unwrap();
+        let id = line.speaker;
+        let previous = p.previous.replace(id).unwrap_or(p.owner);
+        if p.spaced || previous != id {
+            p.duck(actors.len(), Some(id), cues);
+        }
+        p.remaining = match (p.spaced, voice_busy, p.lines.len()) {
+            (true, ..) => u32::from(line.ticks) + LINE_TAIL,
+            (false, None, 1..) => u32::from(line.ticks),
+            _ => 0,
+        };
+        if actors[id.index()].available()
+            && let Some(sound) = line.sound
+        {
+            let cue = self.voice_request(
+                id,
+                sound,
+                VoicePriority::Conversation,
+                None,
+                true,
+                Default::default(),
+            );
+            self.record_voice_requests(std::slice::from_ref(&cue));
+            cues.push(cue);
+        }
     }
 }
 
@@ -139,63 +169,9 @@ fn voice_volumes(actors: usize, percent: u8, speaker: Option<ActorId>, cues: &mu
 }
 
 impl Playing {
-    fn advance(
-        &mut self,
-        actors: &[Actor],
-        voice_busy: Option<ActorSet>,
-        cues: &mut Vec<Cue>,
-    ) -> bool {
-        let owner = self.definition.actor;
-        let spaced = self.definition.timing == ConversationTiming::Spaced;
-        self.remaining = self.remaining.saturating_sub(1);
-        if self.remaining != 0 {
-            return false;
-        }
-        // Continuous speech releases combat on the update after the final request,
-        // while its audio continues independently.
-        let Some(line) = self.definition.lines.get(self.next) else {
-            return true;
-        };
-        let previous = self
-            .next
-            .checked_sub(1)
-            .map(|index| self.definition.lines[index].speaker);
-        let voice_playing =
-            previous.is_some_and(|speaker| voice_busy.is_some_and(|busy| busy.contains(speaker)));
-        if !spaced && voice_playing {
-            return false;
-        }
-        if spaced || previous.unwrap_or(owner) != line.speaker {
-            voice_volumes(
-                actors.len(),
-                if spaced { DUCK_PERCENT } else { 50 },
-                Some(line.speaker),
-                cues,
-            );
-        }
-        let speaker = &actors[line.speaker.index()];
-        if speaker.available()
-            && let Some(sound) = line.sound
-        {
-            cues.push(Cue::Voice {
-                action: None,
-                actor: line.speaker,
-                sound,
-                priority: VoicePriority::Conversation,
-                position: speaker.audio_position(),
-                centered: true,
-                timing: Default::default(),
-            });
-        }
-        self.next += 1;
-        self.remaining = if spaced {
-            u32::from(line.ticks) + LINE_TAIL
-        } else if voice_busy.is_none() && self.next < self.definition.lines.len() {
-            u32::from(line.ticks)
-        } else {
-            0
-        };
-        false
+    fn duck(&self, n: usize, speaker: Option<ActorId>, cues: &mut Vec<Cue>) {
+        let percent = if self.spaced { DUCK_PERCENT } else { 50 };
+        voice_volumes(n, percent, speaker, cues);
     }
 }
 

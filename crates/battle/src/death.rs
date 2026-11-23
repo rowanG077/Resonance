@@ -104,30 +104,50 @@ impl Battle {
         if self.actors[id.index()].availability == ActorAvailability::Dead {
             return false;
         }
-        self.release_capture_links(id);
-        self.cancel_pending_item(id);
-        self.clear_technique_command(id);
-        self.interrupt_actor(id, cues);
+        self.disable_actor(id, ActorAvailability::Dead, cues);
         if self.actors[id.index()].side == Side::Party {
             let first = self.actors[id.index()].control_slot == crate::ControllerPort::One;
             self.ledger.death(id, first);
             self.react_to_ally_death(id);
         }
         let actor = &mut self.actors[id.index()];
-        if actor.conditions.clear_base() {
-            actor.elements.enchantment = None;
-        }
         actor.sample_gauge_trails();
-        actor.availability = ActorAvailability::Dead;
         actor.reaction.defeat_pose = DefeatPose::Hit;
         actor.time_stop = 0;
-        actor.guard.active = false;
         actor.reaction.protection = Default::default();
         actor.overlimit = crate::OverLimit::default();
-        self.ledger.record_combo_damage(actor.reaction.combo_damage);
+        true
+    }
+
+    /// Inactive actors cannot own captures, queued commands, or a live action.
+    pub(crate) fn cancel_actor_tasks(&mut self, id: ActorId, cues: &mut Vec<Cue>) {
+        self.release_capture_links(id);
+        self.cancel_pending_item(id);
+        self.clear_technique_command(id);
+        self.interrupt_actor(id, cues);
+    }
+
+    pub(crate) fn disable_actor(
+        &mut self,
+        id: ActorId,
+        status: ActorAvailability,
+        cues: &mut Vec<Cue>,
+    ) {
+        self.cancel_actor_tasks(id, cues);
+        let actor = &mut self.actors[id.index()];
+        let stone = status == ActorAvailability::Petrified;
+        if actor.conditions.clear_base(stone) {
+            actor.elements.enchantment = None;
+        }
+        actor.availability = status;
+        actor.guard.active = false;
+        if stone {
+            actor.guard.recovery = 0;
+        } else {
+            self.ledger.record_combo_damage(actor.reaction.combo_damage);
+        }
         actor.reaction.combo_hits = 0;
         actor.reaction.combo_damage = 0;
-        true
     }
 
     pub(crate) fn enter_revival(&mut self, id: ActorId, cues: &mut Vec<Cue>) {

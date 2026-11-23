@@ -123,28 +123,23 @@ pub(crate) fn attempt(
     affinity: Affinity,
     roll: impl FnOnce() -> u16,
 ) -> bool {
+    use Activity::{Approaching, Guarding, Idle, Jumping, Taunting};
+    use Control::{Auto, Enemy, Manual, SemiAuto};
     let guard = &target.guard;
-    let can_auto_guard = matches!(
-        activity,
-        Activity::Idle
-            | Activity::Approaching
-            | Activity::Guarding
-            | Activity::Taunting
-            | Activity::Jumping
-    );
-    let succeeds = match target.control {
-        // Air guard requires height above 0.1, the jump state, and a fresh Guard command. It can
-        // replace Special Guard deterministically.
-        Control::Manual => {
-            target.equipment.control_ex.aerial_guard
+    let ready = matches!(activity, Idle | Approaching | Guarding | Taunting | Jumping);
+    let aerial = target.equipment.control_ex.aerial_guard;
+    let success = match target.control {
+        // A jump and a fresh guard command can replace special guard deterministically.
+        Manual => {
+            aerial
                 && target.airborne()
-                && activity == Activity::Jumping
+                && activity == Jumping
                 && target.input.motion == crate::action_selection::GroundMotion::Guard
                 && target.input.action.is_none()
                 && !target.input.jump
         }
-        Control::Enemy => {
-            if !can_auto_guard
+        Enemy => {
+            if !ready
                 || guard.auto_disabled
                 || matches!(affinity, Affinity::Absorb | Affinity::Immune)
                 || guard.pressure >= guard.break_pressure
@@ -152,31 +147,34 @@ pub(crate) fn attempt(
             {
                 return false;
             }
-            let roll = (roll() % 100) as i16
-                - if guard.recent_hurt_ticks != 0 { 20 } else { 0 }
-                - if activity == Activity::Approaching {
-                    40
-                } else {
-                    0
-                };
-            roll.max(0) < i16::from(guard.enemy_chance)
+            let penalty = 20 * i16::from(guard.recent_hurt_ticks != 0)
+                + 40 * i16::from(activity == Approaching);
+            ((roll() % 100) as i16 - penalty).max(0) < i16::from(guard.enemy_chance)
         }
-        Control::SemiAuto | Control::Auto => {
-            if !can_auto_guard
-                || guard.kind == GuardKind::Special
-                || activity == Activity::Jumping && !target.equipment.control_ex.aerial_guard
-            {
-                return false;
-            }
-            (roll() % 100) < u16::from(target.guard.auto_chance)
+        SemiAuto | Auto => {
+            ready
+                && guard.kind != GuardKind::Special
+                && (activity != Jumping || aerial)
+                && roll() % 100 < u16::from(guard.auto_chance)
         }
     };
-    if succeeds {
-        // Activate automatic guard, replacing any special stance.
+    if success {
         target.guard.active = true;
         target.guard.kind = GuardKind::Normal;
     }
-    succeeds
+    success
+}
+
+impl Actor {
+    fn guard_motion(&mut self) {
+        self.movement.restore_gravity();
+        self.movement.braking = 0.55;
+    }
+    pub(crate) fn recoil_step(&mut self, activity: Activity) {
+        self.movement
+            .integrate_along(&mut self.position, self.reaction.direction);
+        self.movement.brake(self.position[1], activity);
+    }
 }
 
 impl crate::Battle {
@@ -187,61 +185,49 @@ impl crate::Battle {
         actor.reaction.direction = actor.movement.direction;
         actor.guard.recovery = 0;
         actor.guard.active = true;
-        actor.movement.gravity = -f32::from(u8::from(!actor.movement.flying));
-        actor.movement.braking = 0.55;
+        actor.guard_motion();
     }
 
-    /// Guard movement and recovery are shared by player and automatic controllers.
-    pub(crate) fn update_guard(&mut self, index: usize, cues: &mut Vec<crate::Cue>) -> bool {
-        if self.activity(crate::ActorId(index as u8)) != Activity::Guarding {
+    /// Entry completes the outgoing stride. Braking and timed guard start on
+    /// the following visit, then share a clock across all controllers.
+    pub(crate) fn update_guard(&mut self, i: usize, cues: &mut Vec<crate::Cue>) -> bool {
+        let id = crate::ActorId(i as u8);
+        if self.activity(id) != Activity::Guarding {
             return false;
         }
-        if matches!(
-            self.runtime[index].task(),
+        let entering = matches!(
+            self.runtime[i].task(),
             crate::state::ActorTask::EnteringGuard
-        ) {
-            // Selection finishes the outgoing stride. Guard braking starts on the next visit.
-            let actor = &mut self.actors[index];
-            if actor.hit_stop == 0 {
+        );
+        if !entering {
+            self.advance_guard_ex(id, cues);
+        }
+        let actor = &mut self.actors[i];
+        let controller = &mut self.runtime[i].control;
+        if actor.hit_stop == 0 {
+            if entering {
                 actor
                     .movement
                     .integrate_along(&mut actor.position, actor.reaction.direction);
-            }
-            crate::movement::floor(actor);
-            return true;
-        }
-        let id = crate::ActorId(index as u8);
-        self.advance_guard_ex(id, cues);
-        let actor = &mut self.actors[index];
-        if actor.hit_stop == 0 {
-            if matches!(actor.control, Control::Auto | Control::Enemy) && actor.guard.recovery == 0
-            {
-                self.enter_idle(id);
-                return true;
-            }
-            if let Some(control) = &mut self.runtime[index].control {
-                control.guard_hold = control.guard_hold.saturating_sub(1);
-            }
-            actor.guard.recovery = actor.guard.recovery.saturating_sub(1);
-            actor.movement.gravity = if actor.movement.flying {
-                0.
             } else {
-                crate::movement::GRAVITY
-            };
-            actor.movement.braking = 0.55;
-            actor
-                .movement
-                .integrate_along(&mut actor.position, actor.reaction.direction);
-            actor.movement.brake(actor.position[1], Activity::Guarding);
+                if matches!(actor.control, Control::Auto | Control::Enemy)
+                    && actor.guard.recovery == 0
+                {
+                    self.enter_idle(id);
+                    return true;
+                }
+                if let Some(c) = controller {
+                    c.guard_hold = c.guard_hold.saturating_sub(1);
+                }
+                actor.guard.recovery = actor.guard.recovery.saturating_sub(1);
+                actor.guard_motion();
+                actor.recoil_step(Activity::Guarding);
+            }
         }
         crate::movement::floor(actor);
-        if let Some(turn_ticks) = self.prepared.actor_setup[index].turn_ticks() {
-            crate::control::face(actor, actor.facing_direction, 180. / f32::from(turn_ticks));
-            if self.runtime[index]
-                .control
-                .as_ref()
-                .is_some_and(|control| control.guard_hold > 0)
-            {
+        if !entering && let Some(ticks) = self.prepared.actor_setup[i].turn_ticks() {
+            crate::control::face(actor, actor.facing_direction, 180. / f32::from(ticks));
+            if controller.as_ref().is_some_and(|c| c.guard_hold > 0) {
                 actor.facing_direction = crate::control::direction_from_heading(actor.heading);
             }
         }
@@ -264,26 +250,23 @@ pub(crate) fn soften_magic(target: &mut Actor, amount: i64) -> i64 {
 
 /// Damage remaining under the current stance, including during Over Limit.
 pub(crate) fn percentage(owner: &Actor, target: &Actor, kind: DamageKind) -> i64 {
-    if !target.guard.active {
-        100
-    } else if target.guard.kind == GuardKind::Special {
-        if target.equipment.damage.special_guard_reduction {
+    let guard = &target.guard;
+    if !guard.active {
+        return 100;
+    }
+    if guard.kind == GuardKind::Special {
+        return if target.equipment.damage.special_guard_reduction {
             15
         } else {
             20
-        }
-    } else if kind == DamageKind::Magic {
-        50
-    } else {
-        let mut percent = 100 - i64::from(target.guard.reduction);
-        if owner.equipment.damage.guard_damage_boost {
-            percent += 15;
-        }
-        if target.control_ex_state.guard_ready {
-            percent -= 5;
-        }
-        percent.clamp(0, 100)
+        };
     }
+    if kind == DamageKind::Magic {
+        return 50;
+    }
+    let boost = i64::from(owner.equipment.damage.guard_damage_boost) * 15;
+    let bonus = i64::from(target.control_ex_state.guard_ready) * 5;
+    (100 - i64::from(guard.reduction) + boost - bonus).clamp(0, 100)
 }
 
 pub(crate) fn resolve_from(

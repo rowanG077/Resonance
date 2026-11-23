@@ -3,6 +3,35 @@ use crate::{ActionDefinition, ActionExecution, ActionId, ActorId, Battle, Cue};
 use anyhow::Result;
 use std::sync::Arc;
 
+pub(crate) fn positive(value: f32) -> bool {
+    value.is_finite() && value > 0.
+}
+
+pub(crate) fn nonnegative(value: f32) -> bool {
+    value.is_finite() && value >= 0.
+}
+
+pub(crate) fn finite<const N: usize>(point: [f32; N]) -> bool {
+    point.into_iter().all(f32::is_finite)
+}
+
+/// Sorted tracks can share a tick. The first and last entries bound the schedule.
+pub(crate) fn scheduled<T>(track: &[T], at: impl Fn(&T) -> u16, first: u32, end: u16) -> bool {
+    track.is_sorted_by_key(&at)
+        && track
+            .first()
+            .is_none_or(|entry| u32::from(at(entry)) >= first)
+        && track.last().is_none_or(|entry| at(entry) <= end)
+}
+
+/// Tracks retain authored ordering, including simultaneous events. A scene
+/// can begin after age zero, so sampling never depends on earlier visits.
+pub(crate) fn due<T>(track: &[(u16, T)], age: u32) -> impl Iterator<Item = &T> {
+    track
+        .iter()
+        .filter_map(move |(at, value)| (u32::from(*at) == age).then_some(value))
+}
+
 impl ActionDefinition {
     fn combo_window(&self) -> Option<crate::control::ComboWindow> {
         let ActionExecution::Attack(attack) = &self.execution else {
@@ -35,36 +64,52 @@ pub(crate) enum Execution {
     Cancelled,
 }
 
-#[derive(Clone)]
-pub(crate) struct Sequence {
-    pub action: crate::ActionKey,
-    /// Automatic elemental variants keep the requested arte's TP price.
-    pub tp_action: crate::ActionKey,
-    pub definition: Arc<ActionDefinition>,
-    pub actor: ActorId,
-    pub target: ActorId,
-    pub age: u32,
-    pub combo: Option<crate::control::ComboWindow>,
-    pub started_at: u64,
-    pub normal: Option<crate::control::NormalState>,
-    pub melee: Option<crate::melee::Window>,
-    pub contact_target: Option<ActorId>,
-    /// Action ages at the request and completion of the current primary pose blend.
-    pub pose_blend: Option<std::ops::Range<u32>>,
-    /// Any accepted contact, including guard, owned by this action.
-    pub contact_made: bool,
-    /// Selected Unison artes keep ordinary action playback, with scene-owned admission.
-    pub unison: bool,
-    /// The weapon element changed the originally requested action.
-    pub elemental_change: bool,
-    /// The first use waits for its acquisition presentation before starting.
-    pub learning: bool,
-    pub struck_target: Option<ActorId>,
-    pub struck_damage: i32,
-    pub cyclone_target: Option<(ActorId, [f32; 3])>,
-    pub traversal: Option<crate::attack::Traversal>,
-    pub camera_shot: Option<crate::camera::AttackShot>,
-    pub(crate) execution: Execution,
+state_record! {
+    #[derive(Clone)]
+    pub(crate) struct Sequence {
+        pub fn new(
+            key: crate::ActionKey,
+            action: &Arc<ActionDefinition>,
+            actor: ActorId,
+            target: ActorId,
+            started_at: u64,
+        ) -> Self {
+            let execution = match &action.execution {
+                ActionExecution::Casting(_) => Execution::Casting(crate::casting::CastingRun::Starting),
+                ActionExecution::Attack(_) => Execution::Attack(crate::attack::AttackRun::Starting),
+                ActionExecution::LeaveArena => Execution::LeavingArena,
+            };
+        }
+
+        pub action: crate::ActionKey = key,
+        /// Automatic elemental variants keep the requested arte's TP price.
+        pub tp_action: crate::ActionKey = key,
+        pub definition: Arc<ActionDefinition> = Arc::clone(action),
+        pub actor: ActorId = actor,
+        pub target: ActorId = target,
+        pub age: u32,
+        pub combo: Option<crate::control::ComboWindow> = action.combo_window(),
+        pub started_at: u64 = started_at,
+        pub normal: Option<crate::control::NormalState>,
+        pub melee: Option<crate::melee::Window>,
+        pub contact_target: Option<ActorId>,
+        /// Action ages at the request and completion of the current primary pose blend.
+        pub pose_blend: Option<std::ops::Range<u32>>,
+        /// Any accepted contact, including guard, owned by this action.
+        pub contact_made: bool,
+        /// Selected Unison artes keep ordinary action playback, with scene-owned admission.
+        pub unison: bool,
+        /// The weapon element changed the originally requested action.
+        pub elemental_change: bool,
+        /// The first use waits for its acquisition presentation before starting.
+        pub learning: bool,
+        pub struck_target: Option<ActorId>,
+        pub struck_damage: i32,
+        pub cyclone_target: Option<(ActorId, [f32; 3])>,
+        pub traversal: Option<crate::attack::Traversal>,
+        pub camera_shot: Option<crate::camera::AttackShot>,
+        pub(crate) execution: Execution = execution,
+    }
 }
 impl Sequence {
     /// Haste can advance a second action tick during the admission update.
@@ -109,44 +154,6 @@ impl Sequence {
     pub(crate) fn in_normal_landing_window(&self) -> bool {
         self.normal == Some(crate::control::NormalState::Landing)
             && self.combo.is_some_and(|window| self.age <= window.ends_at)
-    }
-
-    pub fn new(
-        key: crate::ActionKey,
-        action: &Arc<ActionDefinition>,
-        actor: ActorId,
-        target: ActorId,
-        started_at: u64,
-    ) -> Self {
-        let execution = match &action.execution {
-            ActionExecution::Casting(_) => Execution::Casting(crate::casting::CastingRun::Starting),
-            ActionExecution::Attack(_) => Execution::Attack(crate::attack::AttackRun::Starting),
-            ActionExecution::LeaveArena => Execution::LeavingArena,
-        };
-        Self {
-            action: key,
-            tp_action: key,
-            definition: Arc::clone(action),
-            actor,
-            target,
-            age: 0,
-            combo: action.combo_window(),
-            started_at,
-            normal: None,
-            melee: None,
-            contact_target: None,
-            pose_blend: None,
-            contact_made: false,
-            unison: false,
-            elemental_change: false,
-            learning: false,
-            struck_target: None,
-            struck_damage: 0,
-            cyclone_target: None,
-            traversal: None,
-            camera_shot: None,
-            execution,
-        }
     }
 
     /// A selected entry track owns the entire timeline. Unison owns its own links.

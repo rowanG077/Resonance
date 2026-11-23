@@ -298,25 +298,18 @@ impl GameWorld {
                     ))
                 })
                 .collect();
+            let mut slots = self.effect_slots(|_| self.tick);
             for point in points? {
                 let position = point.map(|v| v + (self.random() & 31) as f32 - 15.);
                 let size = 2. + (self.random() & 3) as f32;
-                let fall = -((self.random() & 7) as f32) / 16.;
-                self.emit_billboard(crate::effect::BillboardEffect {
-                    recipe: 0,
-                    uv: Some([16., 192., 32., 208.].map(|v| v / 256.)),
-                    born: self.tick,
-                    lifetime: 21,
-                    position,
-                    velocity: [0., 0., fall],
-                    angular_velocity: [0., 0., -6.],
-                    size: [size; 2],
-                    rgba: [255; 4],
-                    fade: crate::effect::Fade::tail(21),
-                    blend: Some(crate::effect::Blend::Alpha),
-                    ..Default::default()
-                })
-                .map_err(anyhow::Error::msg)?;
+                let mut spark = crate::effect::emission::sprite(0, size, 21);
+                spark.uv = Some([16., 192., 32., 208.].map(|v| v / 256.));
+                spark.position = position;
+                spark.velocity[2] = -((self.random() & 7) as f32) / 16.;
+                spark.angular_velocity[2] = -6.;
+                spark.rgba = [255; 4];
+                spark.blend = Some(crate::effect::Blend::Alpha);
+                slots.emit(self, spark).map_err(anyhow::Error::msg)?;
             }
         }
         Ok(())

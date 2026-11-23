@@ -21,20 +21,20 @@ impl<'a> Page<'a> {
 
     pub fn orders(self, slot: usize, preset: Option<usize>) -> Result<[u8; 3]> {
         let character = self.character(slot)?;
-        match preset {
-            None => Ok(self
+        let Some(index) = preset else {
+            let member = self
                 .party
                 .member(character)
-                .context("missing Strategy character")?
-                .strategy),
-            Some(index) if index < self.data.strategy.presets.len() => self
-                .party
-                .preset_orders(&self.data.strategy, index)
-                .get(character)
-                .copied()
-                .context("missing Strategy preset order"),
-            Some(_) => anyhow::bail!("invalid Strategy preset"),
-        }
+                .context("missing Strategy character")?;
+            return Ok(member.strategy);
+        };
+        let rules = &self.data.strategy;
+        anyhow::ensure!(index < rules.presets.len(), "invalid Strategy preset");
+        let orders = self.party.preset_orders(rules, index);
+        orders
+            .get(character)
+            .copied()
+            .context("missing Strategy preset order")
     }
 
     pub fn order(self, slot: usize, group: usize, preset: Option<usize>) -> Result<u8> {
@@ -46,12 +46,8 @@ impl<'a> Page<'a> {
 
     pub fn options(self, slot: usize, group: usize) -> Result<impl Iterator<Item = usize> + 'a> {
         let character = self.character(slot)?;
-        let choices = self
-            .data
-            .strategy
-            .groups
-            .get(group)
-            .context("invalid Strategy group")?;
+        let groups = &self.data.strategy.groups;
+        let choices = groups.get(group).context("invalid Strategy group")?;
         Ok(choices
             .iter()
             .enumerate()
@@ -81,7 +77,7 @@ impl super::Menu {
     pub fn strategy_page(&self) -> Page<'_> {
         Page {
             party: self.party(),
-            data: &self.resources.as_ref().unwrap().data,
+            data: self.data(),
             draft_name: &self.drafts().strategy_name,
         }
     }

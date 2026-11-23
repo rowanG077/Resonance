@@ -5,9 +5,7 @@ use resonance_content::{
     menu_data::{ItemUse, MenuData},
     session::{NARIKIRI_SLOT, SessionData},
 };
-use symphonia_constants::EquipmentClass;
-use symphonia_constants::EquipmentSlot;
-use symphonia_constants::ServiceCue;
+use symphonia_constants::{EquipmentClass, EquipmentSlot, ServiceCue};
 
 #[derive(Debug)]
 pub struct EquipmentInventoryFull;
@@ -70,19 +68,17 @@ impl Member {
     /// Items choose the empty accessory slot first; the Equip page chooses
     /// either accessory explicitly.
     pub fn preferred_equipment_slot(&self, kind: EquipmentClass) -> usize {
+        use EquipmentClass::*;
         match kind {
-            EquipmentClass::Narikiri => NARIKIRI_SLOT,
-            EquipmentClass::Weapon => EquipmentSlot::Weapon.index(),
-            EquipmentClass::Body => EquipmentSlot::Body.index(),
-            EquipmentClass::Head => EquipmentSlot::Head.index(),
-            EquipmentClass::Arm => EquipmentSlot::Arm.index(),
-            EquipmentClass::Accessory => {
-                if self.equipment[EquipmentSlot::Accessory1.index()].is_none() {
-                    EquipmentSlot::Accessory1.index()
-                } else {
-                    EquipmentSlot::Accessory2.index()
-                }
+            Narikiri => NARIKIRI_SLOT,
+            Weapon => EquipmentSlot::Weapon.index(),
+            Body => EquipmentSlot::Body.index(),
+            Head => EquipmentSlot::Head.index(),
+            Arm => EquipmentSlot::Arm.index(),
+            Accessory if self.equipment[EquipmentSlot::Accessory1.index()].is_none() => {
+                EquipmentSlot::Accessory1.index()
             }
+            Accessory => EquipmentSlot::Accessory2.index(),
         }
     }
 }
@@ -94,24 +90,19 @@ impl Party {
         slot: usize,
         id: Option<&ItemKey>,
     ) -> super::Member {
-        let mut preview = self.members[character].clone();
-        if preview.equipped(slot) != id {
-            if slot == NARIKIRI_SLOT {
-                preview.narikiri_doll = id.cloned();
-                preview.doll_progress = id
-                    .and_then(|key| {
-                        self.stored_dolls.get(key).or_else(|| {
-                            self.members[self.absent_doll_wearer(key)?]
-                                .doll_progress
-                                .as_ref()
-                        })
-                    })
-                    .cloned()
-                    .or_else(|| preview.battle_form().map(super::DollProgress::new));
-            } else {
-                preview.equipment[slot] = id.cloned();
-            }
+        let member = &self.members[character];
+        if member.equipped(slot) == id {
+            return member.clone();
         }
+        if slot != NARIKIRI_SLOT {
+            return member.with_equipment(slot, id);
+        }
+        let mut preview = member.clone();
+        preview.narikiri_doll = id.cloned();
+        preview.doll_progress = id
+            .and_then(|key| self.doll_progress(key))
+            .cloned()
+            .or_else(|| preview.battle_form().map(super::DollProgress::new));
         preview
     }
 
@@ -159,18 +150,14 @@ impl Party {
         }
         let mut next = self.clone();
         let mut changed = false;
-        for selected in [
-            EquipmentSlot::Weapon,
-            EquipmentSlot::Body,
-            EquipmentSlot::Head,
-            EquipmentSlot::Arm,
+        use EquipmentSlot::*;
+        for (selected, stat) in [
+            (Weapon, usize::from(thrust)),
+            (Body, 2),
+            (Head, 2),
+            (Arm, 2),
         ] {
             let slot = selected.index();
-            let stat = if selected == EquipmentSlot::Weapon {
-                usize::from(thrust)
-            } else {
-                2
-            };
             let wearer = &next.members[member];
             let value = |key: &ItemKey| menus.items[key].equipment_stats[stat];
             let equipped = wearer.equipment[slot].as_ref().map_or(0, value);
@@ -233,14 +220,14 @@ impl Party {
         if let Some(id) = id {
             let item = data.items.get(id).context("unknown item")?;
             if !item.fits_slot(&target.character, slot)
-                || transfer.is_none() && self.items.get(id).copied().unwrap_or(0) == 0
+                || transfer.is_none() && self.item_count(id) == 0
             {
                 return Ok(false);
             }
         }
         if let Some(old) = &old {
             let item = data.items.get(old).context("unknown equipped item")?;
-            if self.items.get(old).copied().unwrap_or(0) >= self.item_limit(item) {
+            if self.item_count(old) >= self.item_limit(item) {
                 bail!(EquipmentInventoryFull);
             }
         }
@@ -275,20 +262,19 @@ impl Party {
     }
 
     pub fn can_use_group_item(&self, menus: &MenuData, id: &ItemKey) -> bool {
+        let action = menus.items.get(id).and_then(|item| item.field_use);
         let Some(ItemUse::Recover {
             hp,
             tp,
             party: true,
-        }) = menus.items.get(id).and_then(|item| item.field_use)
+        }) = action
         else {
             return false;
         };
         // Eligibility counts missing vitals even on knocked-out members; applying
         // recovery skips them. Lloyd's condition gates the group action itself.
-        menus
-            .group_item_gate
-            .as_ref()
-            .is_none_or(|key| self.member(key).is_some_and(|member| !member.knocked_out()))
+        let gate = menus.group_item_gate.as_ref();
+        gate.is_none_or(|key| self.member(key).is_some_and(|m| !m.knocked_out()))
             && self.formation.iter().any(|id| {
                 let member = self.member(id).expect("validated formation");
                 let [max_hp, max_tp] = member.vitals_with_rules(Some(menus));
@@ -306,7 +292,7 @@ impl Party {
         if !self.contains_member(member) {
             return Err("item target is not in the party".into());
         }
-        if self.items.get(id).copied().unwrap_or(0) == 0 {
+        if self.item_count(id) == 0 {
             return Ok(None);
         }
         data.items.get(id).ok_or("unknown inventory item")?;
@@ -381,21 +367,20 @@ impl Party {
         let Some(target) = &item.transforms_to else {
             return Ok(false);
         };
-        if !matches!(
-            menus.items.get(bottle).and_then(|i| i.field_use),
-            Some(ItemUse::Transform)
-        ) || self.items.get(bottle).copied().unwrap_or(0) == 0
-            || self.items.get(id).copied().unwrap_or(0) == 0
+        let use_bottle = menus.items.get(bottle).and_then(|i| i.field_use);
+        if !matches!(use_bottle, Some(ItemUse::Transform))
+            || self.item_count(bottle) == 0
+            || self.item_count(id) == 0
+            || id == bottle
+            || target == bottle
+            || target == id
         {
-            return Ok(false);
-        }
-        if id == bottle || target == bottle || target == id {
             return Ok(false);
         }
         for item in [bottle, id, target] {
             data.items.get(item).ok_or("unknown inventory item")?;
         }
-        if self.items.get(target).copied().unwrap_or(0) >= self.item_limit(&data.items[target]) {
+        if self.item_count(target) >= self.item_limit(&data.items[target]) {
             return Ok(false);
         }
         self.change_item(data, bottle, -1)?;

@@ -28,12 +28,12 @@ impl Collider {
         }
     }
 
-    fn validate(self) -> bool {
-        self.radius.is_finite()
-            && self.radius >= 0.
-            && self.half_height.is_finite()
+    fn validate(self, scale: f32) -> bool {
+        self.radius >= 0.
             && self.half_height >= 0.
-            && self.center_height.is_finite()
+            && [self.radius, self.half_height, self.center_height]
+                .into_iter()
+                .all(|v| (v * scale).is_finite())
     }
 }
 
@@ -70,13 +70,14 @@ impl Body {
             self.scale.is_finite()
                 && self.scale > 0.
                 && self.center_offset.iter().all(|v| v.is_finite())
-                && self.collider.is_none_or(|c| c.validate()
-                    && [c.radius, c.half_height, c.center_height]
-                        .iter()
-                        .all(|v| (v * self.scale).is_finite())),
+                && self.collider.is_none_or(|c| c.validate(self.scale)),
             "invalid battle body"
         );
         Ok(())
+    }
+    pub(crate) fn center(&self, mut root: [f32; 3]) -> [f32; 3] {
+        root[1] += self.collider.map_or(0., |c| c.center_height * self.scale);
+        root
     }
 }
 
@@ -119,14 +120,11 @@ impl crate::Actor {
 
     pub(crate) fn hurt_point(&self, height: f32) -> Option<HurtPoint> {
         let collider = self.body.collider?;
-        let center = self.position[1] + collider.center_height * self.body.scale;
+        let mut center = self.target_center();
         let half_height = collider.half_height * self.body.scale;
+        center[1] = height.clamp(center[1] - half_height, center[1] + half_height);
         Some(HurtPoint {
-            center: [
-                self.position[0],
-                height.clamp(center - half_height, center + half_height),
-                self.position[2],
-            ],
+            center,
             radius: collider.radius,
         })
     }
@@ -150,12 +148,7 @@ impl crate::Actor {
     }
 
     pub fn target_center(&self) -> [f32; 3] {
-        let mut center = self.position;
-        center[1] += self
-            .body
-            .collider
-            .map_or(0., |c| c.center_height * self.body.scale);
-        center
+        self.body.center(self.position)
     }
 }
 

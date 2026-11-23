@@ -1,7 +1,8 @@
 //! Memory-circle targeting and continuous visuals; dialogue is an authored task.
 use anyhow::{Context, Result};
+use resonance_content::field_audio::ServiceCue;
 use resonance_events::{
-    EventRuntime, GameWorld,
+    AudioCommand, EventRuntime, GameWorld,
     effect::{BillboardEffect, NEUTRAL_PALETTE, RefractionPulse},
 };
 
@@ -21,23 +22,12 @@ pub(super) struct SavePoints {
 }
 
 fn within_reach(player: [f32; 3], point: [f32; 3]) -> bool {
-    player
-        .iter()
-        .zip(point)
-        .map(|(a, b)| (a - b).powi(2))
-        .sum::<f32>()
-        < ACTIVATION_RADIUS.powi(2)
+    super::separation_squared(player, point) < ACTIVATION_RADIUS.powi(2)
 }
 
 impl SavePoints {
     fn suspended(world: &GameWorld) -> bool {
-        world.field_transition.is_some()
-            || world.world_transition.is_some()
-            || world.blocked_by_movie()
-            || world
-                .fade
-                .as_ref()
-                .is_some_and(|f| world.tick < f.start_tick.saturating_add(f.duration))
+        !super::scene_active(world) || super::fading(world)
     }
 
     pub fn new(services: Option<std::sync::Arc<crate::authored::FieldServices>>) -> Self {
@@ -51,16 +41,17 @@ impl SavePoints {
         self.active.is_some_and(|handle| events.is_active(handle))
     }
 
+    fn services(&self) -> Result<&crate::authored::FieldServices> {
+        self.services
+            .as_deref()
+            .context("memory-circle scripts were not prepared")
+    }
+
     pub fn sealed_target(world: &GameWorld) -> Option<usize> {
-        let player = world.actors.get(&world.controlled_actor)?.position;
+        let player = super::player(world)?.position;
         world.save_points.iter().position(|p| {
             !p.is_open(&world.event_flags)
-                && player
-                    .iter()
-                    .zip(p.position)
-                    .map(|(a, b)| (a - b).powi(2))
-                    .sum::<f32>()
-                    < EXAMINE_RADIUS.powi(2)
+                && super::separation_squared(player, p.position) < EXAMINE_RADIUS.powi(2)
         })
     }
 
@@ -70,11 +61,7 @@ impl SavePoints {
             && !Self::suspended(&events.world)
             && let Some(point) = Self::sealed_target(&events.world)
         {
-            let service = &self
-                .services
-                .as_ref()
-                .context("memory-circle scripts were not prepared")?
-                .memory_unlock;
+            let service = &self.services()?.memory_unlock;
             self.active =
                 Some(service.start_with_arguments(events, &[i32::try_from(point)?.into()])?);
         }
@@ -90,7 +77,7 @@ impl SavePoints {
         {
             return Ok(());
         }
-        let Some(player) = world.actors.get(&world.controlled_actor) else {
+        let Some(player) = super::player(world) else {
             return Ok(());
         };
         if world
@@ -98,11 +85,7 @@ impl SavePoints {
             .iter()
             .any(|p| p.is_open(&world.event_flags) && within_reach(player.position, p.position))
         {
-            let service = &self
-                .services
-                .as_ref()
-                .context("memory-circle scripts were not prepared")?
-                .memory_tutorial;
+            let service = &self.services()?.memory_tutorial;
             self.active = Some(service.start(events)?);
         }
         Ok(())
@@ -113,12 +96,7 @@ impl SavePoints {
         if self.busy(events) || Self::suspended(&events.world) {
             return Ok(());
         }
-        let world = &events.world;
-        let Some(player) = world
-            .actors
-            .get(&world.controlled_actor)
-            .map(|a| a.position)
-        else {
+        let Some(player) = super::player(&events.world).map(|p| p.position) else {
             return Ok(());
         };
         for index in 0..events.world.save_points.len() {
@@ -139,43 +117,31 @@ impl SavePoints {
             });
             let world = &mut events.world;
             let point = &mut world.save_points[index];
-            if point.unlock_flag.take().is_some()
-                && let Some(actor) = world.actors.get_mut(&point.actor)
-            {
-                if let Some(hidden_nodes) = hidden_nodes {
-                    actor.appearance.hidden_nodes = hidden_nodes;
-                }
-                if let Some(animation) = actor.animation.as_mut()
-                    && animation.rate == 0.
-                {
-                    animation.phase_tick = world.tick;
-                    animation.rate = IDLE_RATE;
-                }
-            }
+            let unlock = point.unlock_flag.take().is_some();
             let active =
                 world.event_flags.contains(&TUTORIAL_SEEN) && within_reach(player, point.position);
             let entered = active && !point.active;
             point.active = active;
-            point.glow_scale = if active {
-                if point.glow_scale < 1. {
-                    point.glow_scale + 0.02
-                } else {
-                    1.
-                }
-            } else {
-                (point.glow_scale - 0.01).max(IDLE_GLOW)
+            point.glow_scale = match active {
+                true if point.glow_scale < 1. => point.glow_scale + 0.02,
+                true => 1.,
+                false => (point.glow_scale - 0.01).max(IDLE_GLOW),
             };
-            if let Some(animation) = world
-                .actors
-                .get_mut(&point.actor)
-                .and_then(|a| a.animation.as_mut())
-            {
-                let rate = if active && animation.rate < ACTIVE_RATE {
-                    animation.rate + RATE_STEP
-                } else if !active && animation.rate > IDLE_RATE {
-                    animation.rate - RATE_STEP
-                } else {
-                    animation.rate
+            let animation = world.actors.get_mut(&point.actor).and_then(|actor| {
+                if let Some(nodes) = hidden_nodes {
+                    actor.appearance.hidden_nodes = nodes;
+                }
+                actor.animation.as_mut()
+            });
+            if let Some(animation) = animation {
+                if unlock && animation.rate == 0. {
+                    animation.phase_tick = world.tick;
+                    animation.rate = IDLE_RATE;
+                }
+                let rate = match active {
+                    true if animation.rate < ACTIVE_RATE => animation.rate + RATE_STEP,
+                    false if animation.rate > IDLE_RATE => animation.rate - RATE_STEP,
+                    _ => animation.rate,
                 };
                 if rate != animation.rate {
                     // The new speed applies to this update, including a loop wrap.
@@ -188,48 +154,31 @@ impl SavePoints {
                     animation.rate = rate;
                 }
             }
-            let position = point.position;
+            let [x, y, z] = point.position;
             if entered {
-                world
-                    .emit_refraction(RefractionPulse {
-                        draw_order: 0,
-                        operation: None,
-                        owner: None,
-                        image: resonance_events::effect::RefractionImage::Ripple,
-                        palette: NEUTRAL_PALETTE,
-                        tint: [None; 3],
-                        orientation: resonance_events::effect::SpriteOrientation::World,
-                        angular_velocity: [0.; 3],
-                        rotation: [0.; 3],
-                        rotation_order: Default::default(),
-                        position: [position[0], position[1], position[2] + 10.],
-                        velocity: [0.; 3],
-                        speed: 0.,
-                        normalize_velocity: false,
-                        born: world.tick,
-                        lifetime: 30,
-                        size: 20.,
-                        growth: 40.,
-                        alpha: 224.,
-                        fade: resonance_events::effect::Fade::Tail { after: 0 },
-                    })
-                    .map_err(anyhow::Error::msg)?;
-                world
-                    .audio_commands
-                    .push(resonance_events::AudioCommand::Sound {
-                        id: resonance_content::field_audio::ServiceCue::Recovery as i16,
-                        volume: 100,
-                        pan: 64,
-                        slot: None,
-                    });
+                let pulse = RefractionPulse {
+                    palette: NEUTRAL_PALETTE,
+                    size: 20.,
+                    growth: 40.,
+                    alpha: 224.,
+                    fade: resonance_events::effect::Fade::Tail { after: 0 },
+                    ..RefractionPulse::ripple([x, y, z + 10.], world.tick, 30)
+                };
+                world.emit_refraction(pulse).map_err(anyhow::Error::msg)?;
+                world.audio_commands.push(AudioCommand::Sound {
+                    id: ServiceCue::Recovery as i16,
+                    volume: 100,
+                    pan: 64,
+                    slot: None,
+                });
             }
             if active && effect_tick.is_multiple_of(SPARK_PERIOD) {
-                let x = (world.random() & 63) as f32 - 31.;
-                let y = (world.random() & 63) as f32 - 31.;
+                let dx = (world.random() & 63) as f32 - 31.;
+                let dy = (world.random() & 63) as f32 - 31.;
                 let size = (world.random() & 15) as f32 + 32.;
                 let speed = (world.random() & 31) as f32 * 0.125 + 2.;
                 let spark = BillboardEffect::rising_spark(
-                    [position[0] + x, position[1] + y, position[2]],
+                    [x + dx, y + dy, z],
                     size,
                     speed,
                     world.tick,

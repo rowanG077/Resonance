@@ -52,12 +52,13 @@ fn operation(op: &Operation, world: &GameWorld) -> OperationObservation {
     }
 }
 
-// Every ordinary wait contributes its live form and its diagnostic fields.
+// Each condition declares its live fields, observation and readiness test together.
 // Only continuations with non-serializable state need an explicit projection.
 macro_rules! waits {
     (
-        plain { $($kind:ident $(($($arg:ident: $ty:ty),+))?,)* }
-        records { $($record:ident { $($field:ident: $data:ty),+ },)* }
+        $world:ident;
+        plain { $($kind:ident $(($($arg:ident: $ty:ty),+))? => $ready:expr,)* }
+        records { $($record:ident { $($field:ident: $data:ty),+ } => $test:expr,)* }
         operations { $($op:ident),* }
     ) => {
         #[derive(Debug, Clone)]
@@ -131,6 +132,25 @@ macro_rules! waits {
                 }
             }
 
+            pub(crate) fn poll(&mut self, $world: &mut GameWorld) -> Result<bool, String> {
+                Ok(match self {
+                    $(Self::$kind $(($($arg),+))? => $ready,)*
+                    $(Self::$record { $($field),+ } => $test,)*
+                    Self::Service { ready_at: Some(tick), .. } => $world.tick > *tick,
+                    Self::Service { condition, ready_at } => {
+                        *ready_at = condition.poll($world)?.then_some($world.tick);
+                        false
+                    }
+                    Self::Camera { after, live_view } => $world.tick > *after
+                        && $world.field_camera.as_ref().is_none_or(|rig| {
+                            if *live_view { rig.view_settled($world.camera.as_ref()) }
+                            else { rig.settled() }
+                        }),
+                    Self::StartTransfer(_) => false,
+                    condition => return condition.poll_operation($world),
+                })
+            }
+
             fn token(&mut self) -> Option<&mut Operation> {
                 match self {
                     $(Self::$op(op) |)*
@@ -148,21 +168,70 @@ macro_rules! waits {
 }
 
 waits! {
+    world;
     plain {
-        Voice,
-        Tick(wake: u32),
-        ControlHandoff(wake: u32),
-        ControlReleased,
-        ActorMotion(actor: i32),
-        DespawnAfterMotion(actor: i32),
-        ActorHeading(actor: i32),
-        ActorAnimation(actor: i32),
-        ActorAnimationFrame(actor: i32, frame: i32),
+        Voice => world.voice.as_ref().is_none_or(|voice| match &voice.completion {
+            Some(done) => done.load(Ordering::Acquire),
+            None => voice.end_tick.is_some_and(|end| world.tick >= end),
+        }),
+        Tick(wake: u32) => world.tick >= *wake,
+        ControlHandoff(wake: u32) => world.tick >= *wake,
+        ControlReleased => true,
+        ActorMotion(actor: i32) => !world.actor_is_moving(*actor),
+        DespawnAfterMotion(actor: i32) => {
+            if let Some(scene) = &mut world.skit {
+                let found = scene.portraits.iter().find(|(_, p)| p.id == *actor);
+                if let Some((&slot, portrait)) = found && portrait.motion.is_none() {
+                    scene.portraits.remove(&slot);
+                    true
+                } else {
+                    false
+                }
+            } else if world.actors.get(actor).is_some_and(|a| a.motion.is_some()) {
+                false
+            } else {
+                world.remove_actor(*actor);
+                true
+            }
+        },
+        ActorHeading(actor: i32) => world.actors.get(actor)
+            .is_none_or(|a| (a.target_heading - a.heading).abs() < 0.01),
+        ActorAnimation(actor: i32) => world.actors.get(actor)
+            .and_then(|a| a.animation.as_ref()).is_none_or(|clip| {
+                let frame = clip.elapsed(world.tick, 0);
+                if clip.script_rate() < 0. { frame <= 0. } else { frame >= clip.duration_ticks as f32 }
+            }),
+        // Native model time is in 30-Hz authored frames. Check the integer
+        // frame in the 60-Hz pose, even for a paused final frame.
+        ActorAnimationFrame(actor: i32, frame: i32) => world.actors.get(actor)
+            .and_then(|a| a.animation.as_ref()).is_some_and(|clip| {
+                (clip.sample(world.tick, 0, clip.duration_ticks as f32) / 2.) as i32 == *frame
+            }),
     }
     records {
-        SkitMedia { ready: bool, sound: Option<sound::Key>, position: Option<u32> },
-        CameraPath { after: u32, channel: u8 },
-        FaceAfterMotion { actor: i32, heading: f32 },
+        SkitMedia { ready: bool, sound: Option<sound::Key>, position: Option<u32> } => {
+            let scene = world.skit.as_ref().ok_or("skit media wait outside a skit")?;
+            let media = scene.media.as_ref();
+            if *ready {
+                media.is_none_or(|m| m.ready(world.tick))
+            } else if let Some(sound) = sound {
+                media.is_some_and(|m| &m.sound == sound)
+            } else {
+                media.is_none_or(|m| m.finished(world.tick)
+                    || m.ready(world.tick) && position.is_some_and(|p| m.position(world.tick) >= p))
+            }
+        },
+        CameraPath { after: u32, channel: u8 } => world.tick > *after
+            && world.field_camera.as_ref().and_then(|rig| rig.motion.as_ref())
+                .is_none_or(|m| m.settled(*channel)),
+        FaceAfterMotion { actor: i32, heading: f32 } => {
+            let Some(actor) = world.actors.get_mut(actor) else { return Ok(true) };
+            if actor.motion.is_some() {
+                return Ok(false);
+            }
+            actor.target_heading = *heading;
+            (actor.heading - *heading + 180.).rem_euclid(360.) - 180. == 0.
+        },
     }
     operations { Complete, Menu, Battle, Ready }
 }
@@ -202,142 +271,14 @@ impl Wait {
         })
     }
 
-    pub fn poll(&mut self, world: &mut crate::GameWorld) -> Result<bool, String> {
-        let operation = match &mut *self {
-            Self::Service {
-                condition,
-                ready_at,
-            } => {
-                if let Some(ready) = *ready_at {
-                    return Ok(world.tick > ready);
-                }
-                if condition.poll(world)? {
-                    *ready_at = Some(world.tick);
-                }
-                return Ok(false);
-            }
-            Self::ControlReleased => return Ok(true),
-            Self::SkitMedia {
-                ready,
-                sound,
-                position,
-            } => {
-                let scene = world
-                    .skit
-                    .as_ref()
-                    .ok_or("skit media wait outside a skit")?;
-                return Ok(if *ready {
-                    scene.media.as_ref().is_none_or(|m| m.ready(world.tick))
-                } else if let Some(sound) = sound {
-                    scene.media.as_ref().is_some_and(|m| &m.sound == sound)
-                } else {
-                    scene.media.as_ref().is_none_or(|m| {
-                        m.finished(world.tick)
-                            || m.ready(world.tick)
-                                && position.is_some_and(|p| m.position(world.tick) >= p)
-                    })
-                });
-            }
-            Self::Voice => {
-                return Ok(world.voice.as_ref().is_none_or(|voice| {
-                    if let Some(done) = &voice.completion {
-                        done.load(Ordering::Acquire)
-                    } else {
-                        voice.end_tick.is_some_and(|end| world.tick >= end)
-                    }
-                }));
-            }
-            Self::ActorAnimation(id) => {
-                return Ok(world
-                    .actors
-                    .get(id)
-                    .and_then(|a| a.animation.as_ref())
-                    .is_none_or(|a| {
-                        let frame = a.elapsed(world.tick, 0);
-                        if a.script_rate() < 0. {
-                            frame <= 0.
-                        } else {
-                            frame >= a.duration_ticks as f32
-                        }
-                    }));
-            }
-            Self::ActorAnimationFrame(id, frame) => {
-                // Native model time is in 30-Hz authored frames; cooked poses
-                // use 60-Hz ticks. This wait tests the integer frame, including
-                // a paused final frame, rather than waiting for clip completion.
-                return Ok(world
-                    .actors
-                    .get(id)
-                    .and_then(|a| a.animation.as_ref())
-                    .is_some_and(|a| {
-                        (a.sample(world.tick, 0, a.duration_ticks as f32) / 2.) as i32 == *frame
-                    }));
-            }
-            Self::ActorMotion(id) => return Ok(!world.actor_is_moving(*id)),
-            Self::DespawnAfterMotion(id) => {
-                if let Some(scene) = &mut world.skit {
-                    let Some((&slot, portrait)) = scene.portraits.iter().find(|(_, p)| p.id == *id)
-                    else {
-                        return Ok(false);
-                    };
-                    if portrait.motion.is_some() {
-                        return Ok(false);
-                    }
-                    scene.portraits.remove(&slot);
-                    return Ok(true);
-                }
-                if world.actors.get(id).is_some_and(|a| a.motion.is_some()) {
-                    return Ok(false);
-                }
-                world.remove_actor(*id);
-                return Ok(true);
-            }
-            Self::FaceAfterMotion { actor, heading } => {
-                let Some(actor) = world.actors.get_mut(actor) else {
-                    return Ok(true);
-                };
-                if actor.motion.is_some() {
-                    return Ok(false);
-                }
-                actor.target_heading = *heading;
-                return Ok((actor.heading - *heading + 180.).rem_euclid(360.) - 180. == 0.);
-            }
-            Self::ActorHeading(id) => {
-                return Ok(world
-                    .actors
-                    .get(id)
-                    .is_none_or(|a| (a.target_heading - a.heading).abs() < 0.01));
-            }
-            Self::StartTransfer(_) => return Ok(false),
-            Self::Tick(wake) | Self::ControlHandoff(wake) => {
-                return Ok(world.tick >= *wake);
-            }
-            Self::Camera { after, live_view } => {
-                return Ok(world.tick > *after
-                    && world.field_camera.as_ref().is_none_or(|rig| {
-                        if *live_view {
-                            rig.view_settled(world.camera.as_ref())
-                        } else {
-                            rig.settled()
-                        }
-                    }));
-            }
-            Self::CameraPath { after, channel } => {
-                return Ok(world.tick > *after
-                    && world
-                        .field_camera
-                        .as_ref()
-                        .and_then(|rig| rig.motion.as_ref())
-                        .is_none_or(|m| m.settled(*channel)));
-            }
-            Self::Signal { operation, signal } => {
-                if operation.is_pending() && signal.load(Ordering::Acquire) {
-                    operation.complete(None)?;
-                }
-                operation
-            }
-            condition => condition.token().expect("wait has no operation"),
-        };
+    fn poll_operation(&mut self, world: &mut GameWorld) -> Result<bool, String> {
+        if let Self::Signal { operation, signal } = self
+            && operation.is_pending()
+            && signal.load(Ordering::Acquire)
+        {
+            operation.complete(None)?;
+        }
+        let operation = self.token().expect("wait has no operation");
         let progress = operation.progress();
         match progress.outcome {
             Some(Outcome::Cancelled) => Err(format!("operation {} was cancelled", operation.id())),

@@ -146,10 +146,10 @@ impl Camera {
 
         self.pose = self.frame();
         let focus = self.pose.focus;
-        let [x, _, z] = self.summon_focus.map_or_else(
-            || defeat_midpoint(actors, self.pose),
-            |summon| summon.target,
-        );
+        let [x, _, z] = self
+            .summon_focus
+            .and_then(|shot| shot.focus)
+            .unwrap_or_else(|| defeat_midpoint(actors, self.pose));
         let distance = (x - focus[0]).hypot(z - focus[2]);
         let speed = (PAN_SPEED + PAN_RESPONSE * distance).min(MAXIMUM_FOCUS_SPEED);
         approach_position(&mut self.pose.focus, [x, focus[1], z], speed);

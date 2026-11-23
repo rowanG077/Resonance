@@ -234,7 +234,7 @@ fn happiness_keeps_inactive_owner_separate_from_active_reward_traits() -> Result
         assert_eq!(modifiers.happiness_luck.is_some(), active);
         assert!(modifiers.happiness_recipient_luck.is_some());
         assert_eq!(
-            modifiers.maximum_vital_growth[&character(Character::Lloyd)],
+            modifiers.members[&character(Character::Lloyd)].vital_growth,
             [true; 2]
         );
         let unavailable = fixture.candidate.reward_modifiers_with(|_| (false, 0, 1))?;
@@ -434,10 +434,9 @@ fn zelos_and_kratos_increase_recipes_apply_only_to_the_active_recipient() -> Res
         expected[index] = 10;
         let actual: [u8; 9] = std::array::from_fn(|index| {
             modifiers
-                .experience_bonus_percent
+                .members
                 .get(&fixture.candidate.party.members[index].character)
-                .copied()
-                .unwrap_or(0)
+                .map_or(0, |bonus| bonus.skill_percent)
         });
         assert_eq!(actual, expected);
     }
@@ -458,11 +457,11 @@ fn presea_tough_recipe_reads_live_hp_bands() -> Result<()> {
         fixture.battle.set_actor_vitals(presea, hp, 1000, 0, 100)?;
         let modifiers = fixture.candidate.reward_modifiers(&fixture.battle)?;
         assert_eq!(
-            modifiers.experience_bonus_percent[&character(Character::Presea)],
+            modifiers.members[&character(Character::Presea)].skill_percent,
             expected
         );
         assert_eq!(
-            modifiers.experience_bonus_percent[&character(Character::Lloyd)],
+            modifiers.members[&character(Character::Lloyd)].skill_percent,
             0
         );
     }
@@ -479,7 +478,7 @@ fn reward_modifiers_follow_committed_equipment() -> Result<()> {
     })?;
     let before = fixture.candidate.reward_modifiers(&fixture.battle)?;
     assert_eq!(
-        before.equipment_experience_percent[&character(Character::Lloyd)],
+        before.members[&character(Character::Lloyd)].equipment_percent,
         50
     );
     assert!(before.gald_one_and_a_half && !before.gald_double);
@@ -491,7 +490,7 @@ fn reward_modifiers_follow_committed_equipment() -> Result<()> {
         .commit_equipment(&mut fixture.battle, next)?;
     let after = fixture.candidate.reward_modifiers(&fixture.battle)?;
     assert_eq!(
-        after.equipment_experience_percent[&character(Character::Lloyd)],
+        after.members[&character(Character::Lloyd)].equipment_percent,
         100
     );
     assert!(!after.gald_one_and_a_half && after.gald_double);

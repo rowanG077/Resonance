@@ -178,6 +178,36 @@ impl Battle {
 }
 
 impl crate::Actor {
+    pub(crate) fn effect_at_root(&self, id: ActorId, effect: crate::EffectAppearance) -> Cue {
+        let mut request = effect.at(id, id, self.position, self.heading);
+        request.follow = Some(crate::EffectFollow::Actor(id));
+        request.scale = self.effect_scale;
+        Cue::InitializedEffect(request)
+    }
+    pub(crate) fn heavy(&self) -> bool {
+        self.conditions.effective().contains(Condition::Heavy)
+    }
+    pub(crate) fn ground_commands(&self) -> bool {
+        !self.airborne() || self.movement.flying
+    }
+
+    /// Movement and facing intentionally diverge during recoil, retreats and turns.
+    pub(crate) fn move_and_face(&mut self, direction: [f32; 3]) {
+        self.movement.direction = direction;
+        self.facing_direction = direction;
+    }
+
+    pub(crate) fn accelerate(&mut self, speed: f32) {
+        let limit = self.run_limit(speed, self.conditions.effective());
+        self.movement.forward = (self.movement.forward + RUN_ACCELERATION).min(limit);
+    }
+
+    pub(crate) fn walk(&mut self, speed: f32) {
+        self.movement.forward =
+            self.walk_speed(speed, self.body.scale, self.conditions.effective());
+        self.facing_direction = self.movement.direction;
+    }
+
     /// Halve walk speed before body scale and strength.
     pub(crate) fn walk_speed(&self, profile: f32, scale: f32, conditions: ConditionSet) -> f32 {
         let profile = if conditions.contains(Condition::Heavy) {
@@ -193,32 +223,39 @@ impl crate::Actor {
 
     /// Keep acceleration at 0.5 while scaling only the live speed ceiling.
     pub(crate) fn run_limit(&self, profile: f32, conditions: ConditionSet) -> f32 {
+        self.modified_speed(profile, conditions, 0.2)
+    }
+
+    /// Bind animation speed when entering the movement state.
+    pub(crate) fn motion_rate(&self, base: f32, conditions: ConditionSet) -> f32 {
+        self.modified_speed(base, conditions, 0.1)
+    }
+
+    fn modified_speed(&self, base: f32, conditions: ConditionSet, boost: f32) -> f32 {
         let bonus = f32::from(u8::from(conditions.contains(Condition::MovementBoost)));
-        let speed = profile
-            * 0.2_f32.mul_add(bonus, self.equipment.speed_multiplier)
-            * self.haste.multiplier();
+        let speed =
+            base * boost.mul_add(bonus, self.equipment.speed_multiplier) * self.haste.multiplier();
         if conditions.contains(Condition::Heavy) {
             speed * 0.5
         } else {
             speed
         }
     }
-
-    /// Bind animation speed when entering the movement state.
-    pub(crate) fn motion_rate(&self, base: f32, conditions: ConditionSet) -> f32 {
-        let bonus = f32::from(u8::from(conditions.contains(Condition::MovementBoost)));
-        let rate = base
-            * 0.1_f32.mul_add(bonus, self.equipment.speed_multiplier)
-            * self.haste.multiplier();
-        if conditions.contains(Condition::Heavy) {
-            rate * 0.5
-        } else {
-            rate
-        }
-    }
 }
 
 impl Movement {
+    pub(crate) fn restore_gravity(&mut self) {
+        self.gravity = if self.flying { 0. } else { GRAVITY };
+    }
+
+    pub(crate) fn steer(&mut self, desired: [f32; 3]) -> [f32; 3] {
+        const BLEND: f32 = 0.1;
+        self.direction = crate::distance::normalize(std::array::from_fn(|i| {
+            self.direction[i] * (1. - BLEND) + desired[i] * BLEND
+        }));
+        self.direction
+    }
+
     pub fn hover_ready(&self) -> bool {
         !self.flying || self.hover.settled
     }
@@ -341,6 +378,67 @@ impl PreparedBattle {
 }
 
 impl Battle {
+    pub(crate) fn request_common(&mut self, actor: ActorId, pose: crate::CommonPose) {
+        self.model_requests
+            .push(crate::ModelRequest::Common { actor, pose });
+    }
+
+    /// Bind idle on the next actor visit, without admitting input on this one.
+    pub(crate) fn defer_idle(&mut self, index: usize) {
+        self.set_task(
+            index,
+            crate::state::ActorTask::Recovering {
+                remaining: 0,
+                after_hit: false,
+                idle_pose: None,
+            },
+        );
+    }
+
+    pub(crate) fn stop_finished(&self, actor: ActorId, advancing: bool) -> bool {
+        self.models
+            .as_ref()
+            .is_none_or(|models| models.stop_finished_this_update(actor, advancing))
+    }
+
+    pub(crate) fn motion_ready(&self, actor: ActorId) -> bool {
+        self.models
+            .as_ref()
+            .is_none_or(|models| models.motion_ready_this_update(actor))
+    }
+
+    pub(crate) fn direction_to(&self, from: usize, to: ActorId) -> [f32; 3] {
+        let owner = &self.actors[from];
+        crate::distance::planar_direction(
+            self.actors[to.index()].position,
+            owner.position,
+            owner.movement.direction,
+        )
+    }
+
+    pub(crate) fn movement_pose(
+        &mut self,
+        actor: ActorId,
+        motion: Option<crate::MotionBinding>,
+        rate: f32,
+        blend: u8,
+        restart: bool,
+    ) {
+        let Some(motion) = motion else {
+            return;
+        };
+        let owner = &self.actors[actor.index()];
+        let rate = owner.motion_rate(rate, owner.conditions.effective());
+        let pose = crate::Pose {
+            rate,
+            blend,
+            restart,
+            repeat: true,
+            ..Default::default()
+        };
+        self.request_pose(actor, Some(motion), pose);
+    }
+
     pub(crate) fn emit_movement_effect(&self, owner: ActorId, elapsed: u16, cues: &mut Vec<Cue>) {
         let Some((appearance, interval)) = self.prepared.actor_setup[owner.index()].movement_effect
         else {
@@ -349,17 +447,7 @@ impl Battle {
         if elapsed == 0 || !elapsed.is_multiple_of(interval) {
             return;
         }
-        let actor = &self.actors[owner.index()];
-        cues.push(Cue::InitializedEffect(crate::EffectRequest {
-            owner,
-            target: owner,
-            appearance,
-            origin: actor.position,
-            heading: actor.heading,
-            follow: Some(crate::EffectFollow::Actor(owner)),
-            scale: actor.effect_scale,
-            tint: Default::default(),
-        }));
+        cues.push(self.actors[owner.index()].effect_at_root(owner, appearance));
     }
 
     pub(crate) fn advance_hover(&mut self, index: usize, bob: bool) {

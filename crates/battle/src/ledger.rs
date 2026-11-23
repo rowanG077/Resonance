@@ -8,76 +8,49 @@ pub use achievements::{ActorAchievements, TitleMilestone};
 
 const FINISHER_GRADE_BONUS: i64 = 50;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Ledger {
-    pub achievements: Vec<ActorAchievements>,
-    pub damage_outside_unison: bool,
-    pub escape_cancellations: u8,
-    pub ordinary_escape: Option<ActorId>,
-    /// Advances through the ending until results stop updates.
-    pub elapsed_ticks: u32,
-    /// Combat time, capped at the 99:59 display limit.
-    pub combat_ticks: u32,
-    pub maximum_combo: u16,
-    pub maximum_combo_damage: u32,
-    /// Percentage increase to base item-drop odds, accumulated from enemy defeats.
-    pub technical_smash_bonus: u8,
-    pub(crate) last_enemy_defeat: Option<u32>,
-    pub last_party_killer: Option<ActorId>,
-    /// Accepted party contact, including guards, avoidance and absorption.
-    pub party_was_hit: bool,
-    /// Whether Magic Lens was actually used.
-    pub enemy_was_scanned: bool,
-    /// Actor slots whose elemental information was discovered by contact.
-    pub discovered_weaknesses: crate::ActorSet,
-    pub discovered_scans: crate::ActorSet,
-    pub discovered_locations: crate::ActorSet,
-    pub discovered_resistances: crate::ActorSet,
-    pub party_item_effect_used: bool,
-    /// Actor slots, not character IDs. The session maps these on persistence.
-    pub kills: Vec<u16>,
-    pub deaths: Vec<u8>,
-    pub items: Vec<u8>,
-    /// Ordered successful learning events, separate from current membership and counts.
-    pub technique_acquisitions: Vec<crate::learning::TechniqueAcquisition>,
-    reward_exclusions: Vec<ActorId>,
-    grade: i16,
-    rank: Difficulty,
-    finalized: bool,
+state_record! {
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct Ledger {
+        pub(crate) fn new(actors: usize, rank: Difficulty) -> Self {}
+
+        pub achievements: Vec<ActorAchievements> = vec![ActorAchievements::default(); actors],
+        pub damage_outside_unison: bool,
+        pub escape_cancellations: u8,
+        pub ordinary_escape: Option<ActorId>,
+        /// Advances through the ending until results stop updates.
+        pub elapsed_ticks: u32,
+        /// Combat time, capped at the 99:59 display limit.
+        pub combat_ticks: u32,
+        pub maximum_combo: u16 = 1,
+        pub maximum_combo_damage: u32,
+        /// Percentage increase to base item-drop odds, accumulated from enemy defeats.
+        pub technical_smash_bonus: u8,
+        pub(crate) last_enemy_defeat: Option<u32>,
+        pub last_party_killer: Option<ActorId>,
+        /// Accepted party contact, including guards, avoidance and absorption.
+        pub party_was_hit: bool,
+        /// Whether Magic Lens was actually used.
+        pub enemy_was_scanned: bool,
+        /// Actor slots whose elemental information was discovered by contact.
+        pub discovered_weaknesses: crate::ActorSet,
+        pub discovered_scans: crate::ActorSet,
+        pub discovered_locations: crate::ActorSet,
+        pub discovered_resistances: crate::ActorSet,
+        pub party_item_effect_used: bool,
+        /// Actor slots, not character IDs. The session maps these on persistence.
+        pub kills: Vec<u16> = vec![0; actors],
+        pub deaths: Vec<u8> = vec![0; actors],
+        pub items: Vec<u8> = vec![0; actors],
+        /// Ordered successful learning events, separate from current membership and counts.
+        pub technique_acquisitions: Vec<crate::learning::TechniqueAcquisition>,
+        reward_exclusions: Vec<ActorId>,
+        grade: i16,
+        rank: Difficulty = rank,
+        finalized: bool,
+    }
 }
 
 impl Ledger {
-    pub(crate) fn new(actors: usize, rank: Difficulty) -> Self {
-        Self {
-            achievements: vec![ActorAchievements::default(); actors],
-            damage_outside_unison: false,
-            escape_cancellations: 0,
-            ordinary_escape: None,
-            elapsed_ticks: 0,
-            combat_ticks: 0,
-            maximum_combo: 1,
-            maximum_combo_damage: 0,
-            technical_smash_bonus: 0,
-            last_enemy_defeat: None,
-            last_party_killer: None,
-            party_was_hit: false,
-            enemy_was_scanned: false,
-            discovered_weaknesses: Default::default(),
-            discovered_scans: Default::default(),
-            discovered_locations: Default::default(),
-            discovered_resistances: Default::default(),
-            party_item_effect_used: false,
-            kills: vec![0; actors],
-            deaths: vec![0; actors],
-            items: vec![0; actors],
-            technique_acquisitions: Vec::new(),
-            reward_exclusions: Vec::new(),
-            grade: 0,
-            rank,
-            finalized: false,
-        }
-    }
-
     pub fn grade(&self) -> i16 {
         self.grade
     }

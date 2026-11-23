@@ -1,13 +1,14 @@
 //! Scene effects share particle births, analytic paths and bounded stage timing.
+#[macro_use]
+mod native;
 mod burst;
-mod cloud;
 mod column;
 mod contract;
 pub(crate) mod fire;
 mod gathering;
 mod mote;
-mod native;
 pub(crate) mod orbiting;
+mod patterns;
 mod planes;
 mod rays;
 pub(crate) mod scatter;
@@ -43,21 +44,18 @@ pub(crate) struct Emitter {
 enum Kind {
     Moving(Moving),
     Burst(burst::Burst),
-    Gathering {
-        delay: u32,
-        state: gathering::Gathering,
-    },
+    Gathering(gathering::Gathering),
     Seal(seal::Seal),
     Column(column::Column),
     Contract(contract::Contract),
     Mote(mote::Mote),
     Stream(stream::Stream),
     TwinTrail {
-        sprite: BillboardEffect,
+        sprite: Template,
         radius: f32,
     },
     AttachedTrail {
-        sprite: BillboardEffect,
+        sprite: Template,
         offset: f32,
         interval: u32,
     },
@@ -74,21 +72,13 @@ enum Kind {
     Awakening {
         size: f32,
     },
-    TwinGlow {
-        size: i32,
-        satellite_size: i32,
-        angles: [f32; 2],
-    },
+    TwinGlow(patterns::TwinGlow),
     Shafts(rays::Shafts),
     Convergence(rays::Convergence),
     Rising(rays::Rising),
     RisingOrbs(rays::RisingOrbs),
     Bloom(rays::Bloom),
-    Crown {
-        palette: u16,
-        radius: f32,
-        spread: f32,
-    },
+    Crown(patterns::Crown),
     Aura {
         palette: i32,
         offset: f32,
@@ -97,36 +87,15 @@ enum Kind {
         size: f32,
         smoke: bool,
     },
-    Glow {
-        angle: f32,
-        palette: i32,
-        size: i32,
-        retire_with_emitter: bool,
-    },
-    Portal {
-        palette: i32,
-        size: f32,
-        alpha_blend: bool,
-    },
+    Glow(patterns::Glow),
+    Portal(patterns::Portal),
     Scatter(scatter::Scatter),
-    Cloud(cloud::Cloud),
     Orbiting(orbiting::Orbiting),
     Cylinder(planes::Cylinder),
     Sheet(planes::Sheet),
     Quake,
-    Inward {
-        palette: i32,
-        radius: i32,
-        count: i32,
-        curve: f32,
-        size: i32,
-        clear: i32,
-        blend: i32,
-    },
-    Cardinal {
-        angle: f32,
-        count: i32,
-    },
+    Inward(patterns::Inward),
+    Cardinal(patterns::Cardinal),
 }
 
 #[derive(Debug, Clone)]
@@ -137,11 +106,87 @@ enum ProjectileColor {
     Changing { fade: f32 },
 }
 
-#[derive(Debug, Clone)]
-struct Flight {
-    velocity: [f32; 3],
-    remaining: u32,
-    heading: f32,
+// A recipe only stores editable birth parameters. Ownership, animation
+// counters and controllers belong to an individual live billboard.
+#[derive(Debug, Clone, Copy, Default)]
+struct Template {
+    palette: u16,
+    diameter: f32,
+    lifetime: u32,
+    alpha: u8,
+    /// None selects lifetime-dependent tail fading at birth.
+    fade: Option<f32>,
+    size_delta: f32,
+    world: bool,
+}
+impl Template {
+    fn new(lifetime: u32, fade: Option<f32>) -> Self {
+        Self {
+            lifetime,
+            alpha: 255,
+            fade,
+            ..Self::default()
+        }
+    }
+}
+
+// One simulation visit, shared by every recipe. Birth time and the field
+// effect clock can advance independently, including while a menu is open.
+#[derive(Clone, Copy)]
+struct Source {
+    owner: i32,
+    center: [f32; 3],
+    born: u32,
+    clock: u32,
+    camera: [f32; 3],
+    speed: f32,
+    age: u32,
+}
+
+impl Source {
+    fn trail(self, sprite: &Template, rng: &mut u32) -> BillboardEffect {
+        let mut p = self.stamp(sprite);
+        p.palette = Some(palette(i32::from(sprite.palette), rng));
+        p
+    }
+    fn stamp(self, sprite: &Template) -> BillboardEffect {
+        let mut p = self.particle(sprite.palette, sprite.lifetime);
+        p.size = [sprite.diameter; 2];
+        p.size_delta = sprite.size_delta;
+        p.rgba[3] = sprite.alpha;
+        if let Some(rate) = sprite.fade {
+            p.fade = Fade::Linear(rate);
+        }
+        if sprite.world {
+            p.orientation = SpriteOrientation::World;
+        }
+        p
+    }
+
+    fn glow(
+        self,
+        color: u16,
+        lifetime: u32,
+        diameter: f32,
+        alpha: u8,
+        fade: f32,
+    ) -> BillboardEffect {
+        let mut p = self.particle(color, lifetime);
+        p.size = [diameter; 2];
+        p.rgba[3] = alpha;
+        p.fade = Fade::Linear(fade);
+        p
+    }
+
+    fn particle(self, color: u16, lifetime: u32) -> BillboardEffect {
+        particle(self.center, self.born, color, lifetime)
+    }
+}
+
+struct Visit<'a> {
+    src: Source,
+    rng: &'a mut u32,
+    out: &'a mut Births,
 }
 
 mod moving;
@@ -156,9 +201,12 @@ impl Emitter {
     pub(crate) fn clear_particles(&self) -> bool {
         match &self.kind {
             Kind::RisingOrbs(effect) => !effect.preserve_particles,
-            Kind::Inward { clear, .. } => *clear == 1,
-            Kind::Stream(stream::Stream::Flame { cleanup, .. }) => *cleanup,
-            Kind::Cloud(cloud) => cloud.cleanup,
+            Kind::Inward(effect) => effect.clear == 1,
+            Kind::Stream(stream::Stream {
+                shape: stream::Shape::Flame { cleanup, .. },
+                ..
+            }) => *cleanup,
+            Kind::Scatter(scatter) => scatter.cloud.as_ref().is_none_or(|c| c.cleanup),
             _ => true,
         }
     }
@@ -179,219 +227,75 @@ impl Emitter {
         let speed = actor.movement_speed();
         let phase = &mut self.phase;
         let tick = self.age;
+        // Native emitters take one initial draw even when this visit produces
+        // no particles. Awakening also uses that sample for its star.
+        let first = crate::world::random(random);
+        let src = Source {
+            owner,
+            center,
+            born,
+            clock,
+            camera,
+            speed,
+            age: tick,
+        };
+        let visit = Visit {
+            src,
+            rng: random,
+            out,
+        };
+        use Kind::*;
         match &mut self.kind {
-            Kind::Moving(motion) => {
-                return motion.step(
-                    (owner, center),
-                    actor,
-                    born,
-                    clock,
-                    random,
-                    out,
-                    phase,
-                    &mut self.age,
-                );
-            }
-            Kind::SoftBurst(burst) => {
-                crate::world::random(random);
-                if *phase == 0 {
-                    burst.emit(center, born, camera, speed, random, out);
-                    *phase = 1;
-                }
-            }
-            Kind::Awakening { size } => {
-                rays::awakening(phase, size, center, born, clock, random, out);
-            }
-            Kind::ChargedRay(ray) => {
-                ray.emit(phase, (owner, center), born, clock, speed, random, out)?;
-            }
-            Kind::Cylinder(cylinder) => {
-                crate::world::random(random);
-                cylinder.emit(phase, center, born, clock, random, out);
-            }
-            Kind::Sheet(sheet) => {
-                crate::world::random(random);
-                sheet.emit(phase, center, born, clock, camera, out);
-            }
-            Kind::Flash { sparks, lifetime } => {
-                crate::world::random(random);
-                if *phase == 0 {
-                    let mut flash = particle(center, born, 33, *lifetime);
-                    flash.field_fog = false;
-                    flash.size = [100.; 2];
-                    flash.size_delta = 40.;
-                    if *sparks {
-                        flash.fade = Fade::Linear(0.);
-                        out.push(flash.clone());
-                        out.push(flash);
-                        rays::flash_sparks(center, born, camera, random, out);
-                    } else {
-                        flash.rgba = [10, 200, 200, 255];
-                        flash.blend = Some(crate::effect::Blend::Subtractive);
-                        out.push(flash);
-                    }
-                    *phase = 1;
-                }
-            }
-            Kind::Burst(burst) => burst.emit(center, born, phase, random, out),
-            Kind::RadialSpray { palette } => {
-                rays::spray(center, born, camera, *palette, random, out)
-            }
-            Kind::Explosion(explosion) => {
-                crate::world::random(random);
-                if *phase == 0 {
-                    explosion.emit(center, born, actor, random, out);
-                    *phase = 1;
-                }
-            }
-            Kind::TwinGlow {
-                size,
-                satellite_size,
-                angles,
-            } => {
-                crate::world::random(random);
-                let mut core = particle(center, born, 50, 2);
-                core.owner = Some(owner);
-                core.field_fog = false;
-                core.size = [*size as f32; 2];
-                core.rgba[3] = 100;
-                core.fade = Fade::Linear(0.);
-                out.push(core);
-                if *phase == 0 {
-                    for (color, radial, sign) in [(35, [1., 0., 0.], 1.), (34, [0., 1., 0.], -1.)] {
-                        let radial = rotated(
-                            rotated(radial, [0., 0., 1.], angles[0] * sign),
-                            [0., 1., 0.],
-                            angles[1] * sign,
-                        );
-                        let position =
-                            std::array::from_fn(|i| center[i] + radial[i] * (*size / 5) as f32);
-                        let mut glow = particle(position, born, color, 61);
-                        glow.owner = Some(owner);
-                        glow.field_fog = false;
-                        glow.size = [if *satellite_size == 0 {
-                            *size / 10
-                        } else {
-                            *satellite_size
-                        } as f32; 2];
-                        glow.rgba[3] = 160;
-                        glow.fade = Fade::Linear(-4.);
-                        out.push(glow);
-                    }
-                    angles[0] += 5.;
-                    angles[1] += (crate::world::random(random) % 2) as f32;
-                }
-            }
-            Kind::Cloud(cloud) => {
-                cloud.emit((owner, center), born, clock, *phase, actor, random, out)
-            }
-            Kind::Orbiting(orbiting) => {
-                orbiting.emit((owner, center), actor, phase, born, clock, random, out)?
-            }
-            Kind::Mote(mote) => return mote.emit(actor, born, random, out),
-            Kind::Gathering { state, .. } => {
-                state.emit(center, born, clock, random, out);
-                return Ok(());
-            }
-            Kind::Seal(seal) => {
-                seal.emit(center, born, clock, random, out);
-                return Ok(());
-            }
-            Kind::Column(column) => {
-                column.emit(center, actor, born, random, out);
-                return Ok(());
-            }
-            Kind::Contract(contract) => {
-                contract.emit(center, actor, born, clock, random, out);
-                return Ok(());
-            }
-            Kind::Fire { size, smoke, .. } => {
-                crate::world::random(random);
-                fire::emit(center, born, clock, *size, *smoke, random, out);
-            }
-            Kind::Shafts(shafts) => {
+            Moving(m) => m.step(visit, actor, phase)?,
+            Awakening { size } => rays::awakening(visit, phase, size, first % 4),
+            ChargedRay(ray) => ray.emit(visit, phase)?,
+            Cylinder(c) => c.emit(visit, phase),
+            Sheet(sheet) => sheet.emit(visit, phase),
+            Burst(burst) => burst.emit(visit, phase),
+            RadialSpray { palette } => rays::spray(visit, *palette),
+            TwinGlow(glow) => glow.emit(visit, *phase),
+            Orbiting(o) => o.emit(visit, actor, phase)?,
+            Mote(m) => return m.emit(visit, actor, phase),
+            Gathering(g) => g.emit(visit),
+            Seal(seal) => seal.emit(visit),
+            Column(column) => column.emit(visit, actor),
+            Contract(contract) => contract.emit(visit, actor),
+            Fire { size, smoke } => fire::emit(center, born, clock, *size, *smoke, random, out),
+            Shafts(shafts) => {
                 if clock.is_multiple_of(shafts.interval) {
-                    shafts.emit(center, born, random, out);
-                } else {
-                    crate::world::random(random);
+                    shafts.emit(visit);
                 }
             }
-            Kind::Convergence(burst) => {
-                crate::world::random(random);
-                if *phase == 0 {
-                    burst.emit(center, born, random, out);
-                    *phase = 1;
+            Rising(lights) => lights.emit(visit),
+            RisingOrbs(orbs) => match (orbs.destination, *phase) {
+                (Some(target), 1) => {
+                    out.release = Some(Release::Toward(owner, target));
+                    *phase = 2;
                 }
-            }
-            Kind::Rising(lights) => lights.emit(center, born, clock, camera, random, out),
-            Kind::RisingOrbs(orbs) => {
-                if let Some(target) = orbs.destination
-                    && *phase != 0
-                {
-                    crate::world::random(random);
-                    if *phase == 1 {
-                        out.release = Some(Release::Toward(owner, target));
-                        *phase = 2;
-                    }
-                } else {
-                    orbs.emit(center, born, clock, (owner, actor), random, out);
-                }
-            }
-            Kind::Aura {
-                palette, offset, ..
-            } => {
-                rays::aura(center, born, tick, camera, *palette, *offset, random, out);
-            }
-            Kind::Bloom(bloom) => {
-                crate::world::random(random);
-                if *phase == 0 {
-                    bloom.emit(center, born, actor, random, out);
-                    *phase = 1;
-                }
-            }
-            Kind::Crown {
-                palette,
-                radius,
-                spread,
-                ..
-            } => {
-                crate::world::random(random);
-                if *phase == 0 {
-                    rays::crown(center, born, *palette, *radius, *spread, random, out);
-                    *phase = 1;
-                }
-            }
-            Kind::Stream(stream) => {
-                stream.particles((owner, center), actor, born, clock, random, out);
-            }
-            Kind::TwinTrail { sprite, radius, .. } => {
-                crate::world::random(random);
+                (None, _) | (_, 0) => orbs.emit(visit, actor),
+                _ => {}
+            },
+            Aura { palette, offset } => rays::aura(visit, *palette, *offset),
+            Stream(stream) => stream.particles(visit, actor),
+            TwinTrail { sprite, radius } => {
                 if tick > 0 && *phase < 2 {
                     let (sin, cos) = (tick as f32 * speed / 100.).to_radians().sin_cos();
                     for side in [1., -1.] {
-                        let mut p = sprite.clone();
-                        p.position = center;
-                        p.born = born;
-                        p.palette = p.palette.map(|color| palette(i32::from(color), random));
+                        let mut p = src.trail(sprite, random);
                         p.position[0] += *radius * cos;
                         p.position[1] += *radius * sin * side;
                         out.push(p);
                     }
                 }
             }
-            Kind::AttachedTrail {
+            AttachedTrail {
                 sprite,
                 offset,
                 interval,
-                ..
             } => {
-                crate::world::random(random);
                 *phase = (*phase).max(1);
                 if clock.is_multiple_of(*interval) {
-                    let mut p = sprite.clone();
-                    p.position = center;
-                    p.born = born;
-                    p.palette = p.palette.map(|color| palette(i32::from(color), random));
+                    let mut p = src.trail(sprite, random);
                     if matches!(p.orientation, SpriteOrientation::World) {
                         p.rotation =
                             std::array::from_fn(|_| (crate::world::random(random) % 360) as f32);
@@ -406,237 +310,31 @@ impl Emitter {
                     out.push(p);
                 }
             }
-            Kind::Glow {
-                palette,
-                size,
-                retire_with_emitter,
-                angle,
-                ..
-            } => {
-                let mut glow = particle(center, born, *palette as u16, 2);
-                glow.size = [*size as f32; 2];
-                glow.rgba[3] = 200;
-                glow.fade = Fade::Linear(0.);
-                out.push(glow);
-                let (sin, cos) = (tick as f32 * 5.).to_radians().sin_cos();
-                let (tilt_sin, tilt_cos) = angle.to_radians().sin_cos();
-                crate::world::random(random);
-                for offset in [
-                    [cos * tilt_cos, sin, -cos * tilt_sin],
-                    [sin * tilt_cos, cos, sin * tilt_sin],
-                ] {
-                    let color = 65 + crate::world::random(random) % 39;
-                    let mut mote = particle(center, born, color as u16, 61);
-                    mote.owner = retire_with_emitter.then_some(owner);
-                    mote.position =
-                        std::array::from_fn(|i| center[i] + offset[i] * (*size / 5) as f32);
-                    mote.size = [(*size / 10) as f32; 2];
-                    mote.rgba[3] = 160;
-                    mote.fade = Fade::Linear(-4.);
-                    out.push(mote);
-                }
-                *angle += (crate::world::random(random) % 2) as f32;
+            Glow(glow) => glow.emit(visit),
+            Portal(portal) => portal.emit(visit, actor),
+            Scatter(scatter) => scatter.emit(visit, actor, *phase),
+            Cardinal(c) => c.emit(visit, actor.heading, *phase),
+            Inward(inward) => inward.emit(visit, phase)?,
+            Quake => patterns::quake(visit, phase),
+            // These recipes can only fire again after the script resets phase.
+            SoftBurst(b) => once(phase, || b.emit(visit)),
+            Flash { sparks, lifetime } => {
+                once(phase, || patterns::flash(visit, *sparks, *lifetime))
             }
-            Kind::Portal {
-                palette: color,
-                size,
-                alpha_blend,
-            } => {
-                crate::world::random(random);
-                let mut emit = |recipe, diameter, alpha, rotation, orientation| {
-                    let color = match *color {
-                        105..=108 => palette(*color, random),
-                        color => color as u16,
-                    };
-                    let mut p = particle(center, born, color, 2);
-                    p.recipe = recipe;
-                    p.size = [diameter; 2];
-                    p.rgba[3] = alpha;
-                    p.rotation = rotation;
-                    p.orientation = orientation;
-                    p.fade = Fade::Linear(0.);
-                    p.blend = alpha_blend.then_some(crate::effect::Blend::Alpha);
-                    inherit(&mut p, actor);
-                    out.push(p);
-                };
-                emit(
-                    crate::effect::ORB_SPRITE,
-                    *size - 30.,
-                    200,
-                    [0.; 3],
-                    SpriteOrientation::Camera,
-                );
-                for direction in [1., -1.] {
-                    emit(
-                        crate::effect::STAR_SPRITE,
-                        *size + 5.,
-                        40,
-                        [0., 0., tick as f32 * 4. * direction],
-                        SpriteOrientation::Camera,
-                    );
-                }
-                for axis in [2, 1] {
-                    for tilt in [-45., 45.] {
-                        let mut rotation = [if axis == 2 { 90. } else { 0. }, 0., 0.];
-                        rotation[axis] = tilt + tick as f32 * 3.;
-                        emit(
-                            crate::effect::WORLD_GLOW_SPRITE,
-                            *size + 35.,
-                            40,
-                            rotation,
-                            SpriteOrientation::World,
-                        );
-                    }
-                }
-            }
-            Kind::Scatter(scatter) => {
-                scatter.emit(
-                    center,
-                    born,
-                    clock,
-                    speed / 10.,
-                    *phase,
-                    actor.particle_blend(),
-                    random,
-                    out,
-                );
-            }
-            Kind::Cardinal {
-                count, angle: turn, ..
-            } => {
-                const TURN_PER_BATCH: f32 = 30.;
-                crate::world::random(random);
-                if *phase == 0 && clock.is_multiple_of(2) {
-                    for (color, angle) in [(101, 0.), (77, 180.), (93, 90.), (32, 270.)]
-                        .into_iter()
-                        .take(*count as usize)
-                    {
-                        let dark = color == 32;
-                        let color = color
-                            + if dark {
-                                0
-                            } else {
-                                (crate::world::random(random) % 4) as u16
-                            };
-                        let mut mote = particle(center, born, color, 181);
-                        mote.field_fog = false;
-                        mote.rgba[3] = 200;
-                        mote.fade = Fade::tail(180);
-                        mote.blend = dark.then_some(crate::effect::Blend::Alpha);
-                        mote.size = [25.; 2];
-                        let mut orbit = Orbit::new(
-                            center,
-                            [0., 0., 1.],
-                            50.,
-                            0.,
-                            angle + 3. - *turn - actor.heading,
-                            3.,
-                        );
-                        orbit.rise = 8.;
-                        mote.controller = Some(BillboardController::Orbit(orbit));
-                        out.push(mote);
-                    }
-                    *turn += TURN_PER_BATCH;
-                }
-            }
-            Kind::Inward {
-                palette: color,
-                radius,
-                count,
-                curve,
-                size,
-                clear: _,
-                blend,
-                ..
-            } => {
-                const CONVERGE: u8 = 0;
-                const WAIT: u8 = 1;
-                const BURST: u8 = 2;
-                const DONE: u8 = 3;
-                crate::world::random(random);
-                if *phase == CONVERGE {
-                    if speed < 0. {
-                        return Err("inward effect needs nonnegative speed".into());
-                    }
-                    let duration = if speed == 0. {
-                        0
-                    } else {
-                        (*radius as f32 / speed) as u32
-                    };
-                    let axis = normalized(camera);
-                    for index in 0..*count {
-                        let mut mote =
-                            particle(center, born, palette(*color, random), duration + 1);
-                        // The leading orb stays upright; its afterimages spin independently.
-                        crate::world::random(random);
-                        mote.owner = Some(owner);
-                        mote.owner_tail = crate::effect::OwnerTail::Fade(40);
-                        mote.recipe = crate::effect::ORB_SPRITE;
-                        mote.size = [*size as f32; 2];
-                        mote.fade = Fade::Linear(0.);
-                        mote.blend = (*blend == 1).then_some(crate::effect::Blend::Alpha);
-                        let mut orbit = Orbit::new(
-                            center,
-                            axis,
-                            *radius as f32,
-                            -speed,
-                            -index as f32 * 360. / *count as f32 - *curve,
-                            -*curve,
-                        );
-                        orbit.radial = [axis[1], -axis[0], -axis[2]];
-                        orbit.trail_palette = Some(*color);
-                        mote.controller = Some(BillboardController::Orbit(orbit));
-                        out.push(mote);
-                    }
-                    *phase = WAIT;
-                } else if *phase == BURST {
-                    inward_release(center, born, *color, owner, *blend == 1, random, out);
-                    *phase = DONE;
-                }
-            }
-            Kind::Quake => {
-                crate::world::random(random);
-                const COLUMN: u8 = 1;
-                const SHAKE: u8 = 2;
-                const DONE: u8 = 3;
-                const COLUMN_TICKS: u32 = 20;
-                const SHAKE_TICKS: u32 = 120;
-                if (COLUMN_TICKS - 1..COLUMN_TICKS + SHAKE_TICKS).contains(&tick) {
-                    out.shake = Some((COLUMN_TICKS + SHAKE_TICKS - tick - 1) as f32 / 10.);
-                }
-                if tick < COLUMN_TICKS {
-                    let mut p = particle(center, born, 30, 21);
-                    p.recipe = crate::effect::RING_SPRITE;
-                    p.orientation = SpriteOrientation::World;
-                    p.position[2] += (COLUMN_TICKS - tick) as f32 * 6.;
-                    p.size = [150.; 2];
-                    p.rgba[3] = (135 + 6 * tick) as u8;
-                    out.push(p);
-                    if tick + 1 == COLUMN_TICKS {
-                        out.push_refraction(RefractionPulse {
-                            rotation: [0., 0., 90.],
-                            size: 30.,
-                            growth: 20.,
-                            alpha: 192.,
-                            ..RefractionPulse::ripple(
-                                [center[0], center[1], center[2] + 4.],
-                                born,
-                                41,
-                            )
-                        });
-                    }
-                    *phase = COLUMN;
-                } else if tick <= COLUMN_TICKS + SHAKE_TICKS {
-                    *phase = if tick == COLUMN_TICKS + SHAKE_TICKS {
-                        DONE
-                    } else {
-                        SHAKE
-                    };
-                }
-            }
+            Explosion(e) => once(phase, || e.emit(visit, actor)),
+            Bloom(b) => once(phase, || b.emit(visit, actor)),
+            Crown(c) => once(phase, || rays::crown(visit, c.palette, c.radius, c.spread)),
+            Convergence(c) => once(phase, || c.emit(visit)),
         }
         self.age = self.age.saturating_add(1);
         Ok(())
+    }
+}
+
+fn once(phase: &mut u8, emit: impl FnOnce()) {
+    if *phase == 0 {
+        emit();
+        *phase = 1;
     }
 }
 
@@ -714,22 +412,7 @@ impl GameWorld {
         for birth in output.items {
             match birth {
                 Birth::Sprite(mut p, tint) => {
-                    match &p.controller {
-                        Some(BillboardController::Stretch(growth)) => {
-                            for (size, growth) in p.size.iter_mut().zip(growth) {
-                                *size += *growth;
-                            }
-                            p.step();
-                        }
-                        Some(BillboardController::Orbit(orbit)) => p.position = orbit.position(0),
-                        Some(BillboardController::CameraOffset {
-                            center, distance, ..
-                        }) => {
-                            p.position =
-                                std::array::from_fn(|i| center[i] - direction[i] * distance);
-                        }
-                        _ => {}
-                    }
+                    p.place(0, direction);
                     let slots = slots.get_or_insert_with(|| self.effect_slots(|_| self.tick));
                     let id = self.emit_billboard_in(p, slots)?;
                     for (channel, color) in self.billboards.get_mut(&id).unwrap().rgba[..3]
@@ -763,15 +446,19 @@ impl GameWorld {
                     }
                     (
                         Release::Toward(_, target),
-                        Some(BillboardController::Drift { speed, .. }),
+                        Some(BillboardController::Drift {
+                            speed,
+                            motion: scatter::Drift::Horizontal | scatter::Drift::Spatial,
+                            ..
+                        }),
                     ) => {
                         if *speed <= 0. {
                             return Err("light convergence needs positive speed".into());
                         }
                         let delta = std::array::from_fn(|i| target[i] - p.position[i]);
-                        p.velocity = normalized(delta).map(|v| v * *speed);
-                        let lifetime =
-                            (delta.iter().map(|v| v * v).sum::<f32>().sqrt() / *speed) as u32 + 1;
+                        let (velocity, ticks) = travel(delta, *speed);
+                        p.velocity = velocity;
+                        let lifetime = ticks + 1;
                         p.rgba[3] = p.alpha(self.tick).clamp(0., 255.) as u8;
                         p.born = self.tick;
                         p.lifetime = lifetime;
@@ -868,80 +555,6 @@ fn arrival_flash(
     flash
 }
 
-fn travel_burst(
-    center: [f32; 3],
-    born: u32,
-    color: u16,
-    size: f32,
-    random: &mut u32,
-    out: &mut Births,
-) {
-    const PARTICLES: usize = 20;
-    for _ in 0..PARTICLES {
-        let direction = std::array::from_fn(|_| 50. - (crate::world::random(random) % 100) as f32);
-        let mut p = particle(center, born, color, 61);
-        p.velocity = normalized(direction).map(|v| v * 3.);
-        p.size = [size; 2];
-        p.rgba[3] = 200;
-        out.push(p);
-    }
-}
-
-fn inward_release(
-    center: [f32; 3],
-    born: u32,
-    color: i32,
-    owner: i32,
-    alpha_blend: bool,
-    random: &mut u32,
-    output: &mut Births,
-) {
-    const SPARKS: usize = 250;
-    const LIFETIME: u32 = 121;
-    const SPARK_SIZE: f32 = 50.;
-    const SPEED: f32 = 10.;
-    const SPRITES: [u16; 3] = [
-        crate::effect::ORB_SPRITE,
-        crate::effect::SEAL_SPARK_SPRITE,
-        crate::effect::TRAIL_GLOW_SPRITE,
-    ];
-    output.push_refraction(RefractionPulse {
-        owner: Some(owner),
-        orientation: SpriteOrientation::Camera,
-        growth: 25.,
-        ..RefractionPulse::ripple(center, born, LIFETIME)
-    });
-    let mut glow = particle(
-        center,
-        born,
-        if color < 105 { color as u16 } else { 33 },
-        LIFETIME,
-    );
-    glow.owner = Some(owner);
-    glow.blend = alpha_blend.then_some(crate::effect::Blend::Alpha);
-    glow.size_delta = 15.;
-    output.push(glow);
-    for _ in 0..SPARKS {
-        let recipe = SPRITES[crate::world::random(random) as usize % SPRITES.len()];
-        let mut spark = particle(center, born, palette(color, random), LIFETIME);
-        spark.owner = Some(owner);
-        spark.field_fog = false;
-        spark.blend = alpha_blend.then_some(crate::effect::Blend::Alpha);
-        spark.recipe = recipe;
-        spark.angular_velocity[2] = if crate::world::random(random).is_multiple_of(2) {
-            -3.
-        } else {
-            3.
-        };
-        let mut direction = [1.; 3];
-        for axis in [[1., 0., 0.], [0., 1., 0.], [0., 0., 1.]] {
-            direction = rotated(direction, axis, (crate::world::random(random) % 360) as f32);
-        }
-        spark.velocity = normalized(direction).map(|v| v * SPEED);
-        spark.size = [SPARK_SIZE; 2];
-        output.push(spark);
-    }
-}
 pub(crate) fn palette(color: i32, random: &mut u32) -> u16 {
     const RANDOM_PALETTES: [u16; 7] = [101, 85, 73, 89, 77, 97, 93];
     if color < 105 {
@@ -951,6 +564,28 @@ pub(crate) fn palette(color: i32, random: &mut u32) -> u16 {
             + (color - 105) as u16
     }
 }
+fn travel(delta: [f32; 3], speed: f32) -> ([f32; 3], u32) {
+    let distance = crate::effect::emission::length(delta);
+    (
+        normalized(delta).map(|v| v * speed),
+        (distance / speed) as u32,
+    )
+}
+fn random_rotation(mut direction: [f32; 3], rng: &mut u32) -> [f32; 3] {
+    for axis in [[1., 0., 0.], [0., 1., 0.], [0., 0., 1.]] {
+        direction = rotated(direction, axis, (crate::world::random(rng) % 360) as f32);
+    }
+    direction
+}
+
+pub(crate) fn signed(rng: &mut u32, magnitude: f32) -> f32 {
+    if crate::world::random(rng).is_multiple_of(2) {
+        -magnitude
+    } else {
+        magnitude
+    }
+}
+
 fn rotated(v: [f32; 3], axis: [f32; 3], degrees: f32) -> [f32; 3] {
     let (sin, cos) = degrees.to_radians().sin_cos();
     let cross = [

@@ -1,16 +1,19 @@
 //! Choice input owns confirm/cancel edges and repeats on gameplay updates.
-use crate::dialogue::DialoguePlayer;
-use anyhow::{Result, ensure};
+use crate::{
+    dialogue::Players,
+    field::{FieldInput, play_sound, stick_axis},
+};
+use anyhow::{Context, Result, ensure};
 use resonance_content::field_audio::ServiceCue;
 use resonance_events::{
     AudioCommand, GameWorld,
-    dialogue::{Choice, ChoiceExit, Selection},
+    dialogue::{Choice, ChoiceConfirmation, ChoiceExit, Selection},
+    input::Button,
 };
 
-#[derive(PartialEq, Eq)]
 pub(crate) enum Owner {
-    Field,
-    Skit,
+    Field(FieldInput),
+    Skit(crate::skit::Input),
 }
 
 pub(crate) fn pending_slot(world: &GameWorld) -> Option<u8> {
@@ -45,12 +48,35 @@ impl ChoicePlayer {
         owner: Owner,
         world: &mut GameWorld,
         slot: u8,
-        player: &mut DialoguePlayer,
-        input: ChoiceInput,
+        players: &mut Players,
     ) -> Result<()> {
         let choice = world.choices.get_mut(&slot).unwrap();
-        let final_page = player.page + 1 == player.pages.len();
-        if owner == Owner::Field && final_page {
+        let field = matches!(owner, Owner::Field(_));
+        let (input, message) = match owner {
+            Owner::Field(buttons) => {
+                let shoulder = choice.confirmation == ChoiceConfirmation::AcceptOrShoulder
+                    && (buttons.pressed(Button::PreviousPage) || buttons.pressed(Button::NextPage));
+                let input = ChoiceInput {
+                    horizontal: stick_axis(buttons.direction[0]),
+                    direction: -stick_axis(buttons.direction[1]),
+                    confirm: buttons.pressed(Button::Accept) || shoulder,
+                    cancel: buttons.pressed(Button::Cancel),
+                };
+                (input, "choice dialogue player is missing")
+            }
+            Owner::Skit(buttons) => (
+                ChoiceInput {
+                    direction: buttons.direction,
+                    confirm: buttons.confirm,
+                    cancel: buttons.cancel,
+                    horizontal: 0,
+                },
+                "skit choice has no dialogue",
+            ),
+        };
+        let player = players.get_mut(&slot).context(message)?;
+        let final_page = player.last_page();
+        if field && final_page {
             let page = player.current();
             match &choice.selection {
                 Selection::Lines(lines) => {
@@ -68,34 +94,24 @@ impl ChoicePlayer {
                 ),
             }
         }
-        let ready = (owner == Owner::Skit || final_page)
-            && player.accepts_input()
-            && player.fully_revealed();
+        let ready = (!field || final_page) && player.accepts_input() && player.fully_revealed();
         let (reason, moved) = self.step(choice, input, ready);
-        if owner == Owner::Field
-            && let Selection::Number(number) = &choice.selection
-        {
+        if field && let Selection::Number(number) = &choice.selection {
             player.pages[player.page].set_number(number.value)?;
         }
         let audio = &mut world.audio_commands;
         if moved {
-            crate::field::play_sound(audio, ServiceCue::Navigate as i16);
+            play_sound(audio, ServiceCue::Navigate as i16);
         }
         if let Some(reason) = reason {
             choice.finish(reason).map_err(anyhow::Error::msg)?;
             player.close();
-            if owner == Owner::Field {
-                world.voice = None;
-            }
             audio.push(AudioCommand::StopVoice);
-            if owner == Owner::Field {
+            if field {
+                world.voice = None;
                 match reason {
-                    ChoiceExit::Confirm => {
-                        crate::field::play_sound(audio, ServiceCue::Confirm as i16)
-                    }
-                    ChoiceExit::Cancel => {
-                        crate::field::play_sound(audio, ServiceCue::Cancel as i16)
-                    }
+                    ChoiceExit::Confirm => play_sound(audio, ServiceCue::Confirm as i16),
+                    ChoiceExit::Cancel => play_sound(audio, ServiceCue::Cancel as i16),
                     ChoiceExit::Timeout => {}
                 }
             }
@@ -121,19 +137,17 @@ impl ChoicePlayer {
             return (None, false);
         }
         let direction = [input.horizontal.clamp(-1, 1), input.direction.clamp(-1, 1)];
-        let repeat = direction != [0, 0]
-            && if direction != self.direction {
-                self.held_ticks = 0;
-                true
+        if direction != self.direction {
+            self.held_ticks = 0;
+            self.direction = direction;
+        } else if direction != [0, 0] {
+            self.held_ticks = if self.held_ticks >= 24 {
+                20
             } else {
-                self.held_ticks = if self.held_ticks >= 24 {
-                    20
-                } else {
-                    self.held_ticks + 1
-                };
-                self.held_ticks == 20
+                self.held_ticks + 1
             };
-        self.direction = direction;
+        }
+        let repeat = direction != [0, 0] && matches!(self.held_ticks, 0 | 20);
         let old = choice.selection.value();
         let mut moved = false;
         if repeat {

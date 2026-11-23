@@ -42,11 +42,7 @@ impl External {
         view: ServiceView<'_>,
         ui: UiState,
     ) -> Result<Self> {
-        let catalog = match &resources.scripts {
-            Some(catalog) => catalog.clone(),
-            None => Arc::new(Catalog::prepare(&resources.files)?),
-        };
-        Self::prepare(catalog, key, ui, Some(view), |menu| {
+        Self::prepare(resources.menu_catalog()?, key, ui, Some(view), |menu| {
             menu.resources = Some(resources.clone());
         })
     }

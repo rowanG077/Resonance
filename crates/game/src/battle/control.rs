@@ -1,7 +1,10 @@
 //! Bind prepared normal attacks and player movement before battle entry.
 use super::model::MotionRole;
 use anyhow::{Result, ensure};
-use resonance_battle::{ControlDefinition, ControlMotions};
+use resonance_battle::{
+    ArteFamily, ControlDefinition, ControlMotions, PreparedTechnique, TechniqueCapabilities,
+    TechniqueId, TechniqueTarget,
+};
 use resonance_content::{battle_profile::ProfileBody, characters::Key as CharacterKey};
 
 /// Bind player locomotion, using the walk clip when a rig has no separate run clip.
@@ -35,7 +38,7 @@ pub fn techniques(
     character: &CharacterKey,
     guard: Option<&resonance_content::arte::document::Key>,
     actions: &std::collections::BTreeMap<u16, resonance_battle::ActionKey>,
-) -> Result<Vec<resonance_battle::PreparedTechnique>> {
+) -> Result<Vec<PreparedTechnique>> {
     let entries = catalogue.entries();
     let mut techniques = Vec::with_capacity(actions.len());
     for key in catalogue.battle_candidates(character)? {
@@ -44,51 +47,43 @@ pub fn techniques(
             continue;
         };
         let descriptor = catalogue.definition(key)?;
+        let mut capabilities = descriptor.capabilities;
         ensure!(
-            descriptor.capabilities.target != resonance_battle::TechniqueTarget::Unavailable,
+            capabilities.target != TechniqueTarget::Unavailable,
             "technique target is unavailable"
         );
-        if guard == Some(key) {
-            techniques.push(resonance_battle::PreparedTechnique {
-                action,
-                catalogue: resonance_battle::TechniqueId(id),
-                player_range: [0.; 2],
-                ai_range: [0.; 2],
-                capabilities: resonance_battle::TechniqueCapabilities {
-                    family: Some(resonance_battle::ArteFamily::Arcane),
-                    target: resonance_battle::TechniqueTarget::SelfTarget,
-                    requires_overlimit: descriptor.capabilities.requires_overlimit,
-                    hp_below_percent: descriptor.capabilities.hp_below_percent,
-                    ..Default::default()
-                },
-                element: descriptor.element,
-            });
-            continue;
-        }
-        let maximum = descriptor.action_range;
-        ensure!(
-            maximum.is_finite() && maximum > 0.,
-            "invalid technique range"
-        );
-        let capabilities = descriptor.capabilities;
-        let ai_minimum = if capabilities.uses_weapon_reach {
-            0.
-        } else if maximum < 1000. {
-            (maximum - 100.).max(0.)
+        let (maximum, ai_range) = if guard == Some(key) {
+            capabilities = TechniqueCapabilities {
+                family: Some(ArteFamily::Arcane),
+                target: TechniqueTarget::SelfTarget,
+                requires_overlimit: capabilities.requires_overlimit,
+                hp_below_percent: capabilities.hp_below_percent,
+                ..Default::default()
+            };
+            (0., [0.; 2])
         } else {
-            500.
+            let maximum = descriptor.action_range;
+            ensure!(
+                maximum.is_finite() && maximum > 0.,
+                "invalid technique range"
+            );
+            let ai = match capabilities {
+                TechniqueCapabilities {
+                    spell: false,
+                    target: TechniqueTarget::SelfTarget,
+                    ..
+                } => [0., f32::MAX],
+                _ if capabilities.uses_weapon_reach => [0., maximum],
+                _ if maximum < 1000. => [(maximum - 100.).max(0.), maximum],
+                _ => [500., maximum],
+            };
+            (maximum, ai)
         };
-        techniques.push(resonance_battle::PreparedTechnique {
+        techniques.push(PreparedTechnique {
             action,
-            catalogue: resonance_battle::TechniqueId(id),
+            catalogue: TechniqueId(id),
             player_range: [0., maximum],
-            ai_range: if !capabilities.spell
-                && capabilities.target == resonance_battle::TechniqueTarget::SelfTarget
-            {
-                [0., f32::MAX]
-            } else {
-                [ai_minimum, maximum]
-            },
+            ai_range,
             capabilities,
             element: descriptor.element,
         });

@@ -33,10 +33,9 @@ impl Battle {
     }
 
     pub(crate) fn remember_idle_home(&mut self, index: usize) {
-        if self.actors[index].side == Side::Party
-            && self.actors[index].control_slot == crate::ControllerPort::One
-        {
-            self.actors[index].movement.steering.home = self.actors[index].position;
+        let actor = &mut self.actors[index];
+        if actor.side == Side::Party && actor.control_slot == crate::ControllerPort::One {
+            actor.movement.steering.home = actor.position;
         }
     }
 
@@ -50,58 +49,46 @@ impl Battle {
         // Idle companions keep their current spot when the formation point is
         // inside the allowed radius. Post-action return uses formation_home directly.
         let requested = self.requested_formation_home(owner)?;
-        let limits = self
-            .companion_policy(owner)
-            .map(|policy| policy.positioning);
-        if limits.is_some_and(|row| planar_length(requested) <= row.formation_radius) {
-            self.actors[owner.index()].movement.steering.home = actor.position;
-            return Ok(false);
-        }
-        let home = self.formation_home(owner)?;
-        if let Some(limits) = limits
-            && self.actors.iter().enumerate().any(|(index, other)| {
-                index != owner.index()
-                    && other.available()
-                    && self.activity(ActorId(index as u8)) != crate::Activity::Approaching
-                    && planar_length([home[0] - other.position[0], 0., home[2] - other.position[2]])
-                        < limits.formation_occupancy_unit
-                            * (f32::from(other.movement.steering.positioning_radius) + 1.)
-            })
+        let limits = self.companion_policy(owner).map(|p| p.positioning);
+        let home = self.clamped_home(owner, requested);
+        if let Some(row) = limits
+            && (planar_length(requested) <= row.formation_radius
+                || self.actor_ids().any(|id| {
+                    let other = &self.actors[id.index()];
+                    let cells = other.movement.steering.positioning_radius;
+                    id != owner
+                        && other.available()
+                        && self.activity(id) != crate::Activity::Approaching
+                        && planar_gap(home, other.position)
+                            < row.formation_occupancy_unit * (f32::from(cells) + 1.)
+                }))
         {
-            self.actors[owner.index()].movement.steering.home = self.actors[owner.index()].position;
+            self.actors[owner.index()].movement.steering.home = actor.position;
             return Ok(false);
         }
         let destination = self.steer_to(owner, home, None)?;
         let arrival = limits.map_or(ARRIVAL_DISTANCE, |row| row.idle_arrival_distance);
         let actor = &mut self.actors[owner.index()];
         actor.movement.steering.home = home;
-        if planar_length([home[0] - actor.position[0], 0., home[2] - actor.position[2]]) <= arrival
-        {
+        if planar_gap(home, actor.position) <= arrival {
             return Ok(false);
         }
         actor.movement.direction =
-            distance::planar_direction(destination, actor.position, actor.movement.direction);
+            planar_direction(destination, actor.position, actor.movement.direction);
         Ok(true)
     }
 
     pub(crate) fn formation_home(&self, owner: ActorId) -> Result<[f32; 3]> {
-        let actor = self.actor(owner)?;
-        let home = self.requested_formation_home(owner)?;
-        let position = match self
-            .companion_policy(owner)
-            .map(|policy| policy.positioning)
-        {
-            Some(row) => {
-                let mut point = [home[0], 0., home[2]];
-                let length = planar_length(point);
-                if length > row.formation_radius {
-                    point = point.map(|value| value * row.formation_radius / length);
-                }
-                Some(point)
-            }
-            None => recovery_position::select(&self.actors, owner, home),
-        };
-        Ok(position.unwrap_or(actor.position))
+        Ok(self.clamped_home(owner, self.requested_formation_home(owner)?))
+    }
+
+    fn clamped_home(&self, owner: ActorId, home: [f32; 3]) -> [f32; 3] {
+        if let Some(policy) = self.companion_policy(owner) {
+            clamp_arena(home, policy.positioning.formation_radius)
+        } else {
+            recovery_position::select(&self.actors, owner, home)
+                .unwrap_or(self.actors[owner.index()].position)
+        }
     }
 
     fn requested_formation_home(&self, owner: ActorId) -> Result<[f32; 3]> {

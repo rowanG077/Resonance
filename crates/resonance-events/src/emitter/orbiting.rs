@@ -1,5 +1,5 @@
 //! Orbiting particles retain their destination and can be released together.
-use super::{Births, normalized, palette, particle, rotated};
+use super::{normalized, palette, rotated};
 use crate::{
     Actor,
     effect::{BillboardController, Fade, SEAL_SPARK_SPRITE, STAR_SPRITE},
@@ -33,10 +33,10 @@ impl Guided {
         });
         if self.released && ready {
             let delta = std::array::from_fn(|i| self.target[i] - position[i]);
-            let distance = delta.iter().map(|v| v * v).sum::<f32>().sqrt();
-            let lifetime = (distance / self.speed) as u32 + if self.gate.is_some() { 6 } else { 0 };
+            let (velocity, ticks) = super::travel(delta, self.speed);
+            let lifetime = ticks + if self.gate.is_some() { 6 } else { 0 };
             self.travelling = true;
-            return Some((normalized(delta).map(|v| v * self.speed), lifetime));
+            return Some((velocity, lifetime));
         }
         let mut radial = std::array::from_fn(|i| position[i] - self.center[i]);
         if let Some((radius, limit, vertical)) = &mut self.expansion {
@@ -57,37 +57,33 @@ impl Guided {
     }
 }
 
-#[derive(Debug, Clone, Default)]
-pub(super) struct Orbiting {
-    pub expanding: bool,
-    pub radius: f32,
-    pub count: u32,
-    pub size: f32,
-    pub variation: u32,
-    pub direction_target: [f32; 3],
-    pub target: [f32; 3],
+parameters! {
+    Orbiting {
+        0 => radius: f32,
+        1 => count: u32 => COUNT,
+        2 => size: f32,
+        3 => variation: u32 => NONNEGATIVE,
+        [4, 5, 6] => direction_target: [f32; 3],
+        [7, 8, 9] => target: [f32; 3],
+    }
+    state {
+        expanding: bool,
+    }
 }
 impl Orbiting {
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "Keep independent timing and mutable emission state explicit at the call site"
-    )]
     pub fn emit(
         &mut self,
-        (owner, center): (i32, [f32; 3]),
+        visit: super::Visit<'_>,
         actor: &Actor,
         phase: &mut u8,
-        born: u32,
-        clock: u32,
-        rng: &mut u32,
-        out: &mut Births,
     ) -> Result<(), String> {
-        random(rng);
+        let super::Visit { src, rng, out } = visit;
+        let center = src.center;
         if *phase == 2 {
-            out.release = Some(super::Release::Guided(owner));
+            out.release = Some(super::Release::Guided(src.owner));
             *phase = 3;
         }
-        if *phase != 0 || self.expanding && clock.is_multiple_of(2) {
+        if *phase != 0 || self.expanding && src.clock.is_multiple_of(2) {
             return Ok(());
         }
         let count = if self.expanding {
@@ -97,8 +93,8 @@ impl Orbiting {
         };
         for _ in 0..count {
             let star = !random(rng).is_multiple_of(2);
-            let mut p = particle(center, born, palette(108, rng), u32::MAX);
-            p.owner = Some(owner);
+            let mut p = src.particle(palette(108, rng), u32::MAX);
+            p.owner = Some(src.owner);
             p.recipe = if star { STAR_SPRITE } else { SEAL_SPARK_SPRITE };
             p.size = [self.size + super::stream::spread(rng, self.variation) as f32; 2];
             p.rgba[3] = 150;
@@ -106,11 +102,7 @@ impl Orbiting {
             if star {
                 p.rotation[2] = 45.;
             }
-            p.angular_velocity[2] = if random(rng).is_multiple_of(2) {
-                -2.
-            } else {
-                2.
-            };
+            p.angular_velocity[2] = super::signed(rng, 2.);
             let (expansion, gate, speed) = if self.expanding {
                 let direction = normalized(std::array::from_fn(|i| {
                     self.direction_target[i] - center[i]

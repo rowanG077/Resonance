@@ -3,7 +3,7 @@
 use super::{ActionDefinition, PreparedAttack, Technique};
 use crate::battle::encounter::resources::Resources;
 use anyhow::Result;
-use resonance_battle::{AttackEntry, EntryCondition, ModelDefinition};
+use resonance_battle::{AttackEntry, EntryCondition};
 use resonance_content::action::TechniqueTrack as Attack;
 use std::sync::Arc;
 
@@ -24,30 +24,28 @@ impl Technique<'_> {
     pub(in crate::battle) fn prepare(
         self,
         resources: &mut Resources<'_>,
-        model: Option<&ModelDefinition>,
         mut track: Attack,
         tp_cost: u16,
-    ) -> Result<ActionDefinition> {
-        let attack = if let Some(choice) = track.lucky_alternate.take() {
+    ) -> Result<PreparedAttack> {
+        if let Some(choice) = track.lucky_alternate.take() {
             let variants = [
-                self.prepare_authored_attack(resources, model, &mut track)?,
-                self.prepare_authored_attack(resources, model, &mut self.alternate()?)?,
+                self.prepare_authored_attack(resources, &mut track)?,
+                self.prepare_authored_attack(resources, &mut self.alternate()?)?,
             ];
             let condition = EntryCondition::Lucky {
                 minimum_uses: choice.minimum_uses,
                 luck_divisor: choice.luck_divisor,
             };
-            entry_choice(variants, tp_cost, condition)
+            Ok(entry_choice(variants, tp_cost, condition))
         } else if let Some(steal) = track.steal.take() {
-            self.prepare_steal(resources, model, tp_cost, track, steal)?
+            self.prepare_steal(resources, tp_cost, track, steal)
         } else if let Some(mut landing) = track.landing.take() {
             if let Some(&slot) = self.motions.get(&landing.pose.clip) {
                 landing.pose.clip = slot;
             }
-            self.prepare_landing(resources, model, tp_cost, track, landing)?
+            self.prepare_landing(resources, tp_cost, track, landing)
         } else {
-            self.prepare_authored_attack(resources, model, &mut track)?
-        };
-        Ok(ActionDefinition::attack(attack, tp_cost))
+            self.prepare_authored_attack(resources, &mut track)
+        }
     }
 }

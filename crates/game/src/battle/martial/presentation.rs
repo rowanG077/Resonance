@@ -7,7 +7,7 @@ use resonance_content::battle_martial::Presentation;
 impl Resources<'_> {
     pub(in crate::battle) fn skill_presentation(
         &mut self,
-        owner: Option<&resonance_content::characters::Key>,
+        owner: Option<super::Performer<'_>>,
         skill: Option<u16>,
         model: Option<&ModelDefinition>,
         event: Presentation,
@@ -29,21 +29,9 @@ impl Resources<'_> {
                     let model = model.context("skill presentation requires an actor model")?;
                     let bone = model
                         .skeleton
-                        .bones
-                        .iter()
-                        .position(|bone| bone.name == name)
+                        .bone(&name)
                         .with_context(|| format!("authored effect is missing bone {name}"))?;
-                    AttackEvent::EffectAt {
-                        appearance,
-                        origin: AttackOrigin::Bone(resonance_battle::MeleeAnchor {
-                            group: None,
-                            resource: model.resource,
-                            bone: bone.try_into()?,
-                        }),
-                        heading: None,
-                        scale: Some(1.),
-                        follow: false,
-                    }
+                    crate::battle::model::bone_effect(model, bone, appearance, Some(1.))
                 } else {
                     AttackEvent::InitializedActionEffect {
                         appearance,
@@ -67,15 +55,10 @@ impl Resources<'_> {
                 hold_ticks,
             } => {
                 let skill = skill.context("cut-in requires an arte")?;
-                let image = match owner {
-                    Some(owner) => self
-                        .costumes
-                        .get(owner)
-                        .and_then(|costume| costume_images.get(*costume))
-                        .copied()
-                        .unwrap_or(image),
-                    _ => image,
-                };
+                let image = owner
+                    .and_then(|owner| costume_images.get(owner.costume))
+                    .copied()
+                    .unwrap_or(image);
                 ensure!(
                     self.arte_scenes
                         .get(&resonance_battle::ArteScene::Skill(skill))
@@ -93,13 +76,10 @@ impl Resources<'_> {
                 }
             }
             Presentation::EquipSkillWeapon => AttackEvent::TemporaryWeapons(
-                self.skill_weapons
-                    .get(&(
-                        owner
-                            .context("skill weapon requires a party owner")?
-                            .clone(),
-                        skill.context("skill weapon requires an arte")?,
-                    ))
+                owner
+                    .context("skill weapon requires a party owner")?
+                    .skills
+                    .get(&skill.context("skill weapon requires an arte")?)
                     .context("authored presentation has no stored skill weapon")?
                     .clone(),
             ),

@@ -91,16 +91,17 @@ pub struct Input {
 
 crate::field::scene_state! {
 pub struct Playback {
-    pub key: resonance_content::skit::document::Key => clone,
-    pub title: String => clone,
-    pub events: EventRuntime => fork,
-    pub skippable: bool => copy,
-    pub dialogue: BTreeMap<u8, crate::dialogue::DialoguePlayer> => players,
+    pub key: resonance_content::skit::document::Key = prepared.key.clone() => clone,
+    pub title: String = prepared.title.clone() => clone,
+    pub events: EventRuntime = events => fork,
+    pub skippable: bool = skippable && prepared.allow_skip => copy,
+    pub dialogue: crate::dialogue::Players = BTreeMap::new() => players,
     choices: crate::choice::ChoicePlayer => clone,
-    preview: bool => copy,
-    completion: Option<Operation> => operation,
+    preview: bool = preview => copy,
+    completion: Option<Operation> = completion => operation,
     finished: bool => copy,
 }
+fn begin(prepared: &Prepared, events: EventRuntime, skippable: bool, preview: bool, completion: Option<Operation>)
 }
 impl Playback {
     pub fn start_pending(prepared: &Prepared, parent: &mut EventRuntime) -> Result<Self> {
@@ -170,17 +171,9 @@ impl Playback {
             .world
             .audio_commands
             .append(&mut events.world.audio_commands);
-        Ok(Self {
-            key: prepared.key.clone(),
-            title: prepared.title.clone(),
-            events,
-            dialogue: BTreeMap::new(),
-            choices: Default::default(),
-            skippable: skippable && prepared.allow_skip,
-            preview,
-            completion,
-            finished: false,
-        })
+        Ok(Self::begin(
+            prepared, events, skippable, preview, completion,
+        ))
     }
     /// Returns true when the owner can retire this scene. Repeated completion is inert.
     pub fn step(&mut self, parent: &mut EventRuntime, input: Input) -> Result<bool> {
@@ -205,21 +198,11 @@ impl Playback {
             input.accelerate || input.confirm && choice_slot.is_some(),
         )?;
         if let Some(slot) = choice_slot {
-            let player = self
-                .dialogue
-                .get_mut(&slot)
-                .context("skit choice has no dialogue")?;
             self.choices.step_dialogue(
-                crate::choice::Owner::Skit,
+                crate::choice::Owner::Skit(input),
                 &mut self.events.world,
                 slot,
-                player,
-                crate::choice::ChoiceInput {
-                    horizontal: 0,
-                    direction: input.direction,
-                    confirm: input.confirm,
-                    cancel: input.cancel,
-                },
+                &mut self.dialogue,
             )?;
         }
         parent

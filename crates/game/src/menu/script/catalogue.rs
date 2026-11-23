@@ -17,7 +17,7 @@ enum Record<'a> {
     Figurine(&'a Figurine),
 }
 
-fn entry(h: &mut impl read::Read, row: i32) -> Result<(&PreviewId, Record<'_>), String> {
+fn entry(h: &mut impl read::Read, row: i32) -> Reply<(&PreviewId, Record<'_>)> {
     let page = h.menu()?.page();
     let (menu, cache) = h.cached(page)?;
     let ids = match page {
@@ -112,7 +112,7 @@ menu_reads! {
             return Err("not a monster record".into());
         };
         let elements = if weakness { &record.weaknesses } else { &record.resistances };
-        scalar(*elements.get(index).ok_or("invalid element index")? as i32)
+        *elements.get(index).ok_or("invalid element index")? as i32
     };
 }
 
@@ -122,17 +122,16 @@ menu_api! {
         Ok(h.input.preview_direction.result())
     };
     catalogue::preview(row, yaw: F32, distance: F32, animation_tick, opacity, page_fade) => |h| {
-        if h.pass == Pass::Update || h.frame.preview.is_some() {
-            return Err("select at most one catalogue model during layout".into());
-        }
+        reject!(
+            h.pass == Pass::Update || h.frame.preview.is_some(),
+            "select at most one catalogue model during layout"
+        );
         let (id, record) = entry(h, row)?;
         let model = match record {
             Record::Monster(_, monster, _) => &monster.preview,
             Record::Figurine(figurine) => &figurine.preview,
         };
-        if !yaw.is_finite() || !distance.is_finite() || distance <= 0. {
-            return Err("invalid catalogue camera".into());
-        }
+        reject!(!yaw.is_finite() || !distance.is_finite() || distance <= 0., "invalid catalogue camera");
         h.frame.preview = Some(Preview {
             id: id.clone(),
             model: model.clone(),
@@ -146,7 +145,6 @@ menu_api! {
                 .try_into()
                 .map_err(|_| "invalid catalogue page fade")?,
         });
-        Ok(DONE)
     };
 }
 

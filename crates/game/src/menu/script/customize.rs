@@ -3,34 +3,21 @@
 //! each edit, including the display host's timed rollback.
 use super::*;
 use crate::menu::customize::Customize;
+use crate::menu::input_capture::Capture;
 use resonance_content::menu_data::{
     ANTI_ALIASING_OPTION, AUDIO_LANGUAGE_OPTION, CustomizeSettings, DisplayMode,
     GRAPHICS_BACKEND_OPTION, RESOLUTION_OPTION, TEXT_LANGUAGE_OPTION,
 };
-use resonance_content::{input::StandardAction, options};
+use resonance_content::{
+    input::{Keymap, StandardAction},
+    options,
+};
 use symphonia_script::stdlib::TextStore;
 
-menu_enum!(
-    FINISH,
-    "game::customize::Finish",
-    Finish {
-        KeepDisplay,
-        RevertDisplay,
-        RestoreArtes,
-        ForgetAndCommit,
-        Commit,
-    }
-);
-menu_enum!(
-    BINDING,
-    "game::customize::Binding",
-    Binding {
-        Record,
-        Clear,
-        Reset,
-        Dismiss
-    }
-);
+menu_enum! { FINISH = customize::Finish as Finish {
+    KeepDisplay, RevertDisplay, RestoreArtes, ForgetAndCommit, Commit,
+} }
+menu_enum! { BINDING = customize::Binding as Binding { Record, Clear, Reset, Dismiss } }
 
 // Name each switch once for both directions of the settings transfer.
 macro_rules! switches {
@@ -51,10 +38,29 @@ switches! {
     learn_elemental_artes, learn_both_arte_paths,
 }
 
+const VOLUMES: Type = array(&I32, 5);
 const COLOR: Type = array(&I32, 4);
 const PALETTE: Type = array(&COLOR, options::COLOR_GROUPS.len());
-menu_record! {
-    SETTINGS = customize::Settings;
+// Both the script value and the replacement editor walk the same schema.
+// Compound values stay borrowed and are checked before the draft is replaced.
+macro_rules! settings_io {
+    (fn settings($s:ident: &Customize) $setup:tt -> {
+        $($name:ident $(: $ty:tt)? = $value:expr),+ $(,)?
+    } fn apply($editor:ident) $edit:block) => {
+        menu_record! {
+            SETTINGS = customize::Settings;
+            fn settings($s: &Customize) $setup -> { $($name $(: $ty)? = $value,)+ }
+        }
+        fn apply($editor: &mut Customize, words: &[i32]) -> Reply<()> {
+            let rest = &mut &words[..];
+            $(let $name = menu_calls!(@take rest [] $($ty)?);)+
+            debug_assert!(rest.is_empty());
+            $edit
+        }
+    };
+}
+
+settings_io! {
     fn settings(s: &Customize) {
         let d = &s.draft;
         let [text, audio] = s.languages();
@@ -69,8 +75,61 @@ menu_record! {
         audio_language = language(audio, &d.audio_language),
         width = d.resolution[0] as i32, height = d.resolution[1] as i32,
         anti_aliasing = d.anti_aliasing as i32, graphics_backend = d.graphics_backend as i32,
-        stereo: Bool = d.stereo, volumes: [I32; 5] = d.volumes.channels(),
-        colors: PALETTE = d.colors.groups(), switches: SWITCHES = switches(d),
+        stereo: Bool = d.stereo, volumes: [VOLUMES] = d.volumes.channels(),
+        colors: [PALETTE] = d.colors.groups(), switches: [SWITCHES] = switches(d),
+    }
+
+    // Validate the whole replacement before changing either the draft or its preview.
+    // Preserve hidden languages, unavailable backends and session overrides on unrelated edits.
+    fn apply(s) {
+        let byte = |v| u8::try_from(v).map_err(|_| "invalid settings value");
+        let previous = s.display_state();
+        let mut next = s.draft.clone();
+        next.message_speed = byte(message_speed)?;
+        next.battle_rank = byte(battle_rank)?;
+        next.window = byte(window)?;
+        next.background = byte(background)?;
+        next.stereo = stereo;
+        for (i, &v) in volumes.iter().enumerate() {
+            *next.volumes.channel_mut(i) = byte(v)?;
+        }
+        for (i, &v) in colors.iter().enumerate() {
+            next.colors.group_mut(i / 4)[i % 4] = byte(v)?;
+        }
+        set_switches(&mut next, switches);
+        let [texts, voices] = s.languages();
+        for (choices, index, id) in [
+            (texts, text_language, &mut next.text_language),
+            (voices, audio_language, &mut next.audio_language),
+        ] {
+            if index != -1 {
+                let language = choices.get(index as usize).ok_or("invalid language")?;
+                reject!(choices.len() == 1 && *id != language.id, "unavailable language selector");
+                id.clone_from(&language.id);
+            }
+        }
+        if anti_aliasing != next.anti_aliasing as i32 {
+            next.anti_aliasing = *s.anti_aliasing_choices().iter()
+                .find(|v| **v as i32 == anti_aliasing).ok_or("invalid AA")?;
+        }
+        if graphics_backend != next.graphics_backend as i32 {
+            next.graphics_backend = *s.backend_choices().iter()
+                .find(|v| **v as i32 == graphics_backend).ok_or("invalid backend")?;
+        }
+        let resolution = [width as u32, height as u32];
+        reject!(resolution != next.resolution && !s.resolution_choices().contains(&resolution),
+            "unavailable resolution");
+        next.resolution = resolution;
+        let change_mode = display_mode != s.display_mode() as i32;
+        if change_mode {
+            reject!(s.display_input_blocked, "display input blocked");
+            next.display_mode = *DisplayMode::ALL.get(display_mode as usize).ok_or("invalid display mode")?;
+        }
+        next.validate().script()?;
+        if change_mode { s.display_mode_override = None; }
+        s.draft = next;
+        s.preview_display_change(previous);
+        Ok(())
     }
 }
 
@@ -90,80 +149,7 @@ menu_record! {
     }
 }
 
-// Validate the whole replacement before changing either the draft or its preview.
-// Preserve hidden languages, unavailable backends and session overrides on unrelated edits.
-fn apply(s: &mut Customize, values: &[i32]) -> Result<(), String> {
-    let (&[speed, rank, window, background], rest) = values.split_first_chunk().unwrap();
-    let (&[mode, text, audio], rest) = rest.split_first_chunk().unwrap();
-    let (&[w, h, aa, backend, stereo], rest) = rest.split_first_chunk().unwrap();
-    let byte = |v| u8::try_from(v).map_err(|_| "invalid settings value");
-    let previous = s.display_state();
-    let mut next = s.draft.clone();
-    next.message_speed = byte(speed)?;
-    next.battle_rank = byte(rank)?;
-    next.window = byte(window)?;
-    next.background = byte(background)?;
-    next.stereo = stereo != 0;
-    let (levels, rest) = rest.split_at(next.volumes.channels().len());
-    for (i, &v) in levels.iter().enumerate() {
-        *next.volumes.channel_mut(i) = byte(v)?;
-    }
-    let (colors, flags) = rest.split_at(options::COLOR_GROUPS.len() * 4);
-    for (i, &v) in colors.iter().enumerate() {
-        next.colors.group_mut(i / 4)[i % 4] = byte(v)?;
-    }
-    set_switches(&mut next, flags);
-    let [texts, voices] = s.languages();
-    for (choices, index, id) in [
-        (texts, text, &mut next.text_language),
-        (voices, audio, &mut next.audio_language),
-    ] {
-        if index != -1 {
-            let language = choices.get(index as usize).ok_or("invalid language")?;
-            if choices.len() == 1 && *id != language.id {
-                return Err("unavailable language selector".into());
-            }
-            id.clone_from(&language.id);
-        }
-    }
-    if aa != next.anti_aliasing as i32 {
-        next.anti_aliasing = *s
-            .anti_aliasing_choices()
-            .iter()
-            .find(|v| **v as i32 == aa)
-            .ok_or("invalid AA")?;
-    }
-    if backend != next.graphics_backend as i32 {
-        next.graphics_backend = *s
-            .backend_choices()
-            .iter()
-            .find(|v| **v as i32 == backend)
-            .ok_or("invalid backend")?;
-    }
-    let resolution = [w as u32, h as u32];
-    if resolution != next.resolution && !s.resolution_choices().contains(&resolution) {
-        return Err("unavailable resolution".into());
-    }
-    next.resolution = resolution;
-    let change_mode = mode != s.display_mode() as i32;
-    if change_mode {
-        if s.display_input_blocked {
-            return Err("display input blocked".into());
-        }
-        next.display_mode = *DisplayMode::ALL
-            .get(mode as usize)
-            .ok_or("invalid display mode")?;
-    }
-    next.validate().script()?;
-    if change_mode {
-        s.display_mode_override = None;
-    }
-    s.draft = next;
-    s.preview_display_change(previous);
-    Ok(())
-}
-
-fn edit(h: &Host<'_>) -> Result<(), String> {
+fn edit(h: &Host<'_>) -> Reply<()> {
     h.require_update()?;
     let s = &h.menu.customize;
     h.require_page(
@@ -175,65 +161,7 @@ fn edit(h: &Host<'_>) -> Result<(), String> {
     )
 }
 
-fn finish(h: &mut Host<'_>, command: i32) -> Result<(), String> {
-    h.require_update()?;
-    h.require_page(h.menu.page() == Page::Customize)?;
-    let s = &mut h.menu.customize;
-    if s.display_preview.is_some() {
-        if command == Finish::KeepDisplay as i32 {
-            s.display_preview = None;
-            s.display_input_blocked = true;
-        } else if command == Finish::RevertDisplay as i32 {
-            s.revert_display_change();
-        } else {
-            return Err("display confirmation required".into());
-        }
-        return Ok(());
-    }
-    edit(h)?;
-    let forget = h.menu.customize.forget_confirmation_key().is_some();
-    if forget && command == Finish::RestoreArtes as i32 {
-        h.menu.customize.cancel_forgetting();
-    } else if (forget && command == Finish::ForgetAndCommit as i32)
-        || (!forget && command == Finish::Commit as i32)
-    {
-        if h.menu.checkpoint.is_some() {
-            h.stage_party()?;
-        }
-        h.menu.commit_customize();
-    } else {
-        return Err("invalid settings confirmation".into());
-    }
-    Ok(())
-}
-
-fn binding(menu: &mut Menu, command: i32, index: usize) -> Result<bool, String> {
-    let action = *StandardAction::ALL
-        .get(index)
-        .ok_or("invalid control action")?;
-    let s = &mut menu.customize;
-    let data = menu
-        .optional
-        .customize_data
-        .as_ref()
-        .ok_or("missing options")?;
-    if command == Binding::Record as i32 {
-        s.record_binding(menu.scripts.drafts_mut(), action);
-    } else if command == Binding::Clear as i32 {
-        let cleared = s.clear_binding(data, action);
-        menu.notice.clone_from(&s.binding_message);
-        return Ok(cleared);
-    } else if command == Binding::Reset as i32 {
-        s.reset_bindings(data);
-    } else if command == Binding::Dismiss as i32 {
-        s.binding_message = None;
-    } else {
-        return Err("invalid keymap operation".into());
-    }
-    Ok(true)
-}
-
-fn document(menu: &Menu) -> Result<&options::Document, String> {
+fn document(menu: &Menu) -> Reply<&options::Document> {
     Ok(&menu.customize_data().script()?.document)
 }
 
@@ -298,7 +226,7 @@ menu_reads! {
         index = index as i32,
     };
     customize::choice(option_id: usize, index: usize) -> CHOICE => |h, t| {
-        values(choice(h.page(Page::Customize)?, option_id, index, t)?)
+        choice(h.page(Page::Customize)?, option_id, index, t)?
     };
     customize::theme(window: usize) -> PALETTE => |h| {
         let data = document(h.page(Page::Customize)?)?;
@@ -366,7 +294,6 @@ menu_api! {
     customize::edit(settings: [SETTINGS]) => |h| {
         edit(h)?;
         apply(&mut h.menu.customize, settings)?;
-        Ok(DONE)
     };
     customize::begin_choice(option_id: usize) -> CHOICE => |h| {
         edit(h)?;
@@ -375,21 +302,68 @@ menu_api! {
             s.include_draft_resolution();
         }
         let (_, applied) = s.graphics_options(option_id).ok_or("invalid graphics option")?;
-        values(choice(h.menu, option_id, applied.unwrap_or(0), &mut h.texts)?)
+        choice(h.menu, option_id, applied.unwrap_or(0), &mut h.texts)?
     };
     customize::finish(command: FINISH) => |h| {
-        finish(h, command)?;
-        Ok(DONE)
+        h.require_update()?;
+        h.require_page(h.menu.page() == Page::Customize)?;
+        let command = Finish::try_from(command);
+        let s = &mut h.menu.customize;
+        if s.display_preview.is_some() {
+            match command {
+                Ok(Finish::KeepDisplay) => {
+                    s.display_preview = None;
+                    s.display_input_blocked = true;
+                }
+                Ok(Finish::RevertDisplay) => s.revert_display_change(),
+                _ => return Err("display confirmation required".into()),
+            }
+        } else {
+            edit(h)?;
+            let forget = h.menu.customize.forget_confirmation_key().is_some();
+            match (forget, command) {
+                (true, Ok(Finish::RestoreArtes)) => h.menu.customize.cancel_forgetting(),
+                (true, Ok(Finish::ForgetAndCommit)) | (false, Ok(Finish::Commit)) => {
+                    if h.menu.checkpoint.is_some() { h.stage_party()?; }
+                    h.menu.commit_customize();
+                }
+                _ => return Err("invalid settings confirmation".into()),
+            }
+        }
     };
     customize::binding(command: BINDING, action_index: usize) -> Bool => |h| {
         edit(h)?;
-        scalar(binding(h.menu, command, action_index)?)
+        let action = *StandardAction::ALL.get(action_index).ok_or("invalid control action")?;
+        let menu = &mut h.menu;
+        let s = &mut menu.customize;
+        let data = menu.optional.customize_data.as_ref().ok_or("missing options")?;
+        let labels = &data.document.labels;
+        match Binding::try_from(command) {
+            Ok(Binding::Record) => {
+                let keymap = Keymap::default();
+                let input = Capture::after_opening(keymap.get(StandardAction::Confirm).iter().cloned());
+                menu.scripts.drafts_mut().key_capture = Some((action, input));
+                s.binding_message = None;
+            }
+            Ok(Binding::Clear) => {
+                let result = s.draft.keymap.clear(action);
+                s.binding_message = result.err().and_then(|key| labels.get(key).cloned());
+                menu.notice.clone_from(&s.binding_message);
+                return scalar(result.is_ok());
+            }
+            Ok(Binding::Reset) => {
+                s.draft.keymap = Keymap::default();
+                s.binding_message = labels.get("keymap_reset").cloned();
+            }
+            Ok(Binding::Dismiss) => s.binding_message = None,
+            Err(()) => return Err("invalid keymap operation".into()),
+        }
+        true
     };
     customize::reset(defaults: Bool) => |h| {
         edit(h)?;
         let data = h.menu.optional.customize_data.as_ref().ok_or("missing options")?;
         h.menu.customize.reset_draft(data, defaults);
-        Ok(DONE)
     };
 }
 

@@ -22,6 +22,22 @@ use symphonia_script::{
     stdlib::TEXT,
 };
 
+// A rejected gameplay choice returns false. Malformed input instead ends
+// the pass before any further writes or drawing, with a specific diagnostic.
+// The VM supplies the operation name and source location.
+macro_rules! reject {
+    ($condition:expr) => {
+        if $condition {
+            return $crate::menu::script::scalar(false);
+        }
+    };
+    ($condition:expr, $message:expr) => {
+        if $condition {
+            return Err($message.into());
+        }
+    };
+}
+
 // Declare parameter names and types once for both the compiler and the VM.
 // As in the paint API, unannotated parameters are i32. Resource operands
 // use the value handler so the VM retains their identity.
@@ -86,18 +102,20 @@ macro_rules! menu_calls {
             $(menu_record!(@write $reply $fields))?
         })
     }};
-    (@call update $reader:ident, $host:tt, { $($body:tt)* }) => {{
+    (@charge update $reader:ident) => {};
+    (@charge read $reader:ident) => { $reader.charge_read()? };
+    (@call $mode:ident $reader:ident, $host:tt, $body:block) => {{
+        menu_calls!(@charge $mode $reader);
         let $host = $reader;
-        $($body)*
-    }};
-    (@call read $reader:ident, $host:tt, { $($body:tt)* }) => {{
-        $reader.charge_read()?;
-        let $host = $reader;
-        $($body)*
+        let output = $body;
+        $crate::menu::script::IntoReply::reply(output)
     }};
     (@call read $reader:ident, $host:tt, $texts:tt, $body:block) => {{
         $reader.charge_read()?;
-        read::with_text($reader, |$host, $texts| $body)
+        read::with_text($reader, |$host, $texts| {
+            let output = $body;
+            $crate::menu::script::IntoReply::reply(output)
+        })
     }};
     ($mode:ident $api:ident;
         $($(#[$suspends:ident])?
@@ -144,29 +162,21 @@ trait WriteSlots: Sized {
     }
 }
 
-impl WriteSlots for i32 {
-    fn result(self) -> NativeResult {
-        NativeResult::Continue(Some(self))
-    }
-
-    fn write(self, dest: &mut &mut [i32]) {
-        *dest.split_off_first_mut().unwrap() = self;
-    }
-}
-
-macro_rules! integer_slots {
-    ($($ty:ty),+) => {
+// A scalar occupies the same word whether returned directly or nested.
+macro_rules! scalar_slots {
+    ($($ty:ty => $encode:expr),+ $(,)?) => {
         $(impl WriteSlots for $ty {
-            fn write(self, dest: &mut &mut [i32]) { i32::from(self).write(dest); }
+            fn write(self, dest: &mut &mut [i32]) {
+                *dest.split_off_first_mut().unwrap() = ($encode)(self);
+            }
+            fn result(self) -> NativeResult { NativeResult::Continue(Some(($encode)(self))) }
         })+
     };
 }
-integer_slots!(bool, u8, u16, i8, i16);
-
-impl WriteSlots for f32 {
-    fn write(self, dest: &mut &mut [i32]) {
-        (self.to_bits() as i32).write(dest);
-    }
+scalar_slots! {
+    bool => i32::from, i8 => i32::from, i16 => i32::from,
+    u8 => i32::from, u16 => i32::from, i32 => i32::from,
+    f32 => |v: f32| v.to_bits() as i32,
 }
 
 impl<T: WriteSlots, const N: usize> WriteSlots for [T; N] {
@@ -223,7 +233,7 @@ macro_rules! menu_record {
 
 fn map_array<T, U: Copy + Default, const N: usize>(
     input: [T; N],
-    mut f: impl FnMut(T) -> Result<U, String>,
+    mut f: impl FnMut(T) -> Reply<U>,
 ) -> Result<[U; N], String> {
     let mut output = [U::default(); N];
     for (slot, value) in output.iter_mut().zip(input) {
@@ -232,8 +242,29 @@ fn map_array<T, U: Copy + Default, const N: usize>(
     Ok(output)
 }
 
+// A failed lookup must leave the pass cache empty so a later valid query
+// can retry it. Entries borrow the same immutable sample until an edit.
+fn cached<K: Ord, V>(
+    map: &mut std::collections::BTreeMap<K, V>,
+    key: K,
+    load: impl FnOnce() -> Reply<V>,
+) -> Reply<&V> {
+    use std::collections::btree_map::Entry;
+    Ok(match map.entry(key) {
+        Entry::Occupied(e) => e.into_mut(),
+        Entry::Vacant(e) => e.insert(load()?),
+    })
+}
+
+// A missing row is always -1, even when the key is outside a battle roster.
+fn index_of<T: PartialEq>(rows: &[T], key: &T) -> i32 {
+    rows.iter()
+        .position(|item| item == key)
+        .map_or(-1, |i| i as i32)
+}
+
 fn indexed<const N: usize, T: Copy + Default>(
-    f: impl FnMut(usize) -> Result<T, String>,
+    f: impl FnMut(usize) -> Reply<T>,
 ) -> Result<[T; N], String> {
     map_array(std::array::from_fn(|i| i), f)
 }
@@ -277,99 +308,163 @@ macro_rules! variants {
 
 // For menu-only enums, define the Rust discriminants and script tags together.
 macro_rules! menu_enum {
-    ($vis:vis $id:ident, $name:literal, $ty:ident { $($case:ident),+ $(,)? }) => {
+    ($vis:vis $id:ident = $module:ident::$name:ident as $ty:ident { $($case:ident),+ $(,)? }) => {
         #[derive(Clone, Copy, PartialEq, Eq)]
-        enum $ty { $($case),+ }
-        $vis const $id: Type = variants!($name, $ty, $($case),+);
+        $vis enum $ty { $($case),+ }
+        impl TryFrom<i32> for $ty {
+            type Error = ();
+            fn try_from(tag: i32) -> Result<Self, ()> {
+                [$(Self::$case),+].get(tag as usize).copied().ok_or(())
+            }
+        }
+        $vis const $id: Type = variants!(
+            concat!("game::", stringify!($module), "::", stringify!($name)), $ty, $($case),+
+        );
     };
 }
 
-type Reply = Result<NativeResult, String>;
+type Reply<T = NativeResult> = Result<T, String>;
 const DONE: NativeResult = NativeResult::Continue(None);
+
+// Ordinary services produce Rust values. Only early exits, suspension,
+// resources and externally dispatched operations need to name VM outcomes.
+trait IntoReply {
+    fn reply(self) -> Reply;
+}
+impl IntoReply for () {
+    fn reply(self) -> Reply {
+        Ok(DONE)
+    }
+}
+impl IntoReply for Reply {
+    fn reply(self) -> Reply {
+        self
+    }
+}
+impl<T: WriteSlots> IntoReply for T {
+    fn reply(self) -> Reply {
+        Ok(self.result())
+    }
+}
 
 fn scalar(value: impl Into<i32>) -> Reply {
     Ok(NativeResult::Continue(Some(value.into())))
 }
 
-// Preserve registration order for each VM, including shared reads.
-macro_rules! menu_modules {
-    ($api:ident.$method:ident; $($module:ident),*) => {{
-        $(let $api = $crate::menu::script::$module::$method($api);)*
-        $api
-    }};
-}
-
 // Errors cross the VM boundary as strings. Convert only on failure, leaving
 // the VM to attach the native name and script location.
 trait ScriptResult<T> {
-    fn script(self) -> Result<T, String>;
+    fn script(self) -> Reply<T>;
 }
 
 impl<T, E: std::fmt::Display> ScriptResult<T> for Result<T, E> {
-    fn script(self) -> Result<T, String> {
+    fn script(self) -> Reply<T> {
         self.map_err(|error| error.to_string())
+    }
+}
+
+// Both embedded VMs use the same library resolution and expose their
+// declarations directly from the handlers used at runtime.
+macro_rules! menu_vm {
+    ($host:ident |$h:ident| { ui: $ui:expr, assets: $assets:expr, texts: $texts:expr }
+     $($methods:item)*) => {
+        pub fn native_declarations() -> Vec<NativeDeclaration> {
+            $host::AUTHORED_NATIVES.declarations().collect()
+        }
+        pub fn native_reference() -> String {
+            symphonia_script_compiler::native_reference_with_parameters($host::AUTHORED_NATIVES.signatures())
+        }
+
+        impl VmHost for $host<'_> {
+            fn text_store(&mut self) -> Option<&mut symphonia_script::stdlib::TextStore> {
+                let $h = self;
+                $texts
+            }
+            fn load_menu_state(&self, slot: &State) -> Reply<Option<i32>> {
+                let $h = self;
+                Ok($ui.read(slot))
+            }
+            fn resolve_asset(&self, decl: &AssetDeclaration) -> Reply<AssetReference> {
+                let $h = self;
+                $assets.resolve(decl)
+            }
+            fn validate_asset(&self, value: &AssetReference, kind: &str) -> Reply<()> {
+                let $h = self;
+                $assets.validate(value, kind)
+            }
+            $($methods)*
+        }
+    };
+}
+
+#[macro_use]
+mod read;
+// Each shared service declares its pass cache next to the read binding.
+// Both VMs install these queries first, in exactly the same order. Only
+// a controller installs the additional operations that can change the game.
+macro_rules! menu_hosts {
+    (shared { $($module:ident $(: $cache:ident)?),+ $(,)? }
+     controller { $($update:ident),+ $(,)? }
+    ) => {
+        $(mod $module;)+
+
+        #[derive(Default)]
+        struct QueryCache { $($($cache: $module::Cache,)?)+ }
+
+        const fn queries<H: read::Read>() -> NativeBindings<H> {
+            let api = NativeBindings::new();
+            $(let api = $module::reads(api);)+
+            api
+        }
+        const fn controller_bindings<'a>() -> NativeBindings<Host<'a>> {
+            let api = queries();
+            $(let api = $update::bind(api);)+
+            api
+        }
+    };
+}
+
+menu_hosts! {
+    shared {
+        equip: equipment, gameplay, slots, ui, items: items, status: status, rename,
+        tech: tech, unison, strategy, customize, ex_skill: ex, cooking: cooking,
+        grade_shop, catalogue: catalogue, collection: collection, manual,
+        world_map: world_map, synopsis, service, shop, crafting, casino
+    }
+    controller {
+        controls, page, ui, gameplay, painting, service, navigation, slots,
+        items, tech, status, ex_skill, cooking, unison, strategy, rename,
+        customize, catalogue, synopsis, grade_shop, crafting, shop, casino, title, battle, equip
     }
 }
 
 mod battle;
 #[cfg(test)]
 mod battle_links_tests;
-mod casino;
 mod catalog;
-mod catalogue;
-mod collection;
 pub(super) mod controls;
-mod cooking;
-mod crafting;
-mod customize;
 mod draw;
 mod editor;
-mod equip;
-mod ex_skill;
 mod external;
-mod gameplay;
-use gameplay::PartyRead;
-mod grade_shop;
-mod items;
-mod manual;
 mod navigation;
 mod page;
 pub mod paint;
 mod painting;
-mod read;
-mod rename;
 mod runtime;
-mod service;
-mod shop;
-mod slots;
 #[cfg(test)]
 mod stack_tests;
-mod status;
-mod strategy;
-mod synopsis;
-mod tech;
 mod title;
-mod ui;
-pub use ui::UiState;
-mod unison;
-mod world_map;
 #[cfg(test)]
 pub(crate) use catalog::tests::controller as test_controller;
 pub use catalog::{Catalog, check};
 pub use draw::*;
 pub use external::{External, ExternalStep};
+use gameplay::PartyRead;
 pub(crate) use runtime::EditorVisit;
 pub(super) use runtime::Runtime;
 pub use service::ServiceView;
 pub use title::TitleController;
-
-pub fn native_declarations() -> Vec<NativeDeclaration> {
-    Host::AUTHORED_NATIVES.declarations().collect()
-}
-
-pub fn native_reference() -> String {
-    symphonia_script_compiler::native_reference_with_parameters(Host::AUTHORED_NATIVES.signatures())
-}
+pub use ui::UiState;
 
 #[cfg(test)]
 fn field_menu(
@@ -408,17 +503,23 @@ fn tap(menu: &mut Menu, button: resonance_events::input::Button, cue: Option<i16
     assert!(!menu.closed, "{:?}", menu.notice);
 }
 
+// A root replaces the scene. Activated entries resume without a reply, and
+// an explicit push suspends the caller until its result is available.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Entry {
+    Root(catalog::Caller),
+    Push,
+    Activate,
+    /// A successful Main request replaces the character picker.
+    Picker,
+}
+
 /// The active task requests one stack transition per yield.
 #[derive(Default)]
 enum Transition {
     #[default]
     Stay,
-    Push(Key, Option<ScreenRequest>),
-    Open {
-        key: Key,
-        /// A successful Main request replaces the character picker.
-        finish_picker: bool,
-    },
+    Visit(Key, Entry, Option<ScreenRequest>),
     Leave,
     /// Enter a validated subview, preserving the caller's VM.
     Show(Key, Option<Page>),
@@ -463,8 +564,7 @@ impl PartySnapshot {
 
 struct Host<'a> {
     access: Option<Page>,
-    locals: ui::Slots,
-    cache: read::Cache,
+    cache: QueryCache,
     pass: Pass,
     root: bool,
     entering: bool,
@@ -497,7 +597,7 @@ struct Assets<'a> {
 }
 
 impl Assets<'_> {
-    fn library(&self, kind: &str) -> Result<&Library, String> {
+    fn library(&self, kind: &str) -> Reply<&Library> {
         if kind == SCREEN_KIND {
             self.menus.or(self.session)
         } else {
@@ -506,26 +606,34 @@ impl Assets<'_> {
         .ok_or_else(|| "no menu library".to_owned())
     }
 
-    fn resolve(&self, declaration: &AssetDeclaration) -> Result<AssetReference, String> {
+    fn resolve(&self, declaration: &AssetDeclaration) -> Reply<AssetReference> {
         self.library(&declaration.kind)?
             .asset_reference(&declaration.kind, &declaration.path)
             .script()
     }
 
-    fn validate(&self, reference: &AssetReference, kind: &str) -> Result<(), String> {
+    fn validate(&self, reference: &AssetReference, kind: &str) -> Reply<()> {
         self.library(kind)?
             .validate_asset_type(kind, reference)
             .script()
     }
 }
 
+fn literal(program: &Program, index: i32) -> Reply<&str> {
+    let source = program
+        .authored()
+        .and_then(|a| a.strings.get(index as usize));
+    source
+        .map(String::as_str)
+        .ok_or_else(|| "invalid string operand".into())
+}
+
 impl<'a> Host<'a> {
-    fn string(&self, v: &NativeValue) -> Result<&'a str, String> {
-        self.program
-            .authored()
-            .and_then(|a| a.strings.get(v.as_scalar().ok()? as usize))
-            .map(String::as_str)
-            .ok_or_else(|| "invalid string operand".into())
+    fn string(&self, value: &NativeValue) -> Reply<&'a str> {
+        literal(
+            self.program,
+            value.as_scalar().map_err(|_| "invalid string operand")?,
+        )
     }
 
     fn assets(&self) -> Assets<'_> {
@@ -539,30 +647,29 @@ impl<'a> Host<'a> {
         }
     }
 
-    fn navigate(&mut self, transition: Transition) -> Result<(), String> {
+    fn navigate(&mut self, transition: Transition) -> Reply<()> {
         self.require_writable()?;
-        if !matches!(self.transition, Transition::Stay) {
-            return Err("multiple menu transitions in one pass".into());
-        }
+        reject!(
+            !matches!(self.transition, Transition::Stay),
+            "multiple menu transitions in one pass"
+        );
         self.transition = transition;
         Ok(())
     }
 
-    fn require_plain_screen(&self) -> Result<(), String> {
-        if self
-            .program
-            .authored()
-            .is_some_and(|module| module.screen.is_some())
-        {
-            return Err("typed screens return their result from run()".into());
-        }
+    fn require_plain_screen(&self) -> Reply<()> {
+        reject!(
+            catalog::interface(self.program).is_some(),
+            "typed screens return their result from run()"
+        );
         Ok(())
     }
 
-    fn require_writable(&mut self) -> Result<(), String> {
-        if self.menu.busy || self.pass == Pass::Layout {
-            return Err("menu changes outside an input update".into());
-        }
+    fn require_writable(&mut self) -> Reply<()> {
+        reject!(
+            self.menu.busy || self.pass == Pass::Layout,
+            "menu changes outside an input update"
+        );
         // A task mutating gameplay before its first yield has chosen the
         // standalone lifecycle. It cannot retroactively declare a layout.
         if self.pass == Pass::Start {
@@ -577,7 +684,7 @@ impl<'a> Host<'a> {
             && self.menu.supports_service(service, self.combat)
     }
 
-    fn require_service(&self, service: Service) -> Result<(), String> {
+    fn require_service(&self, service: Service) -> Reply<()> {
         self.service_available(service)
             .then_some(())
             .ok_or_else(|| format!("{service:?} service unavailable on {}", self.key))
@@ -585,33 +692,32 @@ impl<'a> Host<'a> {
 
     // Field scripts can edit in one pass. Battle must finish layout before
     // accepting a draft or committing its effects to the encounter.
-    fn require_edit(&mut self) -> Result<(), String> {
+    fn require_edit(&mut self) -> Reply<()> {
         if self.menu.in_battle() {
             self.require_update()?;
         }
         self.require_writable()
     }
 
-    fn stage_service(&mut self, service: Service) -> Result<(), String> {
+    fn stage_service(&mut self, service: Service) -> Reply<&mut Menu> {
         self.require_service(service)?;
         if self.menu.in_battle() {
             self.require_update()?;
-            if self.menu.scripts.edited_service.is_some() {
-                return Err("only one battle transaction per update".into());
-            }
+            reject!(
+                self.menu.scripts.edited_service.is_some(),
+                "only one battle transaction per update"
+            );
             self.menu.scripts.edited_service = Some(service);
         }
         self.stage_party()
     }
 
-    fn stage_party(&mut self) -> Result<(), String> {
+    fn stage_party(&mut self) -> Reply<&mut Menu> {
         self.require_writable()?;
         self.cache = Default::default();
-        if !self.menu.has_party() {
-            return Err("no menu party".into());
-        }
+        reject!(!self.menu.has_party(), "no menu party");
         self.menu.stage_party();
-        Ok(())
+        Ok(self.menu)
     }
 }
 
@@ -659,66 +765,27 @@ impl Menu {
         if self.scripts.pending_edit.is_none() {
             self.scripts.pending_edit = Some(Box::new(PartySnapshot {
                 party: self.party().clone(),
-                random: self
-                    .checkpoint
-                    .as_ref()
-                    .map(|c| c.progress().gameplay_random),
+                random: self.progress().map(|p| p.gameplay_random),
                 changed: self.party_changed,
             }));
         }
     }
 }
 
-impl VmHost for Host<'_> {
-    fn text_store(&mut self) -> Option<&mut symphonia_script::stdlib::TextStore> {
-        Some(&mut self.texts)
-    }
+menu_vm! { Host |h| { ui: h.frame.ui, assets: h.assets(), texts: Some(&mut h.texts) }
+    const AUTHORED_NATIVES: NativeBindings<Self> = controller_bindings();
 
-    const AUTHORED_NATIVES: NativeBindings<Self> = {
-        let api = read::bindings();
-        menu_modules!(api.bind;
-            controls, page, ui, gameplay, painting, service, navigation, slots,
-            items, tech, status, ex_skill, cooking, unison, strategy, rename,
-            customize, catalogue, synopsis, grade_shop,
-            crafting, shop, casino, title, battle, equip
-        )
-    };
-
-    fn load_menu_state(&self, slot: &State) -> Result<Option<i32>, String> {
-        Ok(if slot.scope == StateScope::Instance {
-            self.locals.read(slot)
-        } else {
-            self.menu.ui.read(slot)
-        })
-    }
-
-    fn call_screen(
-        &mut self,
-        screen: &AssetReference,
-        request: ScreenRequest,
-    ) -> Result<(), String> {
+    fn call_screen(&mut self, screen: &AssetReference, request: ScreenRequest) -> Reply<()> {
         let key = Key::new(&screen.key).script()?;
-        self.navigate(Transition::Push(key, Some(request)))
+        self.navigate(Transition::Visit(key, Entry::Push, Some(request)))
     }
 
-    fn store_menu_state(&mut self, slot: &State, value: i32) -> Result<(), String> {
+    fn store_menu_state(&mut self, slot: &State, value: i32) -> Reply<()> {
         self.store_slot(slot, value)
     }
 
-    fn load_state(&self, name: &str) -> Result<Option<NativeValue>, String> {
-        Ok(self
-            .menu
-            .checkpoint
-            .as_ref()
-            .and_then(|cp| cp.progress().script_state.get(name))
-            .cloned())
-    }
-
-    fn resolve_asset(&self, declaration: &AssetDeclaration) -> Result<AssetReference, String> {
-        self.assets().resolve(declaration)
-    }
-
-    fn validate_asset(&self, reference: &AssetReference, kind: &str) -> Result<(), String> {
-        self.assets().validate(reference, kind)
+    fn load_state(&self, name: &str) -> Reply<Option<NativeValue>> {
+        let saved = self.menu.progress();
+        Ok(saved.and_then(|p| p.script_state.get(name)).cloned())
     }
 }

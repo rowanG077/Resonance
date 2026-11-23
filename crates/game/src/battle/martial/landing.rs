@@ -76,25 +76,47 @@ fn insert_landing(
     Ok(())
 }
 
+/// Grounding, optional feedback and settling run in this order even when
+/// a projectile separates the two animation commands.
+fn ground(
+    pose: Option<AttackPose>,
+    effect: Option<resonance_battle::EffectAppearance>,
+    settle: Option<u16>,
+    recovery_pose: Option<AttackPose>,
+) -> AttackEvent {
+    AttackEvent::Land {
+        pose,
+        effect,
+        settle,
+        recovery_pose,
+    }
+}
+
 impl Technique<'_> {
     pub(super) fn prepare_landing(
         self,
         resources: &mut Resources<'_>,
-        model: Option<&ModelDefinition>,
         tp_cost: u16,
         mut timeline: Attack,
         landing: Landing,
     ) -> Result<PreparedAttack> {
         let LandingKind::Dive { sound, .. } = landing.kind else {
-            let mut action = self.prepare_authored_attack(resources, model, &mut timeline)?;
-            resources.finish_landing(&mut action, model, landing, &timeline.callback_hits)?;
+            let mut action = self.prepare_authored_attack(resources, &mut timeline)?;
+            resources.finish_landing(
+                &mut action,
+                Some(self.model),
+                landing,
+                &timeline.callback_hits,
+            )?;
             return Ok(action);
         };
         // Choose the starting pose from the live airborne state.
-        let pose = crate::battle::model::action_pose(model, landing.pose)
+        let pose = self
+            .model
+            .action_pose(landing.pose)
             .context("missing dive landing pose")?;
         let mut prepare = |timeline: &mut Attack| -> Result<PreparedAttack> {
-            let mut action = self.prepare_authored_attack(resources, model, timeline)?;
+            let mut action = self.prepare_authored_attack(resources, timeline)?;
             let recovery_pose = take_recovery_pose(&mut action)?;
             let dive_at = action
                 .events
@@ -114,19 +136,9 @@ impl Technique<'_> {
                 &mut action,
                 landing_at,
                 [
-                    AttackEvent::Land {
-                        pose: None,
-                        effect: None,
-                        settle: None,
-                        recovery_pose: None,
-                    },
+                    ground(None, None, None, None),
                     AttackEvent::sound((resources.sound)(Sound::Cue(sound))?),
-                    AttackEvent::Land {
-                        pose: Some(pose),
-                        effect: None,
-                        settle: Some(landing.settle),
-                        recovery_pose: Some(recovery_pose),
-                    },
+                    ground(Some(pose), None, Some(landing.settle), Some(recovery_pose)),
                 ],
             )?;
             Ok(action)
@@ -147,20 +159,13 @@ impl Resources<'_> {
     ) -> Result<()> {
         let landing_pose = crate::battle::model::action_pose(model, landing.pose)
             .context("missing martial landing pose")?;
-        let recovery_pose = take_recovery_pose(attack)?;
+        let recovery = Some(take_recovery_pose(attack)?);
+        let pose = Some(landing_pose);
+        let settle = Some(landing.settle);
         let (effect, projectile) = match landing.kind {
             LandingKind::AfterStrikes => {
-                let landing_at = after_strikes(attack)?;
-                return insert_landing(
-                    attack,
-                    landing_at,
-                    [AttackEvent::Land {
-                        pose: Some(landing_pose),
-                        effect: None,
-                        settle: Some(landing.settle),
-                        recovery_pose: Some(recovery_pose),
-                    }],
-                );
+                let at = after_strikes(attack)?;
+                return insert_landing(attack, at, [ground(pose, None, settle, recovery)]);
             }
             LandingKind::Chain { effect, projectile } => (effect, projectile),
             LandingKind::Dive { .. } => anyhow::bail!("dive requires a starting track"),
@@ -177,20 +182,11 @@ impl Resources<'_> {
             });
         }
         // The ring is released only after the grounded pose and before recovery.
-        events.push(AttackEvent::Land {
-            pose: Some(landing_pose),
-            effect: Some(landing_effect),
-            settle: landing_ring.is_none().then_some(landing.settle),
-            recovery_pose: Some(recovery_pose),
-        });
+        let wait = settle.filter(|_| landing_ring.is_none());
+        events.push(ground(pose, Some(landing_effect), wait, recovery));
         if let Some(projectile) = landing_ring {
             events.push(AttackEvent::projectile(projectile));
-            events.push(AttackEvent::Land {
-                pose: None,
-                effect: None,
-                settle: Some(landing.settle),
-                recovery_pose: Some(recovery_pose),
-            });
+            events.push(ground(None, None, settle, recovery));
         }
         insert_landing(attack, landing_at, events)
     }

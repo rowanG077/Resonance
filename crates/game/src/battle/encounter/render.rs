@@ -1,4 +1,5 @@
 //! Presentation inputs share resource handles with the prepared simulation.
+use super::preparation::Artwork;
 use anyhow::{Context, Result, ensure};
 use resonance_battle::ResourceId;
 use resonance_content::{
@@ -35,6 +36,20 @@ pub struct RenderModel {
 }
 
 impl RenderModel {
+    pub(super) fn new(resource: ResourceId, skeleton: &Skeleton, parts: Vec<PreviewPart>) -> Self {
+        Self {
+            resource,
+            skeleton: skeleton.clone(),
+            parts,
+            instances: RenderInstances::Fixed(1),
+            lit: true,
+            texture_channels: vec![],
+            weapon_style: None,
+            suppressed_nodes: BTreeSet::new(),
+            target_anchor: None,
+        }
+    }
+
     pub(super) fn body(
         resource: ResourceId,
         skeleton: &Skeleton,
@@ -43,11 +58,6 @@ impl RenderModel {
         profile: &resonance_content::battle_profile::ProfileBody,
     ) -> Result<Self> {
         Ok(Self {
-            resource,
-            skeleton: skeleton.clone(),
-            parts,
-            instances: RenderInstances::Fixed(1),
-            lit: true,
             texture_channels: texture_channels(&profile.expressions, primary)?,
             target_anchor: Some(TargetAnchor::prepare(
                 &profile.target_anchor,
@@ -55,7 +65,7 @@ impl RenderModel {
                 skeleton,
             )?),
             suppressed_nodes: suppressed_body_nodes(skeleton, profile.traits.show_body_attachments),
-            weapon_style: None,
+            ..Self::new(resource, skeleton, parts)
         })
     }
 }
@@ -122,145 +132,130 @@ impl ModelAccessory {
     }
 }
 
-pub(super) fn wings(
-    files: &resonance_content::prepared::Files,
-    source: &resonance_content::battle_model::Party,
-    owner: resonance_battle::ActorId,
-    resource: ResourceId,
-    common: &SourceBank,
-) -> Result<(ModelAccessory, RenderModel)> {
-    let sparkle_texture = common
-        .art
-        .as_ref()
-        .and_then(|art| art.textures.get(&0))
-        .and_then(|textures| textures.first())
-        .context("wing sparkle atlas is not prepared")?
-        .clone();
-    for palette in ModelAccessory::SPARKLE_PALETTES {
-        let page = sparkle_texture.palette_image(0, palette)?;
-        let image = &sparkle_texture.images[page];
-        ensure!(
-            image.size == [512, 512],
-            "invalid wing sparkle atlas dimensions"
-        );
-    }
-    let scene = source
-        .wings
-        .as_ref()
-        .context("Colette wings are not prepared; refresh party artwork")?;
-    let bone = source
-        .body
-        .skeleton
-        .bones
-        .iter()
-        .position(|bone| bone.name == resonance_events::Wings::ATTACHMENT_BONE)
-        .context("wing attachment bone is missing")?;
-    let [x, y] = resonance_events::Wings::FLIGHT_TILT;
-    let binding = resonance_content::battle_model::AttachedModel {
-        model_slot: 0,
-        motion_slot: Some(resonance_events::animation::slot::IDLE as u8),
-        placement: resonance_content::battle_model::AttachmentPlacement::Bone(bone.try_into()?),
-        visible: true,
-        additive: true,
-        inherit_tint: false,
-        wing_layers: true,
-        transform: resonance_content::animation::Transform {
-            rotation: resonance_content::animation::euler_rotation([x as f32, y as f32, 0.]),
-            ..Default::default()
-        },
-    };
-    prepare_accessory(
-        files,
-        &[PreviewPart {
-            scene: scene.clone(),
-            animation: None,
-            attached_to: None,
-            additive: true,
-            uv_offsets: vec![],
-        }],
-        &source.body.skeleton,
-        owner,
-        resource,
-        AccessoryStyle::Colette { sparkle_texture },
-        &binding,
-    )
-}
-
-pub(super) fn prepare_accessory(
-    files: &resonance_content::prepared::Files,
-    parts: &[PreviewPart],
-    body: &Skeleton,
-    owner: resonance_battle::ActorId,
-    resource: ResourceId,
-    style: AccessoryStyle,
-    binding: &resonance_content::battle_model::AttachedModel,
-) -> Result<(ModelAccessory, RenderModel)> {
-    let scene = &parts.first().context("attached model has no mesh")?.scene;
-    let skeleton = Skeleton::from_glb(&files.read(&scene.mesh)?)?;
-    ensure!(
-        skeleton
-            .bones
-            .iter()
-            .map(|bone| &bone.name)
-            .eq(scene.bone_names.iter()),
-        "attached mesh skeleton differs from its descriptor"
-    );
-    binding.transform.validate()?;
-    let motion = binding
-        .motion_slot
-        .map(|slot| -> Result<_> {
-            let clip = scene
-                .clips
-                .iter()
-                .find(|clip| {
-                    clip.animation_resource.is_none() && clip.resource_slot == u16::from(slot)
-                })
-                .context("attached model motion is missing")?;
-            let motion = clip.read_for_skeleton(files, &skeleton)?;
-            motion.validate(&skeleton)?;
+impl Artwork<'_> {
+    pub(super) fn wings(
+        &mut self,
+        source: &resonance_content::battle_model::Party,
+        owner: resonance_battle::ActorId,
+        common: &SourceBank,
+    ) -> Result<ModelAccessory> {
+        let sparkle_texture = common
+            .art
+            .as_ref()
+            .and_then(|art| art.textures.get(&0))
+            .and_then(|textures| textures.first())
+            .context("wing sparkle atlas is not prepared")?
+            .clone();
+        for palette in ModelAccessory::SPARKLE_PALETTES {
+            let page = sparkle_texture.palette_image(0, palette)?;
+            let image = &sparkle_texture.images[page];
             ensure!(
-                motion.duration_frames > 0.,
-                "attached model motion has no duration"
+                image.size == [512, 512],
+                "invalid wing sparkle atlas dimensions"
             );
-            Ok(motion)
-        })
-        .transpose()?;
-    ensure!(
-        !binding.wing_layers || motion.is_some(),
-        "layered wings require motion"
-    );
-    let attachment = match binding.placement {
-        resonance_content::battle_model::AttachmentPlacement::Bone(bone) => {
-            ensure!(
-                usize::from(bone) < body.bones.len(),
-                "attached model bone is missing"
-            );
-            Some(usize::from(bone))
         }
-        resonance_content::battle_model::AttachmentPlacement::Independent => None,
-    };
-    let model = RenderModel {
-        resource,
-        skeleton: skeleton.clone(),
-        parts: parts
-            .iter()
-            .cloned()
-            .map(|mut part| {
-                part.animation = None;
-                part.attached_to = None;
-                part.additive = binding.additive;
-                part
+        let scene = source
+            .wings
+            .as_ref()
+            .context("Colette wings are not prepared; refresh party artwork")?;
+        let bone = source
+            .body
+            .skeleton
+            .bone(resonance_events::Wings::ATTACHMENT_BONE)
+            .context("wing attachment bone is missing")?;
+        let [x, y] = resonance_events::Wings::FLIGHT_TILT;
+        let binding = resonance_content::battle_model::AttachedModel {
+            model_slot: 0,
+            motion_slot: Some(resonance_events::animation::slot::IDLE as u8),
+            placement: resonance_content::battle_model::AttachmentPlacement::Bone(bone.try_into()?),
+            visible: true,
+            additive: true,
+            inherit_tint: false,
+            wing_layers: true,
+            transform: resonance_content::animation::Transform {
+                rotation: resonance_content::animation::euler_rotation([x as f32, y as f32, 0.]),
+                ..Default::default()
+            },
+        };
+        self.accessory(
+            &[PreviewPart {
+                scene: scene.clone(),
+                animation: None,
+                attached_to: None,
+                additive: true,
+                uv_offsets: vec![],
+            }],
+            &source.body.skeleton,
+            owner,
+            AccessoryStyle::Colette { sparkle_texture },
+            &binding,
+        )
+    }
+
+    pub(super) fn accessory(
+        &mut self,
+        parts: &[PreviewPart],
+        body: &Skeleton,
+        owner: resonance_battle::ActorId,
+        style: AccessoryStyle,
+        binding: &resonance_content::battle_model::AttachedModel,
+    ) -> Result<ModelAccessory> {
+        let resource = self.resource();
+        let files = self.files;
+        let scene = &parts.first().context("attached model has no mesh")?.scene;
+        let skeleton = Skeleton::from_glb(&files.read(&scene.mesh)?)?;
+        ensure!(
+            crate::battle::model::matches_scene(&skeleton, scene),
+            "attached mesh skeleton differs from its descriptor"
+        );
+        binding.transform.validate()?;
+        let motion = binding
+            .motion_slot
+            .map(|slot| -> Result<_> {
+                let clip = scene
+                    .clips
+                    .iter()
+                    .find(|clip| {
+                        clip.animation_resource.is_none() && clip.resource_slot == u16::from(slot)
+                    })
+                    .context("attached model motion is missing")?;
+                let motion = clip.read_for_skeleton(files, &skeleton)?;
+                motion.validate(&skeleton)?;
+                ensure!(
+                    motion.duration_frames > 0.,
+                    "attached model motion has no duration"
+                );
+                Ok(motion)
             })
-            .collect(),
-        instances: RenderInstances::Fixed(if binding.wing_layers { 3 } else { 1 }),
-        lit: !binding.wing_layers,
-        texture_channels: vec![],
-        weapon_style: None,
-        suppressed_nodes: BTreeSet::new(),
-        target_anchor: None,
-    };
-    Ok((
-        ModelAccessory {
+            .transpose()?;
+        ensure!(
+            !binding.wing_layers || motion.is_some(),
+            "layered wings require motion"
+        );
+        let attachment = match binding.placement {
+            resonance_content::battle_model::AttachmentPlacement::Bone(bone) => {
+                ensure!(
+                    usize::from(bone) < body.bones.len(),
+                    "attached model bone is missing"
+                );
+                Some(usize::from(bone))
+            }
+            resonance_content::battle_model::AttachmentPlacement::Independent => None,
+        };
+        let mut model = RenderModel::new(
+            resource,
+            &skeleton,
+            parts.iter().map(sampled_layer).collect(),
+        );
+        for part in &mut model.parts {
+            part.additive = binding.additive;
+        }
+        if binding.wing_layers {
+            model.instances = RenderInstances::Fixed(3);
+            model.lit = false;
+        }
+        self.models.push(model);
+        Ok(ModelAccessory {
             owner,
             resource,
             attachment,
@@ -271,9 +266,8 @@ pub(super) fn prepare_accessory(
             visible: binding.visible,
             inherit_tint: binding.inherit_tint,
             depth_write: !binding.additive,
-        },
-        model,
-    ))
+        })
+    }
 }
 
 /// Select a persistent body-atlas row without replacing textures or expression channels.
@@ -302,27 +296,71 @@ pub(super) fn enemy_body_parts(
         channel.texture < primary.scene.textures.len(),
         "enemy body atlas texture is absent"
     );
-    primary
-        .uv_offsets
-        .resize(primary.scene.materials.len(), [0.; 4]);
-    let y = f32::from(row) / f32::from(channel.frames);
-    for (offset, material) in primary.uv_offsets.iter_mut().zip(&primary.scene.materials) {
+    atlas_offset(
+        primary,
+        channel.texture,
+        f32::from(row) / f32::from(channel.frames),
+    );
+    Ok(parts)
+}
+
+pub(super) fn atlas_offset(part: &mut PreviewPart, texture: usize, y: f32) {
+    part.uv_offsets.resize(part.scene.materials.len(), [0.; 4]);
+    for (offset, material) in part.uv_offsets.iter_mut().zip(&part.scene.materials) {
         for (stage, binding) in [&material.color, &material.multiply]
             .into_iter()
             .enumerate()
         {
             if binding
                 .as_ref()
-                .is_some_and(|binding| binding.texture == channel.texture)
+                .is_some_and(|binding| binding.texture == texture)
             {
                 offset[stage * 2 + 1] += y;
             }
         }
     }
-    Ok(parts)
+}
+
+/// The sampled pose already includes attachments and animation.
+pub(super) fn sampled_layer(layer: &PreviewPart) -> PreviewPart {
+    PreviewPart {
+        attached_to: None,
+        animation: None,
+        ..layer.clone()
+    }
 }
 
 /// Publish the sampled model and its drawing resources together, or omit this effect.
+/// Scene particles suppress body attachments. Thrown equipment animates
+/// its layers while common and enemy particles retain their rig unchanged.
+#[derive(Clone, Copy)]
+pub(super) enum EffectModel {
+    Scene,
+    Equipment,
+    Bank,
+}
+
+impl Artwork<'_> {
+    pub(super) fn effect_model(
+        &mut self,
+        part: &resonance_content::battle_model::ModelPart,
+        style: EffectModel,
+    ) -> Result<Option<resonance_battle::PreparedEffectModel>> {
+        let animate_layers = matches!(style, EffectModel::Equipment);
+        let resource = self.resource();
+        let Some((model, mut render)) =
+            effect_model(self.files, part, resource, animate_layers, self.cache)?
+        else {
+            return Ok(None);
+        };
+        if matches!(style, EffectModel::Scene) {
+            render.suppressed_nodes = suppressed_body_nodes(&part.rig.skeleton, false);
+        }
+        self.models.push(render);
+        Ok(Some(model))
+    }
+}
+
 pub(super) fn effect_model(
     files: &resonance_content::prepared::Files,
     part: &resonance_content::battle_model::ModelPart,
@@ -346,31 +384,12 @@ pub(super) fn effect_model(
                 }
             })
             .collect();
-        let parts = part
-            .layers
-            .iter()
-            .cloned()
-            .map(|mut layer| {
-                // The sampled pose includes attachments and animation.
-                layer.attached_to = None;
-                layer.animation = None;
-                layer
-            })
-            .collect();
-        (
-            model,
-            RenderModel {
-                resource,
-                skeleton: part.rig.skeleton.clone(),
-                parts,
-                instances: RenderInstances::Particles(bone_offsets),
-                lit: true,
-                texture_channels: vec![],
-                suppressed_nodes: BTreeSet::new(),
-                target_anchor: None,
-                weapon_style: None,
-            },
-        )
+        let parts = part.layers.iter().map(sampled_layer).collect();
+        let render = RenderModel {
+            instances: RenderInstances::Particles(bone_offsets),
+            ..RenderModel::new(resource, &part.rig.skeleton, parts)
+        };
+        (model, render)
     });
     files.diagnostics().attempt("battle effect model", prepared)
 }
@@ -428,6 +447,30 @@ pub struct RenderTrail {
     pub material: TrailMaterial,
     /// Base texture, then party highlight and resident element pages in Element order.
     pub textures: Vec<Option<(EffectImage, Sampler)>>,
+}
+
+/// Elemental attack, casting and seal feedback use resident banks.
+/// Other banks retain the palettes selected by their programs.
+pub(super) fn selected_effects(
+    actions: &crate::battle::ActionResources,
+    tints: Option<&Tints>,
+    diagnostics: &Diagnostics,
+    resident: impl Fn(ResourceId, &SourceBank) -> bool,
+) -> Result<Vec<RenderEffect>> {
+    let mut result = Vec::new();
+    for bank in actions.effects.values() {
+        if let Some(source) = &bank.bank {
+            let tints = tints.filter(|_| resident(bank.resource, source));
+            result.push(effects(
+                bank.resource,
+                source,
+                &bank.members,
+                tints,
+                diagnostics,
+            )?);
+        }
+    }
+    Ok(result)
 }
 
 pub fn effects(

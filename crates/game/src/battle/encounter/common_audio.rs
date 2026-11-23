@@ -1,8 +1,11 @@
 //! Speculative player audio uses the same source owners and codecs as selected battles.
 use super::*;
 use resonance_content::{
-    action::TechniqueTrack, battle_audio::Selection, battle_effect::EffectOperation,
-    battle_voice::Sound, sound::Role,
+    action::{Execution, Release, TechniqueTrack},
+    battle_audio::Selection,
+    battle_effect::EffectOperation,
+    battle_voice::Sound,
+    sound::Role,
 };
 
 fn event_sounds(
@@ -16,26 +19,23 @@ impl Common {
     pub fn audio_selection(&self) -> Result<Selection> {
         let mut selected = self.extra_sounds.clone();
         let mut sounds = crate::battle::audio::common_sounds().collect::<BTreeSet<_>>();
-        sounds.extend(
-            self.banks
-                .values()
-                .flat_map(|bank| bank.programs.iter().flatten())
-                .filter_map(|event| match event.operation {
-                    EffectOperation::Sound { id, .. } => Some(Sound::Cue(id)),
-                    _ => None,
-                }),
-        );
-
+        for bank in self.banks.values() {
+            for event in bank.programs.iter().flatten() {
+                if let EffectOperation::Sound { id, .. } = event.operation {
+                    sounds.insert(Sound::Cue(id));
+                }
+            }
+        }
+        let mut bind = |key: &resonance_content::sound::Key, role| {
+            self.audio.select_key(&mut selected, key, role)
+        };
         let party = &self.rules.party;
         for member in party.members.values() {
-            self.audio
-                .select_key(&mut selected, &member.contact_sound, Role::Effect)?;
+            bind(&member.contact_sound, Role::Effect)?;
             if let Some(guard) = &member.special_guard {
-                self.audio
-                    .select_key(&mut selected, &guard.sound, Role::Effect)?;
-                if let Some(line) = &guard.voice {
-                    self.audio
-                        .select_key(&mut selected, line, Role::ActionVoice)?;
+                bind(&guard.sound, Role::Effect)?;
+                if let Some(key) = &guard.voice {
+                    bind(key, Role::ActionVoice)?;
                 }
             }
             for key in member
@@ -45,33 +45,24 @@ impl Common {
                 .flat_map(|voices| voices.iter())
                 .chain(member.overlimit_voice.iter())
             {
-                self.audio
-                    .select_key(&mut selected, key, Role::ActionVoice)?;
+                bind(key, Role::ActionVoice)?;
             }
-            for sequence in std::iter::once(&member.casting_voices.default)
-                .chain(member.casting_voices.techniques.values())
-            {
-                for key in [
-                    &sequence.chant,
-                    &sequence.self_chant,
-                    &sequence.release,
-                    &sequence.fallback,
-                ]
-                .into_iter()
-                .flatten()
+            let casting = &member.casting_voices;
+            for line in std::iter::once(&casting.default).chain(casting.techniques.values()) {
+                for key in [&line.chant, &line.self_chant, &line.release, &line.fallback]
+                    .into_iter()
+                    .flatten()
                 {
-                    self.audio
-                        .select_key(&mut selected, key, Role::ActionVoice)?;
+                    bind(key, Role::ActionVoice)?;
                 }
             }
         }
         let elements: [resonance_content::sound::Key; 8] =
             party.elemental_contact_sounds.clone().into();
         for key in elements.iter().chain(party.weapon_contact_sounds.values()) {
-            self.audio.select_key(&mut selected, key, Role::Effect)?;
+            bind(key, Role::Effect)?;
         }
         for action in self.actions.values() {
-            use resonance_content::action::Execution;
             match &action.execution {
                 Execution::Normal { track } => sounds.extend(event_sounds(&track.events)),
                 Execution::Opener { track } => sounds.extend(event_sounds(&track.events)),
@@ -89,8 +80,7 @@ impl Common {
                     );
                 }
                 Execution::Cast { release } => {
-                    if let resonance_content::action::Release::Resident { spell } = release.as_ref()
-                    {
+                    if let Release::Resident { spell } = release.as_ref() {
                         sounds.extend(spell.sound);
                         sounds.extend(
                             spell

@@ -13,29 +13,23 @@ fn origin(value: Origin, follow: bool) -> Result<AttackOrigin> {
         ensure!(v.into_iter().all(f32::is_finite), "invalid Unison offset");
         Ok(v)
     };
-    let origin = match value {
+    let origin = crate::battle::normal::bind_variants!(&value, Origin=>AttackOrigin;
+        values []
+        records [
+            TargetAimHeight { minimum_height => {
+                ensure!(minimum_height.is_finite(), "invalid Unison height clamp");
+                *minimum_height
+            }},
+            TargetRootOffset { offset => finite(*offset)?, rotated },
+            TargetAimOffset { offset => finite(*offset)?, rotated },
+            WorldOffset { offset => finite(*offset)?, rotated },
+        ]
         Origin::ActorRoot => return Ok(AttackOrigin::ActorRoot),
         Origin::ActorAim => return Ok(AttackOrigin::ActorAim),
         Origin::TargetRoot => return Ok(AttackOrigin::TargetRoot),
         Origin::TargetAim => return Ok(AttackOrigin::TargetAim),
-        Origin::World(position) => AttackOrigin::World(finite(position)?),
-        Origin::TargetAimHeight { minimum_height } => {
-            ensure!(minimum_height.is_finite(), "invalid Unison height clamp");
-            AttackOrigin::TargetAimHeight { minimum_height }
-        }
-        Origin::TargetRootOffset { offset, rotated } => AttackOrigin::TargetRootOffset {
-            offset: finite(offset)?,
-            rotated,
-        },
-        Origin::TargetAimOffset { offset, rotated } => AttackOrigin::TargetAimOffset {
-            offset: finite(offset)?,
-            rotated,
-        },
-        Origin::WorldOffset { offset, rotated } => AttackOrigin::WorldOffset {
-            offset: finite(offset)?,
-            rotated,
-        },
-    };
+        Origin::World(position) => AttackOrigin::World(finite(*position)?),
+    );
     ensure!(
         !follow,
         "Unison offset effects cannot follow an unshifted anchor"
@@ -48,7 +42,6 @@ pub(super) fn prepare(
     pairs: &[Pair],
     party: &BTreeMap<usize, HostMember<'_>>,
     resources: &mut Resources<'_>,
-    actions: &mut ActionDefinitions,
 ) -> Result<Option<UnisonCombination>> {
     let execution = &combination.execution;
     let performers: Vec<_> = pairs
@@ -135,7 +128,9 @@ pub(super) fn prepare(
             attack.events.sort_by_key(|(at, _)| *at);
             roles[index].push(UnisonRole {
                 actor: actor.actor,
-                action: actions.insert(ActionDefinition::attack(attack, 0)),
+                action: resources
+                    .definitions
+                    .insert(ActionDefinition::attack(attack, 0)),
                 placement: role.placement.map(|p| UnisonPlacement {
                     direction: p.direction,
                     distance: p.distance,
@@ -383,17 +378,7 @@ fn release_weapon(
             .with_context(|| format!("missing combination release bone {name}"))?;
         attack.events.push((
             attack.end_at,
-            AttackEvent::EffectAt {
-                appearance,
-                origin: AttackOrigin::Bone(resonance_battle::MeleeAnchor {
-                    group: None,
-                    resource: actor.model.resource,
-                    bone,
-                }),
-                heading: None,
-                scale: None,
-                follow: false,
-            },
+            crate::battle::model::bone_effect(actor.model, bone, appearance, None),
         ));
     }
     Ok(())

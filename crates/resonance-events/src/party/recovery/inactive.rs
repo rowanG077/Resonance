@@ -349,8 +349,8 @@ impl Loadout {
             .filter_map(|b| b.chord.stored_inputs())
             .collect();
         self.arte_bindings.retain(|(_, old)| {
-            let caster = old.caster.as_ref().unwrap_or(&member.character);
-            (old.chord.is_logical() || member.recorded_binding(caster, &old.technique).is_none())
+            let (caster, arte) = assignments::binding_target(&member.character, old);
+            (old.chord.is_logical() || member.recorded_binding(caster, arte).is_none())
                 && old
                     .chord
                     .stored_inputs()
@@ -367,35 +367,28 @@ impl Loadout {
     ) -> anyhow::Result<()> {
         let owner = &member.character;
         let initial = &data.characters[owner];
+        // Pair each live field with its parked counterpart. The policy determines
+        // how to merge a player's replacement with a returning saved choice.
+        macro_rules! restore {
+            ($policy:ident, $field:ident, $($arg:expr),+) => {
+                $policy(&mut member.$field, &mut self.$field, $($arg),+)
+            };
+        }
         let title_available = |key: &TitleKey| match &data.rules {
-            Some(rules) => rules
-                .titles
-                .get(key)
-                .is_some_and(|title| &title.character == owner),
+            Some(rules) => owns_title(rules, owner, key),
             None => key == &initial.title || initial.titles.contains(key),
         };
-        reconcile(&mut member.titles, &mut self.titles, title_available);
-        required(
-            &mut member.title,
-            &mut self.title,
-            &initial.title,
-            title_available,
-        );
+        restore!(reconcile, titles, title_available);
+        restore!(required, title, &initial.title, title_available);
         let costumes = data
             .namespace
             .as_ref()
             .map(|library| library.catalogue::<resonance_content::costumes::Entry>())
             .transpose()?;
-        required(
-            &mut member.costume,
-            &mut self.costume,
-            &initial.costume,
-            |key| {
-                key == &initial.costume
-                    || costumes
-                        .is_some_and(|c| c.get(key).is_ok_and(|entry| &entry.character == owner))
-            },
-        );
+        restore!(required, costume, &initial.costume, |key| {
+            key == &initial.costume
+                || costumes.is_some_and(|c| c.get(key).is_ok_and(|entry| &entry.character == owner))
+        });
 
         for (index, (slot, old)) in member
             .equipment
@@ -403,12 +396,7 @@ impl Loadout {
             .zip(&mut self.equipment)
             .enumerate()
         {
-            if let Some(key) = slot.take_if(|key| {
-                !data
-                    .items
-                    .get(key)
-                    .is_some_and(|item| item.fits_slot(owner, index))
-            }) {
+            if let Some(key) = slot.take_if(|key| !fits(data, owner, index, key)) {
                 // A second removed mod can occupy the same slot. Keep both items.
                 if let Some(previous) = old.replace(key) {
                     add_item(items, previous, 1);
@@ -423,16 +411,16 @@ impl Loadout {
             }
         }
 
-        reconcile(&mut member.techniques, &mut self.techniques, |key| {
-            initial.allowed_techniques.contains(key)
-        });
-        let available = |key: &ArteKey| !self.techniques.contains(key);
-        reconcile(
-            &mut member.disabled_techniques,
-            &mut self.disabled_techniques,
-            |key| binding_available(data, &member.techniques, &self.techniques, key),
-        );
-        selection(&mut member.unison_arte, &mut self.unison_arte, available);
+        restore!(reconcile, techniques, |key| initial
+            .allowed_techniques
+            .contains(key));
+        restore!(reconcile, disabled_techniques, |key| binding_available(
+            data,
+            &member.techniques,
+            &self.techniques,
+            key
+        ));
+        restore!(selection, unison_arte, |key| !self.techniques.contains(key));
         let ex = data
             .rules
             .as_ref()
@@ -456,16 +444,8 @@ impl Loadout {
             });
         }
         let compound = |key: &ExSkillKey| ex.is_some_and(|rules| rules.compounds.contains_key(key));
-        reconcile(
-            &mut member.compound_ex_skills,
-            &mut self.compound_ex_skills,
-            compound,
-        );
-        reconcile(
-            &mut member.recent_compound_ex_skills,
-            &mut self.recent_compound_ex_skills,
-            compound,
-        );
+        restore!(reconcile, compound_ex_skills, compound);
+        restore!(reconcile, recent_compound_ex_skills, compound);
         Ok(())
     }
 }

@@ -1,16 +1,22 @@
 //! Prepare victory clips and result postures before battle activation.
-use super::{lifecycle::victory_selection::ColetteState, party::Character};
+use super::{lifecycle::victory_selection::ColetteState, model::MotionRole, party::Character};
 use anyhow::{Context, Result, ensure};
 use resonance_battle::{
-    ActorAvailability, ActorId, Battle, Cue, ModelDefinition, MotionBinding, Sound,
+    ActorAvailability, ActorId, Battle, Cue, ModelDefinition, MotionBinding, Pose as BattlePose,
+    Sound,
 };
 use resonance_content::{
     MotionSource, MotionSources,
     animation::{Motion, MotionRef, Skeleton},
     battle_victory::{Event, Performances},
+    characters::Key as CharacterKey,
+    costumes::Key as CostumeKey,
     prepared::Files,
 };
-use std::{collections::BTreeMap, sync::Arc};
+use std::{
+    collections::{BTreeMap, VecDeque},
+    sync::Arc,
+};
 
 const FIRST_VICTORY_CLIP: u16 = 0x100;
 const WEAK_HP_PERCENT: u8 = 25;
@@ -67,8 +73,8 @@ impl PreparedMotions {
 pub(crate) fn prepare_motions(
     files: &Files,
     source: &Performances,
-    character: &resonance_content::characters::Key,
-    costume: &resonance_content::costumes::Key,
+    character: &CharacterKey,
+    costume: &CostumeKey,
     skeleton: &Skeleton,
     cancelled: &impl Fn() -> bool,
 ) -> Result<PreparedMotions> {
@@ -101,7 +107,7 @@ pub(crate) fn prepare_motions(
 
 #[derive(Debug, Clone)]
 pub struct Performance {
-    pub character: resonance_content::characters::Key,
+    pub character: CharacterKey,
     pub selector: u8,
     pub motion: MotionBinding,
     pub timeline: Option<Vec<(u16, Event)>>,
@@ -111,10 +117,10 @@ pub struct Performance {
 #[derive(Clone)]
 pub struct Playing {
     actor: ActorId,
-    performance: Performance,
+    motion: MotionBinding,
     voice: Option<Sound>,
     elapsed: u16,
-    next: usize,
+    events: VecDeque<(u16, Event)>,
 }
 
 impl Playing {
@@ -128,34 +134,28 @@ impl Playing {
         performance: &Performance,
         voice: Option<Sound>,
     ) -> Result<Self> {
+        let motion = performance.motion;
+        let mut events = match &performance.timeline {
+            Some(events) => VecDeque::from(events.clone()),
+            None => {
+                battle.play_victory_pose(actor, motion)?;
+                VecDeque::new()
+            }
+        };
+        // A clip without a timed voice speaks after its other opening events.
+        if voice.is_some() && !events.iter().any(|(_, e)| matches!(e, Event::Voice)) {
+            let at = events.partition_point(|(tick, _)| *tick == 0);
+            events.insert(at, (0, Event::Voice));
+        }
         let mut playing = Self {
             actor,
-            performance: performance.clone(),
+            motion,
             voice,
             elapsed: 0,
-            next: 0,
+            events,
         };
-        if performance.timeline.is_some() {
-            playing.apply(battle)?;
-        } else {
-            battle.play_victory_pose(actor, performance.motion)?;
-        }
-        if !performance
-            .timeline
-            .iter()
-            .flatten()
-            .any(|(_, event)| matches!(event, Event::Voice))
-        {
-            playing.speak(battle)?;
-        }
+        playing.apply(battle)?;
         Ok(playing)
-    }
-
-    fn speak(&self, battle: &mut Battle) -> Result<()> {
-        if let Some(line) = self.voice {
-            battle.request_result_voice(self.actor, line)?;
-        }
-        Ok(())
     }
 
     pub fn advance(&mut self, battle: &mut Battle) -> Result<()> {
@@ -164,37 +164,35 @@ impl Playing {
     }
 
     fn apply(&mut self, battle: &mut Battle) -> Result<()> {
-        let Some(events) = &self.performance.timeline else {
-            return Ok(());
-        };
-        while let Some(&(at, event)) = events.get(self.next) {
-            if at > self.elapsed {
-                break;
-            }
+        let actor = self.actor;
+        let motion = self.motion;
+        while let Some(&(tick, event)) = self.events.front()
+            && tick <= self.elapsed
+        {
             match event {
-                Event::Voice => self.speak(battle)?,
-                Event::Sound(id) => battle.request_result_sound(self.actor, id)?,
-                Event::Expression(expression) => {
-                    battle.set_result_posture(self.actor, None, expression)?;
+                Event::Voice => {
+                    if let Some(line) = self.voice {
+                        battle.request_result_voice(actor, line)?
+                    }
                 }
+                Event::Sound(id) => battle.request_result_sound(actor, id)?,
+                Event::Expression(layers) => battle.set_result_posture(actor, None, layers)?,
                 Event::VoiceExpression { voice, layers } => {
                     if self.voice == Some(voice) {
-                        battle.set_result_posture(self.actor, None, layers)?;
+                        battle.set_result_posture(actor, None, layers)?;
                     }
                 }
                 Event::Idle { blend } => {
-                    battle.play_result_pose(
-                        self.actor,
-                        MotionBinding {
-                            model: self.performance.motion.model,
-                            clip: super::model::MotionRole::Idle.id(),
-                        },
-                        resonance_battle::Pose {
-                            blend,
-                            repeat: true,
-                            ..Default::default()
-                        },
-                    )?;
+                    let idle = MotionBinding {
+                        clip: MotionRole::Idle.id(),
+                        ..motion
+                    };
+                    let pose = BattlePose {
+                        blend,
+                        repeat: true,
+                        ..Default::default()
+                    };
+                    battle.play_result_pose(actor, idle, pose)?;
                 }
                 Event::Pose {
                     start,
@@ -203,22 +201,19 @@ impl Playing {
                     blend,
                     repeat,
                 } => {
-                    battle.play_result_pose(
-                        self.actor,
-                        self.performance.motion,
-                        resonance_battle::Pose {
-                            frame: start,
-                            end,
-                            rate,
-                            blend,
-                            repeat,
-                            loop_start: start,
-                            restart: true,
-                        },
-                    )?;
+                    let pose = BattlePose {
+                        frame: start,
+                        end,
+                        rate,
+                        blend,
+                        repeat,
+                        loop_start: start,
+                        restart: true,
+                    };
+                    battle.play_result_pose(actor, motion, pose)?;
                 }
             }
-            self.next += 1;
+            self.events.pop_front();
         }
         Ok(())
     }
@@ -226,7 +221,7 @@ impl Playing {
 
 #[derive(Debug, Clone)]
 pub struct PostureBinding {
-    character: resonance_content::characters::Key,
+    character: CharacterKey,
     native_role: Option<Character>,
     healthy: Option<MotionBinding>,
     weak: Option<MotionBinding>,
@@ -234,26 +229,23 @@ pub struct PostureBinding {
 
 pub fn prepare_posture(
     files: &Files,
-    character: resonance_content::characters::Key,
+    character: CharacterKey,
     model: Option<&ModelDefinition>,
 ) -> Result<PostureBinding> {
     let motion = |clip| {
-        let Some(model) = model else {
-            return Ok(None);
-        };
-        files.diagnostics().attempt(
-            "result posture",
-            (|| {
-                model.motions.get(&clip).context("missing result posture")?;
-                Ok(MotionBinding {
-                    model: model.resource,
-                    clip,
-                })
-            })(),
-        )
+        let Some(model) = model else { return Ok(None) };
+        let binding = model
+            .motions
+            .get(&clip)
+            .context("missing result posture")
+            .map(|_| MotionBinding {
+                model: model.resource,
+                clip,
+            });
+        files.diagnostics().attempt("result posture", binding)
     };
-    let healthy = motion(super::model::MotionRole::Idle.id())?;
-    let weak = motion(super::model::MotionRole::WeakIdle.id())?.or(healthy);
+    let healthy = motion(MotionRole::Idle.id())?;
+    let weak = motion(MotionRole::WeakIdle.id())?.or(healthy);
     Ok(PostureBinding {
         native_role: files
             .catalogue::<resonance_content::characters::Entry>()?
@@ -269,14 +261,17 @@ pub fn prepare_posture(
 pub fn construct_result_actors(
     battle: &mut Battle,
     leader: ActorId,
-    roster: &[(ActorId, resonance_content::characters::Key)],
+    roster: &[(ActorId, CharacterKey)],
     postures: &[PostureBinding],
     colette_state: ColetteState,
 ) -> Result<Vec<Cue>> {
     let mut cues = Vec::new();
-    for (id, character) in roster {
-        let binding = postures.iter().find(|row| &row.character == character);
-        let id = *id;
+    let mut hide_weapons = false;
+    for &(id, ref character) in roster {
+        let mut bindings = postures.iter().filter(|row| &row.character == character);
+        let binding = bindings.clone().next();
+        let is_colette = |row: &PostureBinding| row.native_role == Some(Character::Colette);
+        hide_weapons |= id == leader && bindings.any(is_colette);
         let actor = battle
             .actors()
             .get(id.index())
@@ -288,8 +283,7 @@ pub fn construct_result_actors(
         let weak = !petrified
             && (!actor.available()
                 || (id != leader && actor.hp_percent() <= i16::from(WEAK_HP_PERCENT)));
-        let sealed = binding.is_some_and(|b| b.native_role == Some(Character::Colette))
-            && colette_state == ColetteState::Sealed;
+        let sealed = binding.is_some_and(is_colette) && colette_state == ColetteState::Sealed;
         cues.extend(battle.reset_result_actor(id)?);
         if !petrified && !weak {
             battle.end_overlimit(id)?;
@@ -309,15 +303,12 @@ pub fn construct_result_actors(
         }
     }
     // Hide weapons only for a selected Colette in her alternate state.
-    if matches!(
-        colette_state,
-        ColetteState::Alternate | ColetteState::Silent
-    ) && roster.iter().any(|(id, character)| {
-        *id == leader
-            && postures.iter().any(|row| {
-                &row.character == character && row.native_role == Some(Character::Colette)
-            })
-    }) {
+    if hide_weapons
+        && matches!(
+            colette_state,
+            ColetteState::Alternate | ColetteState::Silent
+        )
+    {
         battle.hide_result_weapons(leader)?;
     }
     Ok(cues)
@@ -326,8 +317,8 @@ pub fn construct_result_actors(
 pub fn prepare(
     files: &Files,
     source: &Performances,
-    character: resonance_content::characters::Key,
-    costume: resonance_content::costumes::Key,
+    character: CharacterKey,
+    costume: CostumeKey,
     model: &ModelDefinition,
 ) -> Result<(Arc<ModelDefinition>, Vec<Performance>)> {
     prepare_with_motions(files, source, character, costume, model, None)
@@ -336,18 +327,20 @@ pub fn prepare(
 pub(crate) fn prepare_with_motions(
     files: &Files,
     source: &Performances,
-    character: resonance_content::characters::Key,
-    costume: resonance_content::costumes::Key,
+    character: CharacterKey,
+    costume: CostumeKey,
     model: &ModelDefinition,
     retained: Option<&PreparedMotions>,
 ) -> Result<(Arc<ModelDefinition>, Vec<Performance>)> {
     let mut sources = MotionSources::new();
     let mut candidate = model.clone();
     let mut result = Vec::new();
-    let matches = |row: &&resonance_content::battle_victory::Ordinary| {
-        row.character == character && row.costume.as_ref() == Some(&costume)
-    };
-    for row in source.ordinary.iter().filter(matches) {
+    let rows = source
+        .ordinary
+        .iter()
+        .filter(|row| row.character == character && row.costume.as_ref() == Some(&costume));
+    let count = |selector| rows.clone().filter(|row| row.selector == selector).count();
+    for row in rows.clone() {
         if let Some(reason) = &row.unsupported_reason {
             files.diagnostics().report(
                 "native victory capability",
@@ -357,16 +350,7 @@ pub(crate) fn prepare_with_motions(
         }
         let prepared = (|| -> Result<(u16, Arc<Motion>)> {
             ensure!(row.selector < 5, "unknown victory selector");
-            ensure!(
-                source
-                    .ordinary
-                    .iter()
-                    .filter(matches)
-                    .filter(|other| other.selector == row.selector)
-                    .count()
-                    == 1,
-                "duplicate victory selector"
-            );
+            ensure!(count(row.selector) == 1, "duplicate victory selector");
             let (selected, bytes) = motion_input(files, &row.motion)?;
             let motion = match retained
                 .and_then(|retained| retained.get(&selected, &bytes, &candidate.skeleton))
@@ -376,42 +360,41 @@ pub(crate) fn prepare_with_motions(
             };
             if let Some(events) = &row.timeline {
                 ensure!(
-                    !events.is_empty() && events[0].0 == 0,
+                    events.first().is_some_and(|e| e.0 == 0),
                     "victory timeline has no opening event"
                 );
                 ensure!(
-                    events.windows(2).all(|pair| pair[0].0 <= pair[1].0),
+                    events.is_sorted_by_key(|e| e.0),
                     "unordered victory timeline"
                 );
+                let voices = events.iter().filter(|(_, e)| matches!(e, Event::Voice));
                 ensure!(
-                    events
-                        .iter()
-                        .filter(|(_, event)| matches!(event, Event::Voice))
-                        .count()
-                        <= 1,
+                    voices.count() <= 1,
                     "multiple voice requests in one victory timeline"
                 );
+                let duration = motion.duration_frames;
                 for &(_, event) in events {
-                    if matches!(event, Event::Idle { .. }) {
-                        candidate
-                            .motions
-                            .get(&super::model::MotionRole::Idle.id())
-                            .context("victory completion idle is not prepared")?;
-                    }
-                    if let Event::Pose {
-                        start, end, rate, ..
-                    } = event
-                    {
-                        ensure!(
-                            start.is_finite()
-                                && (0. ..motion.duration_frames).contains(&start)
-                                && end.is_none_or(|end| end.is_finite()
-                                    && end > start
-                                    && end <= motion.duration_frames)
-                                && rate.is_finite()
-                                && (0.01..=4.).contains(&rate),
-                            "victory pose exceeds its clip"
-                        );
+                    match event {
+                        Event::Idle { .. } => {
+                            candidate
+                                .motions
+                                .get(&MotionRole::Idle.id())
+                                .context("victory completion idle is not prepared")?;
+                        }
+                        Event::Pose {
+                            start, end, rate, ..
+                        } => {
+                            let ending =
+                                |end: f32| end.is_finite() && end > start && end <= duration;
+                            ensure!(
+                                start.is_finite()
+                                    && (0. ..duration).contains(&start)
+                                    && end.is_none_or(ending)
+                                    && (0.01..=4.).contains(&rate),
+                                "victory pose exceeds its clip"
+                            );
+                        }
+                        _ => {}
                     }
                 }
             }

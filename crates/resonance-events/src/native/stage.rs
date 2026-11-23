@@ -1,14 +1,8 @@
-use super::{NativeHost, answer, require};
+use super::{NativeHost, Reply, answer, require};
 use symphonia_script::NativeCall;
-use symphonia_script::vm::{Memory, NativeResult};
 
 impl NativeHost<'_> {
-    pub(super) fn stage(
-        &mut self,
-        call: NativeCall,
-        arguments: &[i32],
-        _: &mut Memory,
-    ) -> Result<NativeResult, String> {
+    pub(super) fn stage(&mut self, call: NativeCall, arguments: &[i32]) -> Reply {
         let stage = self
             .world
             .battle_event

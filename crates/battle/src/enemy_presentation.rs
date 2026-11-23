@@ -2,23 +2,19 @@
 use crate::{
     Actor, ActorId, Battle, BattleClock, CameraPose, Cue, ResourceId, Side, UnisonFeedback,
 };
+use crate::{
+    CommonPose::Idle, EffectAppearance, ModelRequest as Model, MotionBinding, Sound,
+    TransitionFrame, VoicePriority,
+};
 use anyhow::{Result, ensure};
-use resonance_content::battle_enemy::EntranceCue;
-type Presentation = resonance_content::battle_enemy::Presentation<
-    resonance_content::characters::Key,
-    crate::Sound,
-    crate::EffectAppearance,
->;
-type OpeningDefinition = resonance_content::battle_enemy::Opening<
-    resonance_content::characters::Key,
-    crate::Sound,
-    crate::EffectAppearance,
->;
-type Entrance = resonance_content::battle_enemy::Entrance<
-    resonance_content::characters::Key,
-    crate::Sound,
-    crate::EffectAppearance,
->;
+use resonance_content::{
+    battle_enemy::{self as enemy, EntranceCue},
+    characters::Key,
+};
+
+type Presentation = enemy::Presentation<Key, Sound, EffectAppearance>;
+type OpeningDefinition = enemy::Opening<Key, Sound, EffectAppearance>;
+type Entrance = enemy::Entrance<Key, Sound, EffectAppearance>;
 
 // Scene time is measured in fixed battle updates, independently of audio playback.
 const OPENING_TAIL: u16 = 30;
@@ -61,32 +57,58 @@ struct Opening {
 }
 
 impl Opening {
-    fn flash(&self) -> Option<crate::TransitionFrame> {
-        let OpeningDefinition::Entrance(entrance) = &self.definition else {
-            return None;
-        };
-        let flash = entrance.flash?;
+    fn entrance(&self) -> Option<&Entrance> {
+        match &self.definition {
+            OpeningDefinition::Entrance(e) => Some(e),
+            _ => None,
+        }
+    }
+
+    fn duration(&self) -> u16 {
+        match &self.definition {
+            OpeningDefinition::Voice(voice) => voice.ticks + OPENING_TAIL,
+            OpeningDefinition::Entrance(e) => e.ticks,
+        }
+    }
+
+    fn flash(&self) -> Option<TransitionFrame> {
+        let flash = self.entrance()?.flash?;
         let age = self.age.checked_sub(flash.tick)?;
-        let rise = 255_u16.div_ceil(u16::from(flash.step));
+        let step = u16::from(flash.step);
+        let rise = 255_u16.div_ceil(step);
         // Completing the rise takes one update before the authored hold begins.
-        let plateau = rise + 1 + u16::from(flash.hold);
+        let fall = age.saturating_sub(rise + 1 + u16::from(flash.hold));
+        if fall > rise {
+            return None;
+        }
         let alpha = if age <= rise {
-            (age * u16::from(flash.step)).min(255) as u8
-        } else if age <= plateau {
-            255
+            (age * step).min(255)
         } else {
-            let fall = age - plateau;
-            if fall > rise {
-                return None;
-            }
-            255_u16.saturating_sub(fall * u16::from(flash.step)) as u8
+            255_u16.saturating_sub(fall * step)
         };
-        Some(crate::TransitionFrame {
+        Some(TransitionFrame {
             color: flash.color,
-            alpha,
+            alpha: alpha as u8,
             wipe: None,
         })
     }
+}
+fn announcement(actor: ActorId, sound: Sound, position: [f32; 3]) -> Cue {
+    Cue::Voice {
+        actor,
+        sound,
+        priority: VoicePriority::Announcement,
+        action: None,
+        position,
+        centered: true,
+        timing: Default::default(),
+    }
+}
+
+fn enemy_alive(actors: &[Actor]) -> bool {
+    actors
+        .iter()
+        .any(|a| a.side == Side::Enemy && a.available())
 }
 
 #[derive(Clone)]
@@ -114,41 +136,42 @@ impl State {
         definitions: &[EnemyPresentation],
         entry: bool,
     ) -> Self {
-        let first_enemy = actors.iter().position(|actor| actor.side == Side::Enemy);
-        let opening = definitions.iter().find_map(|prepared| {
-            let definition = (entry && Some(prepared.actor.index()) == first_enemy)
-                .then_some(prepared.definition.opening.as_ref())
-                .flatten()?;
-            let mut anchor = actors[prepared.actor.index()].effect_origin();
-            if let OpeningDefinition::Entrance(entrance) = definition
-                && let Some(staging) = &entrance.staging
+        let first = actors.iter().position(|a| a.side == Side::Enemy);
+        let opening = definitions.iter().find_map(|p| {
+            let i = p.actor.index();
+            if !entry || Some(i) != first {
+                return None;
+            }
+            let definition = p.definition.opening.as_ref()?;
+            let mut anchor = actors[i].effect_origin();
+            if let OpeningDefinition::Entrance(e) = definition
+                && let Some(stage) = &e.staging
             {
-                let speaker = prepared.speaker.expect("prepared entrance speaker");
-                actors[speaker.index()].position = staging.party_positions[0];
-                let mut positions = staging.party_positions.iter().skip(1);
+                // The speaker takes slot zero. Everyone else keeps formation order.
+                let speaker = p.speaker.expect("prepared entrance speaker").index();
+                let mut positions = stage.party_positions.iter().copied();
+                actors[speaker].position = positions.next().expect("prepared entrance positions");
                 for (index, actor) in actors.iter_mut().enumerate() {
-                    if actor.side == Side::Party && index != speaker.index() {
-                        actor.position = *positions.next().expect("prepared entrance positions");
+                    if index != speaker && actor.side == Side::Party {
+                        actor.position = positions.next().expect("prepared entrance positions");
                     }
                 }
-                let enemy = &mut actors[prepared.actor.index()];
-                enemy.position = staging.enemy_position;
-                if let Some(heading) = staging.enemy_heading {
-                    enemy.heading = heading;
+                anchor = stage.enemy_position;
+                actors[i].position = anchor;
+                if let Some(heading) = stage.enemy_heading {
+                    actors[i].heading = heading;
                 }
-                anchor = staging.enemy_position;
             }
+            let party_anchor = p.speaker.map_or([0.; 3], |id| actors[id.index()].position);
             Some(Opening {
-                actor: prepared.actor,
+                actor: p.actor,
+                model: p.model,
                 definition: definition.clone(),
-                model: prepared.model,
-                anchor,
-                speaker: prepared.speaker,
-                speaker_model: prepared.speaker_model,
-                party_anchor: prepared
-                    .speaker
-                    .map_or([0.; 3], |id| actors[id.index()].position),
+                speaker: p.speaker,
+                speaker_model: p.speaker_model,
                 age: 0,
+                anchor,
+                party_anchor,
             })
         });
         Self {
@@ -186,73 +209,53 @@ impl State {
     }
 
     pub(crate) fn delays_departure(&self, actors: &[Actor]) -> bool {
-        self.holding()
-            || (self.enemies.iter().any(|enemy| !enemy.finished)
-                && !actors
-                    .iter()
-                    .any(|actor| actor.side == Side::Enemy && actor.available()))
+        self.holding() || self.enemies.iter().any(|e| !e.finished) && !enemy_alive(actors)
     }
 
     pub(crate) fn camera(&self) -> Option<CameraPose> {
-        self.opening.as_ref().map(|opening| {
-            let mut focus = opening.anchor;
-            let (eye, yaw, horizontal) = match &opening.definition {
-                OpeningDefinition::Voice(_) => {
-                    focus[1] += -20. + 0.1 * f32::from(opening.age);
-                    (
-                        [focus[0] - 1050., 1500. * 5_f32.to_radians().sin(), focus[2]],
-                        180.,
-                        1050.,
-                    )
+        let opening = self.opening.as_ref()?;
+        let age = opening.age;
+        let mut focus = opening.anchor;
+        let (eye, yaw, horizontal) = if let Some(entrance) = opening.entrance() {
+            let shots = entrance
+                .staging
+                .as_ref()
+                .map(|stage| stage.shots.as_slice())
+                .unwrap_or_default();
+            let mut vertical = 0.;
+            let (c, t) = if let Some(&(at, shot)) = shots.iter().rev().find(|(at, _)| *at <= age) {
+                if shot.party {
+                    focus = opening.party_anchor;
                 }
-                OpeningDefinition::Entrance(entrance) => {
-                    let shot = entrance.staging.as_ref().and_then(|stage| {
-                        stage.shots.iter().rev().find(|(at, _)| *at <= opening.age)
-                    });
-                    let (camera, age, lateral, vertical) = if let Some((at, shot)) = shot {
-                        if shot.party {
-                            focus = opening.party_anchor;
-                        }
-                        let age = f32::from(opening.age.saturating_sub(*at));
-                        (
-                            shot.camera,
-                            age,
-                            shot.lateral + shot.lateral_step * age,
-                            shot.vertical + shot.vertical_step * age,
-                        )
-                    } else {
-                        (
-                            entrance.camera,
-                            f32::from(opening.age.saturating_sub(1)),
-                            0.,
-                            0.,
-                        )
-                    };
-                    focus[2] += lateral;
-                    let yaw = (camera.yaw + camera.yaw_step * age)
-                        .min(camera.maximum_yaw.unwrap_or(f32::INFINITY));
-                    let elevation = (camera.elevation + camera.elevation_step * age)
-                        .max(camera.minimum_elevation);
-                    focus[1] = camera.focus_height + camera.focus_height_step * age + vertical;
-                    (
-                        [
-                            focus[0] + camera.radius * yaw.to_radians().cos(),
-                            camera.height_radius * elevation.to_radians().sin() + vertical,
-                            focus[2] + camera.radius * yaw.to_radians().sin(),
-                        ],
-                        yaw,
-                        camera.radius,
-                    )
-                }
+                let t = f32::from(age - at);
+                focus[2] += shot.lateral + shot.lateral_step * t;
+                vertical = shot.vertical + shot.vertical_step * t;
+                (shot.camera, t)
+            } else {
+                (entrance.camera, f32::from(age.saturating_sub(1)))
             };
-            let vertical = eye[1] - focus[1];
-            CameraPose {
-                eye,
-                focus,
-                pitch: vertical.atan2(horizontal).to_degrees(),
-                yaw,
-                radius: horizontal.hypot(vertical),
-            }
+
+            let yaw = (c.yaw + c.yaw_step * t).min(c.maximum_yaw.unwrap_or(f32::INFINITY));
+            let elevation = (c.elevation + c.elevation_step * t).max(c.minimum_elevation);
+            focus[1] = c.focus_height + c.focus_height_step * t + vertical;
+            let eye = [
+                focus[0] + c.radius * yaw.to_radians().cos(),
+                c.height_radius * elevation.to_radians().sin() + vertical,
+                focus[2] + c.radius * yaw.to_radians().sin(),
+            ];
+            (eye, yaw, c.radius)
+        } else {
+            focus[1] += -20. + 0.1 * f32::from(age);
+            let eye = [focus[0] - 1050., 1500. * 5_f32.to_radians().sin(), focus[2]];
+            (eye, 180., 1050.)
+        };
+        let vertical = eye[1] - focus[1];
+        Some(CameraPose {
+            eye,
+            focus,
+            pitch: vertical.atan2(horizontal).to_degrees(),
+            yaw,
+            radius: horizontal.hypot(vertical),
         })
     }
 
@@ -266,27 +269,22 @@ impl State {
             ..Default::default()
         };
         if let Some(opening) = &self.opening {
-            match &opening.definition {
-                OpeningDefinition::Entrance(entrance) => {
-                    frame.hide_party = entrance
-                        .staging
-                        .as_ref()
-                        .map_or(!entrance.show_party, |staging| {
-                            staging.hide_party_at.is_some_and(|at| opening.age >= at)
-                        });
-                    frame.hidden_enemy = entrance
-                        .reveal_at
-                        .is_some_and(|at| opening.age < at)
-                        .then_some(opening.actor);
-                    frame.hide_hud = !entrance.show_hud;
-                    frame.hide_combat_indicators = entrance.hide_combat_indicators;
-                    frame.letterbox = entrance.letterbox.min(opening.age);
-                    frame.flash = opening.flash();
-                }
-                OpeningDefinition::Voice(_) => {
-                    frame.hide_party = true;
-                    frame.hide_hud = true;
-                }
+            if let Some(e) = opening.entrance() {
+                let age = opening.age;
+                frame.hide_party = e.staging.as_ref().map_or(!e.show_party, |stage| {
+                    stage.hide_party_at.is_some_and(|at| age >= at)
+                });
+                frame.hidden_enemy = e
+                    .reveal_at
+                    .is_some_and(|at| age < at)
+                    .then_some(opening.actor);
+                frame.hide_hud = !e.show_hud;
+                frame.hide_combat_indicators = e.hide_combat_indicators;
+                frame.letterbox = e.letterbox.min(age);
+                frame.flash = opening.flash();
+            } else {
+                frame.hide_party = true;
+                frame.hide_hud = true;
             }
         }
         Some(frame)
@@ -334,38 +332,34 @@ impl State {
 
 impl crate::PreparedBattle {
     pub fn with_enemy_presentations(mut self, definitions: Vec<EnemyPresentation>) -> Result<Self> {
-        let mut actors = std::collections::BTreeSet::new();
-        for prepared in &definitions {
-            let actor = prepared.actor;
-            let definition = &prepared.definition;
+        let mut seen = std::collections::BTreeSet::new();
+        let on_side =
+            |id: ActorId, side| self.actors.get(id.index()).is_some_and(|a| a.side == side);
+        let party = self.actors.iter().filter(|a| a.side == Side::Party).count();
+        for p in &definitions {
+            let d = &p.definition;
             ensure!(
-                self.actors
-                    .get(actor.index())
-                    .is_some_and(|actor| actor.side == Side::Enemy)
-                    && actors.insert(actor),
+                on_side(p.actor, Side::Enemy) && seen.insert(p.actor),
                 "enemy presentation requires distinct enemy actors"
             );
+            let valid = match &d.opening {
+                None => true,
+                Some(OpeningDefinition::Voice(voice)) => voice.ticks < u16::MAX - OPENING_TAIL,
+                Some(OpeningDefinition::Entrance(e)) => {
+                    (1..u16::MAX).contains(&e.ticks)
+                        && e.reveal_at.is_none_or(|at| at <= e.ticks)
+                        && e.gravity.is_finite()
+                        && e.flash.is_none_or(|f| f.step != 0)
+                }
+            };
             ensure!(
-                definition.defeat.ticks <= u16::MAX - DEFEAT_FEEDBACK_TAIL
-                    && definition
-                        .opening
-                        .as_ref()
-                        .is_none_or(|opening| match opening {
-                            OpeningDefinition::Voice(voice) =>
-                                voice.ticks < u16::MAX - OPENING_TAIL,
-                            OpeningDefinition::Entrance(entrance) =>
-                                entrance.ticks > 0
-                                    && entrance.ticks < u16::MAX
-                                    && entrance.reveal_at.is_none_or(|at| at <= entrance.ticks)
-                                    && entrance.gravity.is_finite()
-                                    && entrance.flash.is_none_or(|flash| flash.step != 0),
-                        }),
+                d.defeat.ticks <= u16::MAX - DEFEAT_FEEDBACK_TAIL && valid,
                 "invalid enemy presentation timing or motion"
             );
-            let Some(OpeningDefinition::Entrance(entrance)) = &definition.opening else {
+            let Some(OpeningDefinition::Entrance(e)) = &d.opening else {
                 continue;
             };
-            for &(tick, cue) in &entrance.cues {
+            for &(tick, cue) in &e.cues {
                 if let EntranceCue::AnimationRate(rate) = cue {
                     ensure!(
                         resonance_content::battle_action::valid_animation_rate(rate),
@@ -373,34 +367,21 @@ impl crate::PreparedBattle {
                     );
                 }
             }
-            if let Some(staging) = &entrance.staging {
+            if let Some(stage) = &e.staging {
                 ensure!(
-                    prepared.speaker.is_some_and(|speaker| self
-                        .actors
-                        .get(speaker.index())
-                        .is_some_and(|actor| actor.side == Side::Party)),
+                    p.speaker.is_some_and(|id| on_side(id, Side::Party)),
                     "entrance conversation requires its party speaker"
                 );
+                let positions = &stage.party_positions;
+                let shots = &stage.shots;
+                let mut coords = positions.iter().flatten().chain(&stage.enemy_position);
                 ensure!(
-                    staging.party_positions.len()
-                        >= self
-                            .actors
-                            .iter()
-                            .filter(|actor| actor.side == Side::Party)
-                            .count()
-                        && staging
-                            .party_positions
-                            .iter()
-                            .flatten()
-                            .chain(staging.enemy_position.iter())
-                            .all(|coordinate| coordinate.is_finite())
-                        && staging.enemy_heading.is_none_or(f32::is_finite)
-                        && staging.shots.first().is_some_and(|(at, _)| *at == 0)
-                        && staging
-                            .shots
-                            .windows(2)
-                            .all(|shots| shots[0].0 < shots[1].0)
-                        && staging.shots.iter().all(|(at, _)| *at < entrance.ticks),
+                    positions.len() >= party
+                        && coords.all(|x| x.is_finite())
+                        && stage.enemy_heading.is_none_or(f32::is_finite)
+                        && shots.first().is_some_and(|(at, _)| *at == 0)
+                        && shots.windows(2).all(|pair| pair[0].0 < pair[1].0)
+                        && shots.iter().all(|(at, _)| *at < e.ticks),
                     "invalid entrance conversation staging"
                 );
             }
@@ -434,177 +415,132 @@ impl Battle {
         Ok(())
     }
 
-    fn advance_entrance(&mut self, opening: &Opening, entrance: &Entrance, cues: &mut Vec<Cue>) {
+    fn advance_entrance(&mut self, opening: &Opening, e: &Entrance, cues: &mut Vec<Cue>) {
+        use EntranceCue::*;
         let id = opening.actor;
-        if opening.age == 0 && entrance.staging.is_some() {
-            let speaker = opening.speaker.expect("prepared entrance speaker");
-            self.model_requests.push(crate::ModelRequest::Common {
-                actor: speaker,
-                pose: crate::CommonPose::Idle,
-            });
-        }
-        let actor = &mut self.actors[id.index()];
-        if opening.age == 0 {
-            actor.movement.gravity = entrance.gravity;
+        let age = opening.age;
+        let speaker = || opening.speaker.expect("prepared entrance speaker");
+        if age == 0 {
+            if e.staging.is_some() {
+                self.request_common(speaker(), Idle);
+            }
+            self.actors[id.index()].movement.gravity = e.gravity;
             // Entrance cues and motion completion select the pose throughout the shot.
             if let Some(models) = &mut self.models {
-                models.preserve_pose_through(id, self.update + u64::from(entrance.ticks));
+                models.preserve_pose_through(id, self.update + u64::from(e.ticks));
             }
         }
-        // A movement sequence owns the pose until another cue replaces it.
-        // Otherwise a finished, grounded entrance pose blends back into idle.
-        if entrance.launches.is_empty()
-            && !actor.airborne()
-            && let Some(motion) = self
-                .models
-                .as_ref()
-                .and_then(|models| models.entrance_idle(id))
+        // Movement owns the pose until replaced. Otherwise grounded enemies
+        // blend back to idle after the entrance pose finishes.
+        if e.launches.is_empty()
+            && !self.actors[id.index()].airborne()
+            && let Some(motion) = self.models.as_ref().and_then(|m| m.entrance_idle(id))
         {
-            self.model_requests.push(crate::ModelRequest::Play {
-                actor: id,
-                motion,
-                pose: crate::Pose {
+            self.request_pose(
+                id,
+                Some(motion),
+                crate::Pose {
                     repeat: true,
                     blend: 15,
                     ..Default::default()
                 },
-            });
+            );
         }
-        for &(age, vertical) in &entrance.launches {
-            if age == opening.age {
+        let actor = &mut self.actors[id.index()];
+        for &(at, vertical) in &e.launches {
+            if at == age {
                 actor.movement.vertical = vertical;
             }
         }
         actor.movement.integrate(&mut actor.position);
         crate::movement::floor(actor);
-        for &(_, event) in entrance
-            .cues
-            .iter()
-            .filter(|(tick, _)| *tick == opening.age + 1)
-        {
+
+        // Launches use actor age, presentation cues use the displayed update.
+        let models = &mut self.model_requests;
+        for &(_, event) in e.cues.iter().filter(|(tick, _)| *tick == age + 1) {
             match event {
-                EntranceCue::Height(height) => actor.position[1] = height,
-                EntranceCue::Vertical(vertical) => actor.movement.vertical = vertical,
-                EntranceCue::AnimationRate(rate) => self
-                    .model_requests
-                    .push(crate::ModelRequest::AnimationRate { actor: id, rate }),
-                EntranceCue::Pose {
+                Height(y) => actor.position[1] = y,
+                Vertical(y) => actor.movement.vertical = y,
+                AnimationRate(rate) => models.push(Model::AnimationRate { actor: id, rate }),
+                Pose {
                     clip,
                     rate,
                     repeat,
                     blend,
-                } => self.model_requests.push(crate::ModelRequest::Play {
-                    actor: id,
-                    motion: crate::MotionBinding {
-                        model: opening.model,
-                        clip,
-                    },
-                    pose: crate::Pose {
+                }
+                | PartyPose {
+                    clip,
+                    rate,
+                    repeat,
+                    blend,
+                } => {
+                    let (actor, model) = if matches!(event, PartyPose { .. }) {
+                        (
+                            speaker(),
+                            opening
+                                .speaker_model
+                                .expect("prepared entrance speaker model"),
+                        )
+                    } else {
+                        (id, opening.model)
+                    };
+                    let motion = MotionBinding { model, clip };
+                    let pose = crate::Pose {
                         rate,
                         repeat,
                         blend,
                         ..Default::default()
-                    },
+                    };
+                    models.push(Model::Play {
+                        actor,
+                        motion,
+                        pose,
+                    });
+                }
+                Expression(expression) => models.push(Model::Expression {
+                    actor: id,
+                    layers: [expression, 0, 0, 0],
                 }),
-                EntranceCue::StageTint {
+                ActiveExpression | PartyActiveExpression => {
+                    let actor = if matches!(event, ActiveExpression) {
+                        id
+                    } else {
+                        speaker()
+                    };
+                    models.push(Model::ActiveExpression { actor });
+                }
+                Voice(sound) => cues.push(announcement(id, sound, actor.audio_position())),
+                PartyVoice(sound) => {
+                    cues.push(announcement(speaker(), sound, opening.party_anchor))
+                }
+                StageTint {
                     color,
                     duration,
                     step,
                 } => {
-                    cues.push(Cue::InitializedStageTint {
-                        tint: crate::StageTint { color, duration },
-                        step,
-                    });
+                    let tint = crate::StageTint { color, duration };
+                    cues.push(Cue::InitializedStageTint { tint, step });
                 }
-                EntranceCue::Feedback {
+                Feedback {
                     duration,
                     limit,
                     alpha,
                 } => {
-                    self.enemy_presentation
-                        .feedback(duration.saturating_sub(1), limit, alpha);
-                    if let Some(feedback) = &mut self.enemy_presentation.feedback {
-                        feedback.expansion = 1.min(limit);
+                    let scene = &mut self.enemy_presentation;
+                    scene.feedback(duration.saturating_sub(1), limit, alpha);
+                    if let Some(f) = &mut scene.feedback {
+                        f.expansion = 1.min(limit);
                     }
                 }
-                EntranceCue::Expression(expression) => {
-                    self.model_requests.push(crate::ModelRequest::Expression {
-                        actor: id,
-                        layers: [expression, 0, 0, 0],
-                    })
-                }
-                EntranceCue::ActiveExpression => self
-                    .model_requests
-                    .push(crate::ModelRequest::ActiveExpression { actor: id }),
-                EntranceCue::Effect(appearance) => {
-                    cues.push(Cue::InitializedEffect(crate::EffectRequest {
-                        owner: id,
-                        target: id,
-                        appearance,
-                        origin: actor.position,
-                        heading: actor.heading,
-                        follow: Some(crate::EffectFollow::Actor(id)),
-                        scale: actor.effect_scale,
-                        tint: Default::default(),
-                    }))
-                }
-                EntranceCue::Voice(sound) => cues.push(Cue::Voice {
-                    action: None,
-                    actor: id,
-                    sound,
-                    priority: crate::VoicePriority::Announcement,
-                    position: actor.audio_position(),
-                    centered: true,
-                    timing: Default::default(),
-                }),
-                EntranceCue::PartyVoice(sound) => {
-                    let speaker = opening.speaker.expect("prepared entrance speaker");
-                    cues.push(Cue::Voice {
-                        action: None,
-                        actor: speaker,
-                        sound,
-                        priority: crate::VoicePriority::Announcement,
-                        position: opening.party_anchor,
-                        centered: true,
-                        timing: Default::default(),
-                    });
-                }
-                EntranceCue::PartyActiveExpression => {
-                    self.model_requests
-                        .push(crate::ModelRequest::ActiveExpression {
-                            actor: opening.speaker.expect("prepared entrance speaker"),
-                        })
-                }
-                EntranceCue::PartyPose {
-                    clip,
-                    rate,
-                    repeat,
-                    blend,
-                } => {
-                    self.model_requests.push(crate::ModelRequest::Play {
-                        actor: opening.speaker.expect("prepared entrance speaker"),
-                        motion: crate::MotionBinding {
-                            model: opening
-                                .speaker_model
-                                .expect("prepared entrance speaker model"),
-                            clip,
-                        },
-                        pose: crate::Pose {
-                            rate,
-                            repeat,
-                            blend,
-                            ..Default::default()
-                        },
-                    });
-                }
-                EntranceCue::Dissolve => self.enemy_presentation.dissolve = u8::MAX,
-                EntranceCue::Sound(sound) => cues.push(Cue::Sound {
+                Effect(appearance) => cues.push(actor.effect_at_root(id, appearance)),
+                Dissolve => self.enemy_presentation.dissolve = u8::MAX,
+                Sound(sound) => cues.push(Cue::Sound {
                     actor: id,
                     sound,
                     position: actor.position,
                     priority: 2,
                 }),
-                EntranceCue::Shake {
+                Shake {
                     duration,
                     amplitude,
                 } => cues.push(Cue::Shake {
@@ -618,100 +554,74 @@ impl Battle {
 
     /// Returns true only when this update belongs to the opening or defeat hold.
     pub(crate) fn advance_enemy_presentation(&mut self, cues: &mut Vec<Cue>) -> Result<bool> {
-        self.enemy_presentation.tick_feedback();
-        if self
-            .enemy_presentation
-            .opening
-            .as_ref()
-            .is_some_and(|opening| matches!(&opening.definition, OpeningDefinition::Entrance(entrance) if opening.age < entrance.ticks))
-        {
-            for index in 0..self.actors.len() {
-                self.advance_actor_common(index, cues)?;
+        let scene = &mut self.enemy_presentation;
+        scene.tick_feedback();
+        if let Some(opening) = &scene.opening {
+            let end = opening.duration();
+            let entrance = opening.entrance().is_some();
+            if entrance && opening.age < end {
+                // Common updates must still see the opening active.
+                for i in 0..self.actors.len() {
+                    self.advance_actor_common(i, cues)?;
+                }
             }
-        }
-        if let Some(mut opening) = self.enemy_presentation.opening.take() {
+            let mut opening = self.enemy_presentation.opening.take().unwrap();
             self.clock = BattleClock::Running;
-            let end = match &opening.definition {
+            if opening.age == end {
+                if entrance && let Some(speaker) = opening.speaker {
+                    self.request_common(speaker, Idle);
+                }
+                self.restore_combat_camera()?;
+                return Ok(false);
+            }
+            match &opening.definition {
+                OpeningDefinition::Entrance(e) => self.advance_entrance(&opening, e, cues),
                 OpeningDefinition::Voice(voice) => {
-                    if opening.age == voice.ticks + OPENING_TAIL {
-                        self.restore_combat_camera()?;
-                        return Ok(false);
-                    }
                     if opening.age == 0
                         && let Some(sound) = voice.sound
                     {
-                        cues.push(Cue::Voice {
-                            action: None,
-                            actor: opening.actor,
+                        let id = opening.actor;
+                        cues.push(announcement(
+                            id,
                             sound,
-                            priority: crate::VoicePriority::Announcement,
-                            position: self.actors[opening.actor.index()].audio_position(),
-                            centered: true,
-                            timing: Default::default(),
-                        });
+                            self.actors[id.index()].audio_position(),
+                        ));
                     }
-                    voice.ticks + OPENING_TAIL
-                }
-                OpeningDefinition::Entrance(entrance) => {
-                    if opening.age == entrance.ticks {
-                        if let Some(speaker) = opening.speaker {
-                            self.model_requests.push(crate::ModelRequest::Common {
-                                actor: speaker,
-                                pose: crate::CommonPose::Idle,
-                            });
-                        }
-                        self.restore_combat_camera()?;
-                        return Ok(false);
+                    if opening.age + 1 == end {
+                        self.enemy_presentation.dissolve = u8::MAX;
                     }
-                    self.advance_entrance(&opening, entrance, cues);
-                    entrance.ticks
                 }
-            };
+            }
             opening.age += 1;
-            if opening.age == end && matches!(opening.definition, OpeningDefinition::Voice(_)) {
-                self.enemy_presentation.dissolve = u8::MAX;
-            }
-            if opening.age <= end {
-                self.enemy_presentation.opening = Some(opening);
-            } else {
-                self.restore_combat_camera()?;
-            }
+            self.enemy_presentation.opening = Some(opening);
             return Ok(true);
         }
-        if let Some(ticks) = self.enemy_presentation.hold {
+        if let Some(ticks) = scene.hold {
             self.clock = BattleClock::DefeatHold;
-            self.enemy_presentation.hold = ticks.checked_sub(1);
+            scene.hold = ticks.checked_sub(1);
             return Ok(true);
         }
-        if self
-            .actors
-            .iter()
-            .any(|actor| actor.side == Side::Enemy && actor.available())
-        {
-            self.enemy_presentation.continue_combat(&self.actors);
+        if enemy_alive(&self.actors) {
+            scene.continue_combat(&self.actors);
             return Ok(false);
         }
-        let unison_active = self.unison.active();
-        let mut voice_ticks: Option<u16> = None;
-        for enemy in &mut self.enemy_presentation.enemies {
-            if enemy.finished {
-                continue;
-            }
-            self.enemy_presentation.defeat_started = !unison_active;
+        let unison = self.unison.active();
+        let mut ticks = 0;
+        for enemy in scene.enemies.iter_mut().filter(|e| !e.finished) {
+            scene.defeat_started = !unison;
             if enemy.disabled_ticks == DEFEAT_DELAY {
                 enemy.finished = true;
-                voice_ticks = Some(voice_ticks.unwrap_or(0).max(enemy.voice_ticks));
+                ticks = ticks.max(enemy.voice_ticks);
             } else {
                 enemy.disabled_ticks += 1;
             }
         }
-        if let Some(ticks) = voice_ticks.filter(|&ticks| ticks != 0) {
-            self.enemy_presentation
-                .feedback(ticks + DEFEAT_FEEDBACK_TAIL - 1, 2, 176);
-            // The actors finish this update. The fade sees the hold immediately.
-            // A performance that starts during Unison leaves its clock in charge.
-            if !unison_active {
-                self.enemy_presentation.hold = Some(ticks);
+        if ticks > 0 {
+            scene.feedback(ticks + DEFEAT_FEEDBACK_TAIL - 1, 2, 176);
+            // Actors finish this update, but the fade sees the hold immediately.
+            // A performance starting during Unison leaves its clock in charge.
+            if !unison {
+                scene.hold = Some(ticks);
             }
         }
         Ok(false)

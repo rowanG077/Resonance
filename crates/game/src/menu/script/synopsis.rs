@@ -3,9 +3,7 @@ use super::*;
 use resonance_content::menu_data::SYNOPSIS_MONTHS;
 
 menu_reads! {
-    synopsis::count() -> I32 => |h| {
-        scalar(h.page(Page::Synopsis)?.synopsis_count() as i32)
-    };
+    synopsis::count() -> I32 => |h| { h.page(Page::Synopsis)?.synopsis_count() as i32 };
     synopsis::entry(row: usize) => |h, t| {
         let menu = h.page(Page::Synopsis)?;
         let (entry, record) = menu.synopsis_entry_at(row).script()?;
@@ -46,6 +44,6 @@ menu_api! {
                 -1
             }
         };
-        scalar(count)
+        count
     };
 }

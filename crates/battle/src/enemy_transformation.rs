@@ -1,5 +1,7 @@
 //! Health stages retain their choices and capability changes after healing.
 use crate::{ActorId, Battle, EnemyBehavior, EnemyChoiceId, ModelRequest};
+use EnemyBehavior::{HealthStage, ReplaceWeapon, Transformation};
+use State::*;
 use anyhow::Result;
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -8,59 +10,62 @@ pub(crate) enum State {
     Grounded,
     Revealed,
     Airborne,
+    Shifted,
+    WeaponReplaced,
+}
+
+impl ActorId {
+    pub(crate) fn reveal_bones(self, bones: &[u16], visible: bool) -> ModelRequest {
+        let scale = if visible { [1.; 3] } else { [0.; 3] };
+        let scales = bones.iter().map(|&id| (id, scale)).collect();
+        ModelRequest::BoneScales {
+            actor: self,
+            scales,
+        }
+    }
 }
 
 impl Battle {
     pub(crate) fn enemy_behavior_allows_choice(&self, owner: ActorId, row: EnemyChoiceId) -> bool {
-        let Some(decision) = &self.prepared.actor_setup[owner.index()].enemy_decision else {
+        let i = owner.index();
+        let Some(decision) = &self.prepared.actor_setup[i].enemy_decision else {
             return true;
         };
-        let runtime = &self.runtime[owner.index()].enemy_behavior;
-        let (initial_actions, final_actions, shifted) = match &decision.behavior {
-            Some(EnemyBehavior::Transformation {
-                initial_actions,
-                final_actions,
-                ..
-            }) => (
-                initial_actions,
-                final_actions,
-                runtime.transformation == State::Airborne,
-            ),
-            Some(EnemyBehavior::HealthStage {
-                initial_actions,
-                final_actions,
-                ..
-            }) => (initial_actions, final_actions, runtime.health_stage_shifted),
-            Some(EnemyBehavior::ReplaceWeapon {
-                disabled_action, ..
-            }) => {
-                return !runtime.weapon_replaced || row != *disabled_action;
+        let stage = self.runtime[i].enemy_behavior.transformation;
+        match &decision.behavior {
+            Some(
+                Transformation {
+                    initial_actions,
+                    final_actions,
+                    ..
+                }
+                | HealthStage {
+                    initial_actions,
+                    final_actions,
+                    ..
+                },
+            ) => {
+                let rows = if matches!(stage, Airborne | Shifted) {
+                    final_actions
+                } else {
+                    initial_actions
+                };
+                rows.contains(&row)
             }
-            _ => return true,
-        };
-        let actions = if shifted {
-            final_actions
-        } else {
-            initial_actions
-        };
-        actions.contains(&row)
+            Some(ReplaceWeapon {
+                disabled_action, ..
+            }) => stage != WeaponReplaced || row != *disabled_action,
+            _ => true,
+        }
     }
 
     /// Called with ordinary actor updates, after scene and hit-stop gates.
-    pub(crate) fn advance_enemy_transformation(&mut self, index: usize) -> Result<()> {
-        if matches!(
-            self.prepared.actor_setup[index]
-                .enemy_decision
-                .as_ref()
-                .and_then(|decision| decision.behavior.as_ref()),
-            Some(EnemyBehavior::Transformation { .. })
-        ) {
-            self.advance_enemy_behavior(index, false)?;
-        }
-        let Some(decision) = &self.prepared.actor_setup[index].enemy_decision else {
+    pub(crate) fn advance_enemy_transformation(&mut self, i: usize) -> Result<()> {
+        let Some(decision) = &self.prepared.actor_setup[i].enemy_decision else {
             return Ok(());
         };
-        if let Some(EnemyBehavior::HealthStage {
+        let actor = ActorId(i as u8);
+        if let Some(HealthStage {
             hp_percent,
             initial_station,
             motion_aliases,
@@ -68,34 +73,38 @@ impl Battle {
             ..
         }) = &decision.behavior
         {
-            if !self.runtime[index].enemy_behavior.health_stage_shifted {
-                self.actors[index].position = initial_station.position;
-                self.actors[index].heading = initial_station.heading;
+            let stage = &mut self.runtime[i].enemy_behavior.transformation;
+            if *stage == Shifted {
+                return Ok(());
             }
-            if !self.runtime[index].enemy_behavior.health_stage_shifted
-                && self.actors[index].hp_percent() <= i16::from(*hp_percent)
-            {
-                self.runtime[index].enemy_behavior.health_stage_shifted = true;
-                if !motion_aliases.is_empty() {
-                    self.model_requests.push(ModelRequest::MotionAliases {
-                        actor: ActorId(index as u8),
-                        aliases: motion_aliases.iter().copied().collect(),
-                    });
-                }
-                if release.turning {
-                    self.actors[index].movement.turning_disabled = false;
-                }
-                if release.pushing {
-                    self.actors[index].movement.steering.push_immovable = false;
-                }
-                if release.unison {
-                    self.unison.release_immunity(ActorId(index as u8));
-                }
-                // Future choices change; a committed approach or action keeps its recipe.
+            let owner = &mut self.actors[i];
+            owner.take_station(initial_station);
+            if owner.hp_percent() > i16::from(*hp_percent) {
+                return Ok(());
+            }
+            // Future choices change. A committed approach or action keeps its recipe.
+            *stage = Shifted;
+            if !motion_aliases.is_empty() {
+                let aliases = motion_aliases.iter().copied().collect();
+                self.model_requests
+                    .push(ModelRequest::MotionAliases { actor, aliases });
+            }
+            owner.movement.turning_disabled &= !release.turning;
+            owner.movement.steering.push_immovable &= !release.pushing;
+            if release.unison {
+                self.unison.release_immunity(actor);
             }
             return Ok(());
         }
-        let Some(EnemyBehavior::Transformation {
+        if !matches!(decision.behavior, Some(Transformation { .. })) {
+            return Ok(());
+        }
+        self.advance_enemy_behavior(i, false)?;
+        let decision = self.prepared.actor_setup[i]
+            .enemy_decision
+            .as_ref()
+            .unwrap();
+        let Some(Transformation {
             reveal_hp_percent,
             revealed_bones,
             reveal_armor,
@@ -107,51 +116,46 @@ impl Battle {
             ..
         }) = &decision.behavior
         else {
-            return Ok(());
+            unreachable!()
         };
-        // Native neutral state 3 includes walking approaches, while running
-        // approaches and recovery returns have separate coarse controllers.
-        let walking_approach = matches!(
-            self.runtime[index].task(),
-            crate::state::ActorTask::Approach(_)
-        ) && (self.runtime[index].enemy_walk_override.is_some()
-            || self.runtime[index]
-                .enemy_choice
-                .and_then(|choice| decision.choices.get(choice.0))
-                .is_some_and(|choice| choice.approach.is_none()));
-        if !self.actors[index].available()
-            || !(self.activity(ActorId(index as u8)) == crate::Activity::Idle || walking_approach)
-        {
+        // Native neutral state 3 includes walking approaches, but not running
+        // approaches or returns to formation.
+        let idle = self.activity(actor) == crate::Activity::Idle;
+        let runtime = &mut self.runtime[i];
+        let choice = runtime
+            .enemy_choice
+            .and_then(|id| decision.choices.get(id.0));
+        let walking = runtime.task().approach().is_some()
+            && (runtime.enemy_walk_override.is_some()
+                || choice.is_some_and(|r| r.approach.is_none()));
+        let owner = &mut self.actors[i];
+        if !owner.available() || !(idle || walking) {
             return Ok(());
         }
-        let health = self.actors[index].hp_percent();
-        match self.runtime[index].enemy_behavior.transformation {
-            State::Grounded if health <= i16::from(*reveal_hp_percent) => {
-                self.model_requests.push(ModelRequest::BoneScales {
-                    actor: ActorId(index as u8),
-                    scales: revealed_bones.iter().map(|&bone| (bone, [1.; 3])).collect(),
-                });
+        let health = owner.hp_percent();
+        let stage = &mut runtime.enemy_behavior.transformation;
+        match stage {
+            Grounded if health <= i16::from(*reveal_hp_percent) => {
+                self.model_requests
+                    .push(actor.reveal_bones(revealed_bones, true));
                 if let Some(threshold) = reveal_armor {
-                    self.actors[index].reaction.armor.base = *threshold;
-                    self.actors[index].reaction.armor.threshold = *threshold;
+                    let armor = &mut owner.reaction.armor;
+                    armor.base = *threshold;
+                    armor.threshold = *threshold;
                 }
-                self.runtime[index].enemy_behavior.transformation = State::Revealed;
+                *stage = Revealed;
             }
-            State::Revealed if health <= i16::from(*airborne_hp_percent) => {
-                self.runtime[index].enemy_behavior.transformation = State::Airborne;
-                self.runtime[index].enemy_walk_override = Some(*airborne_walk_speed);
-                self.model_requests.push(ModelRequest::MotionAliases {
-                    actor: ActorId(index as u8),
-                    aliases: airborne_motions.iter().copied().collect(),
-                });
-                if *airborne_recover_in_air {
-                    self.actors[index].reaction.recover_in_air = true;
-                }
-                let movement = &mut self.actors[index].movement;
-                movement.flying = true;
-                movement.hover_height = *hover_height;
-                movement.reset_hover();
-                self.refresh_enemy_choice(ActorId(index as u8));
+            Revealed if health <= i16::from(*airborne_hp_percent) => {
+                *stage = Airborne;
+                runtime.enemy_walk_override = Some(*airborne_walk_speed);
+                let aliases = airborne_motions.iter().copied().collect();
+                self.model_requests
+                    .push(ModelRequest::MotionAliases { actor, aliases });
+                owner.reaction.recover_in_air |= *airborne_recover_in_air;
+                owner.movement.flying = true;
+                owner.movement.hover_height = *hover_height;
+                owner.movement.reset_hover();
+                self.refresh_enemy_choice(actor);
             }
             _ => {}
         }

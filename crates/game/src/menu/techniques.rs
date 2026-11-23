@@ -1,5 +1,6 @@
 //! Shared field and battle Tech page. The caller owns the party.
-use anyhow::{Result, ensure};
+use super::stats::{Projection, equipped_stats};
+use anyhow::{Context as _, Result, ensure};
 pub use resonance_battle::TechniqueTarget as TargetKind;
 use resonance_battle::{ActorId, Battle, PreparedTechnique};
 use resonance_content::{arte::document::Key as ArteKey, characters::Key as CharacterKey};
@@ -8,7 +9,7 @@ use resonance_content::{
     menu_data::{MenuData, Technique, ui_handle},
     session::SessionData,
 };
-use resonance_events::party::{Member, Party, TechniqueShortcut};
+use resonance_events::party::{Member, Party, Stats, TechniqueShortcut};
 use symphonia_constants::ServiceCue;
 
 #[derive(Clone, Copy)]
@@ -21,25 +22,25 @@ pub enum Context<'a> {
         battle: &'a Battle,
         actors: &'a [(ActorId, CharacterKey)],
         committed: &'a Party,
-        stats: super::stats::Projection<'a>,
+        stats: Projection<'a>,
         connected: &'a [bool; 4],
     },
 }
 
 impl<'a> Context<'a> {
-    fn control_slot(self, slot: usize) -> usize {
+    fn connected(self, slot: usize) -> bool {
         match self {
-            Self::Field { .. } => slot,
-            Self::Battle { battle, actors, .. } => {
-                battle.actors()[actors[slot].0.index()].control_slot.index()
+            Self::Field { connected, .. } => connected[slot],
+            Self::Battle {
+                connected,
+                battle,
+                actors,
+                ..
+            } => {
+                let actor = &battle.actors()[actors[slot].0.index()];
+                connected[actor.control_slot.index()]
             }
         }
-    }
-    fn connected(self, slot: usize) -> bool {
-        let connected = match self {
-            Self::Field { connected, .. } | Self::Battle { connected, .. } => connected,
-        };
-        connected[self.control_slot(slot)]
     }
     pub(super) fn prepared(
         self,
@@ -56,13 +57,8 @@ impl<'a> Context<'a> {
             .ok()?
             .resolve(arte)
             .ok()?;
-        Some((
-            actor,
-            battle.prepared_technique(
-                actor,
-                resonance_battle::TechniqueId(u16::try_from(index).ok()?),
-            )?,
-        ))
+        let id = resonance_battle::TechniqueId(u16::try_from(index).ok()?);
+        Some((actor, battle.prepared_technique(actor, id)?))
     }
 }
 
@@ -95,48 +91,77 @@ impl BindingReplacement {
             .map_err(anyhow::Error::msg)
     }
 }
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Edit {
-    Unison {
-        member: usize,
-        technique: Option<ArteKey>,
-    },
-    RemoveBinding {
-        owner: usize,
-        target: TechniqueShortcut,
-    },
-    TransferBinding(BindingReplacement),
-    Control {
-        slot: usize,
-        value: u8,
-    },
-    Shortcut {
-        member: usize,
-        slot: usize,
-        selected: Option<TechniqueShortcut>,
-    },
-    Enabled {
-        member: usize,
-        technique: ArteKey,
-        enabled: bool,
-    },
 
+// A command validated during a layout pass is either applied to the field
+// immediately or replayed by the battle at the end of the update. Keep its
+// arguments, admission policy and draft operation together.
+macro_rules! tech_edits {
+    (|$party:ident, $data:ident|
+        $($edit:ident $(($binding:ident: $tuple:ty))?
+            $({ $($(#[$attr:meta])* $arg:ident: $ty:ty),+ })? => $apply:expr;)+
+    ) => {
+        #[derive(Debug, Clone, PartialEq, Eq)]
+        pub enum Edit {
+            $($edit $(($tuple))? $({ $($(#[$attr])* $arg: $ty),+ })?,)+
+        }
+        impl Edit {
+            pub(super) fn service(&self) -> resonance_content::menu_screen::Access {
+                use resonance_content::menu_screen::Access::*;
+                match self {
+                    Self::Unison { .. } => Unison,
+                    _ => Tech,
+                }
+            }
+
+            /// Battle also checks that actions are available in the active encounter.
+            pub(super) fn apply_to_party(self, $party: &mut Party, $data: &MenuData) -> Result<EditResult> {
+                let changed = match self {
+                    $(Self::$edit $(($binding))? $({ $($arg),+ })? => $apply,)+
+                };
+                Ok(EditResult { changed, cue: None })
+            }
+        }
+    };
+}
+
+tech_edits! { |party, data|
+    Unison { member: usize, technique: Option<ArteKey> } =>
+        party.assign_unison_arte(data, member, technique).map_err(anyhow::Error::msg)?;
+    RemoveBinding { owner: usize, target: TechniqueShortcut } => {
+        let owner = party.members.get_mut(owner).context("unknown binding member")?;
+        owner.remove_recorded_binding(&target.character, &target.technique)
+    };
+    TransferBinding(pending: BindingReplacement) => pending.apply(party)?;
+    Control { slot: usize, value: u8 } => {
+        ensure!(slot < party.formation.len() && slot < 4 && value < 3, "invalid Tech control edit");
+        std::mem::replace(&mut party.settings.battle_controls[slot], value) != value
+    };
+    Shortcut { member: usize, slot: usize, selected: Option<TechniqueShortcut> } =>
+        party.assign_technique(member, slot, selected).map_err(anyhow::Error::msg)?;
+    Enabled { member: usize, technique: ArteKey, enabled: bool } => {
+        let actor = party.members.get_mut(member).context("unknown Tech member")?;
+        ensure!(actor.active_arte(&technique), "cannot enable an unlearned technique");
+        if enabled {
+            actor.disabled_techniques.remove(&technique)
+        } else {
+            actor.disabled_techniques.insert(technique)
+        }
+    };
     BattleCast {
-        member: usize,
-        technique: ArteKey,
+        member: usize, technique: ArteKey,
         /// Slot in the compact actor roster, required only for ally casts.
-        target: Option<usize>,
-    },
-    FieldForget {
-        member: usize,
-        technique: ArteKey,
-    },
-    FieldCast {
-        member: usize,
-        target: usize,
-        technique: ArteKey,
-        at_save_point: bool,
-    },
+        target: Option<usize>
+    } => {
+        let _ = (member, technique, target);
+        anyhow::bail!("battle cast requires live combat")
+    };
+    FieldForget { member: usize, technique: ArteKey } =>
+        party.forget_technique(data, member, &technique).map_err(anyhow::Error::msg)?;
+    FieldCast { member: usize, target: usize, technique: ArteKey, at_save_point: bool } => {
+        let cue = party.cast_technique(data, member, target, &technique, at_save_point)
+            .map_err(anyhow::Error::msg)?;
+        return Ok(EditResult { changed: cue.is_some(), cue: Some(cue.unwrap_or(ServiceCue::Error)) });
+    };
 }
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct EditResult {
@@ -162,79 +187,6 @@ impl<'a> ArteRow<'a> {
     }
 }
 
-impl Edit {
-    /// Battle also checks that actions are available in the active encounter.
-    pub(super) fn apply_to_party(self, party: &mut Party, data: &MenuData) -> Result<EditResult> {
-        let changed = match self {
-            Self::Unison { member, technique } => party
-                .assign_unison_arte(data, member, technique)
-                .map_err(anyhow::Error::msg)?,
-            Self::RemoveBinding { owner, target } => {
-                let owner = party
-                    .members
-                    .get_mut(owner)
-                    .ok_or_else(|| anyhow::anyhow!("unknown binding member"))?;
-                owner.remove_recorded_binding(&target.character, &target.technique)
-            }
-            Self::TransferBinding(pending) => pending.apply(party)?,
-            Self::Control { slot, value } => {
-                ensure!(
-                    slot < party.formation.len() && slot < 4 && value < 3,
-                    "invalid Tech control edit"
-                );
-                let old = &mut party.settings.battle_controls[slot];
-                let changed = *old != value;
-                *old = value;
-                changed
-            }
-            Self::Shortcut {
-                member,
-                slot,
-                selected,
-            } => party
-                .assign_technique(member, slot, selected)
-                .map_err(anyhow::Error::msg)?,
-            Self::Enabled {
-                member,
-                technique,
-                enabled,
-            } => {
-                let member = party
-                    .members
-                    .get_mut(member)
-                    .ok_or_else(|| anyhow::anyhow!("unknown Tech member"))?;
-                ensure!(
-                    member.active_arte(&technique),
-                    "cannot enable an unlearned technique"
-                );
-                if enabled {
-                    member.disabled_techniques.remove(&technique)
-                } else {
-                    member.disabled_techniques.insert(technique)
-                }
-            }
-            Self::BattleCast { .. } => anyhow::bail!("battle cast requires live combat"),
-            Self::FieldForget { member, technique } => party
-                .forget_technique(data, member, &technique)
-                .map_err(anyhow::Error::msg)?,
-            Self::FieldCast {
-                member,
-                target,
-                technique,
-                at_save_point,
-            } => {
-                let cue = party
-                    .cast_technique(data, member, target, &technique, at_save_point)
-                    .map_err(anyhow::Error::msg)?;
-                return Ok(EditResult {
-                    changed: cue.is_some(),
-                    cue: Some(cue.unwrap_or(ServiceCue::Error)),
-                });
-            }
-        };
-        Ok(EditResult { changed, cue: None })
-    }
-}
 #[derive(Clone, Copy)]
 pub struct Page<'a> {
     pub binding: &'a Recording,
@@ -262,10 +214,7 @@ impl<'a> Page<'a> {
         caster: usize,
         id: u16,
     ) -> Result<Option<&'a InputChord>> {
-        let arte = self
-            .data
-            .arte_ui_key(id)
-            .ok_or_else(|| anyhow::anyhow!("invalid binding arte"))?;
+        let arte = self.data.arte_ui_key(id).context("invalid binding arte")?;
         Ok(self
             .member_at(owner)?
             .recorded_binding(&self.member_at(caster)?.character, arte)
@@ -285,21 +234,13 @@ impl<'a> Page<'a> {
         }
     }
 
-    pub fn target_stats(
-        self,
-        slot: usize,
-        field: super::stats::Projection<'_>,
-    ) -> Result<resonance_events::party::Stats> {
+    pub fn target_stats(self, slot: usize, field: Projection<'_>) -> Result<Stats> {
         let member = self.target_member(slot)?;
         Ok(match self.context {
             Context::Field { .. } => field.member(self.data, member),
             Context::Battle { battle, actors, .. } => {
-                let actor = actors[slot].0;
-                super::stats::equipped_stats(
-                    self.data,
-                    member,
-                    &battle.actors()[actor.index()].equipment,
-                )
+                let actor = &battle.actors()[actors[slot].0.index()];
+                equipped_stats(self.data, member, &actor.equipment)
             }
         })
     }
@@ -325,12 +266,7 @@ impl<'a> Page<'a> {
     pub fn control_mode_at(self, slot: usize) -> u8 {
         // Battle projects settings into its compact menu roster. Only physical
         // controller presence is indexed by the original port.
-        self.party
-            .settings
-            .battle_controls
-            .get(slot)
-            .copied()
-            .unwrap_or(2)
+        *self.party.settings.battle_controls.get(slot).unwrap_or(&2)
     }
 
     pub fn shortcut_count(self, slot: usize) -> usize {
@@ -349,13 +285,16 @@ impl<'a> Page<'a> {
         let member = &self.party.members[index];
         let both = self.party.settings.preferences.learn_both_arte_paths;
         let form = member.battle_form();
-        form.map(|f| &f.artes)
-            .or_else(|| {
-                self.session
+        let techniques = form.map(|f| &f.artes).or_else(|| {
+            Some(
+                &self
+                    .session
                     .characters
-                    .get(&member.character)
-                    .map(|c| &c.allowed_techniques)
-            })
+                    .get(&member.character)?
+                    .allowed_techniques,
+            )
+        });
+        techniques
             .into_iter()
             .flatten()
             .filter_map(move |key| ArteRow::get(self.data, key))
@@ -452,10 +391,8 @@ impl<'a> Page<'a> {
         }
     }
     pub fn available(self, member: usize, id: u16) -> bool {
-        let Some(actor) = self.party.members.get(member) else {
-            return false;
-        };
-        let Some(key) = self.data.arte_ui_key(id) else {
+        let actor = self.party.members.get(member);
+        let Some((actor, key)) = actor.zip(self.data.arte_ui_key(id)) else {
             return false;
         };
         let Context::Battle { battle, .. } = self.context else {
@@ -563,14 +500,7 @@ impl super::Menu {
     }
 
     pub(super) fn open_techniques(&mut self) -> bool {
-        if self.resources.is_none() {
-            return false;
-        }
-        if let Err(error) = validate_formation(self.party()) {
-            self.notice = Some(error.to_string());
-            return false;
-        }
-        true
+        self.resources.is_some() && self.accept_formation(validate_formation(self.party()))
     }
 }
 

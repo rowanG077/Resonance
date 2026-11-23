@@ -25,28 +25,21 @@ struct Selection<'a> {
     shops: &'a [ShopKey],
 }
 
-fn selection<'a>(
-    menu: &'a Menu,
-    cache: &mut Cache,
-    world: i32,
-    row: i32,
-) -> Result<Selection<'a>, String> {
-    let checkpoint = menu.checkpoint.as_ref().ok_or("missing map checkpoint")?;
+fn selection<'a>(menu: &'a Menu, cache: &mut Cache, world: i32, row: i32) -> Reply<Selection<'a>> {
+    let progress = menu.progress().ok_or("missing map checkpoint")?;
     let data = &menu.resources.as_ref().ok_or("missing map data")?.data;
-    let locations = cache
-        .locations
-        .get_mut(world as usize)
-        .ok_or("invalid map world")?
-        .get_or_insert_with(|| {
-            menu.map_locations(world as usize)
-                .into_iter()
-                .map(|(key, _)| key)
-                .collect()
-        });
+    let world = world as usize;
+    let rows = cache.locations.get_mut(world).ok_or("invalid map world")?;
+    let locations = rows.get_or_insert_with(|| {
+        menu.map_locations(world)
+            .into_iter()
+            .map(|(key, _)| key)
+            .collect()
+    });
     let landmark = locations
         .get(row as usize)
         .map(|id| &data.world_map.locations[id]);
-    let globals = &checkpoint.progress().script_globals;
+    let globals = &progress.script_globals;
     let shops = landmark.map_or(&[][..], |location| location.shops(globals));
     Ok(Selection {
         data,
@@ -58,20 +51,18 @@ fn selection<'a>(
 
 // Landmark points and the party position use 200 travel units per map pixel.
 fn coordinates([x, y]: [i16; 2]) -> Result<[i32; 2], String> {
-    if !(0..(WORLD_WIDTH / 200.) as i16).contains(&x)
-        || !(0..(WORLD_DEPTH / 200.) as i16).contains(&y)
-    {
-        return Err("invalid selected map position".into());
-    }
+    reject!(
+        !(0..(WORLD_WIDTH / 200.) as i16).contains(&x)
+            || !(0..(WORLD_DEPTH / 200.) as i16).contains(&y),
+        "invalid selected map position"
+    );
     Ok([x.into(), y.into()])
 }
 
 menu_reads! {
     world_map::directory(source: [SOURCE], location, shop, item) => |h| {
         let (menu, cache) = h.cached(Page::WorldMap)?;
-        if location < 0 || shop < 0 || item < 0 {
-            return Err("invalid world map query".into());
-        }
+        reject!(location < 0 || shop < 0 || item < 0, "invalid world map query");
         // Direct entry follows the overworld checkpoint. Items supplies a specific map.
         let world = match (source[0], &menu.checkpoint) {
             (0, Some(crate::Checkpoint::World(map))) => map.state().script()?.world.index() as i32,

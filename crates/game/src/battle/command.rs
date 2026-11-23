@@ -1,5 +1,7 @@
 use super::results::{Candidate, Cast, EditorFault};
 use crate::menu::{Page as MenuPage, script::UiState};
+use ServiceCue::{Cancel, Confirm, Error, Navigate};
+use Transition::{Close, Open, Stay};
 use anyhow::{Context, Result, ensure};
 use resonance_battle::{ActorId, Battle, ButtonInput, Control, ControllerPort, Side, TechniqueId};
 use symphonia_constants::{BattleCue, ServiceCue};
@@ -268,6 +270,17 @@ pub struct Step {
 }
 
 impl Step {
+    fn editor_cue(&mut self, cue: Option<ServiceCue>) {
+        if let Some(cue) = cue {
+            self.cue(cue);
+        }
+    }
+
+    fn reply(&mut self, cue: ServiceCue, next: Transition) -> Transition {
+        self.cue(cue);
+        next
+    }
+
     fn cue(&mut self, cue: ServiceCue) {
         self.events.push(Event::Cue(cue as u16));
     }
@@ -507,14 +520,9 @@ impl Owner {
             paused: true,
             ..Default::default()
         };
+        let script = &mut candidate.script;
         let (mut session, order) = if let Some(session) = self.session.take() {
-            let order = self.menu_input(
-                &session,
-                &mut candidate.script,
-                battle,
-                input,
-                &mut result.events,
-            )?;
+            let order = self.menu_input(&session, script, battle, input, &mut result.events)?;
             result.consumed = matches!(order, MenuOrder::Idle | MenuOrder::Close)
                 || matches!(session.page, Page::Editor(MenuPage::Main));
             (session, order)
@@ -527,42 +535,37 @@ impl Owner {
                 admission,
                 page: Page::Strip,
             };
+            let frame = self.snapshot(&session);
             let resources = candidate.menu_resources();
-            self.open_script(
-                &mut candidate.script,
-                &self.snapshot(&session),
-                Some(resources),
-            );
-            result.events.extend([
-                Event::Cue(ServiceCue::Confirm as u16),
-                Event::VoiceStreamsPaused(true),
-            ]);
+            self.open_script(&mut candidate.script, &frame, Some(resources));
+            result.cue(Confirm);
+            result.events.push(Event::VoiceStreamsPaused(true));
             // A replacement may push a child even on its first yield.
             (session, MenuOrder::Idle)
         };
         let next = match self.dispatch(&mut session, input, order, battle, candidate, &mut result) {
             Err(error) if error.is::<EditorFault>() => {
                 self.failure = Some(format!("{error:#}"));
-                result.cue(ServiceCue::Error);
+                result.cue(Error);
                 if !matches!(session.page, Page::Editor(_)) {
                     // Opening failed before the new page took ownership.
                     candidate.leave_editor();
                 }
-                Transition::Open(Page::Strip)
+                Open(Page::Strip)
             }
             other => other?,
         };
-        if !matches!(next, Transition::Stay) {
+        if !matches!(next, Stay) {
             session.page.leave(battle, candidate)?;
         }
         match next {
-            Transition::Stay => self.session = Some(session),
-            Transition::Open(page) => {
+            Stay => self.session = Some(session),
+            Open(page) => {
                 session.page = page;
                 self.session = Some(session);
                 self.prime_restarted_strip(&mut candidate.script, battle)?;
             }
-            Transition::Close => {
+            Close => {
                 self.close_script(&mut candidate.script);
                 result.events.push(Event::VoiceStreamsPaused(false));
             }
@@ -579,183 +582,161 @@ impl Owner {
         candidate: &mut Candidate,
         result: &mut Step,
     ) -> Result<Transition> {
-        Ok(match &mut session.page {
-            _ if order == MenuOrder::Close => {
-                result.cue(ServiceCue::Cancel);
-                Transition::Close
-            }
-            Page::Strip => {
-                if let Some(menu) = candidate.editor() {
-                    return Self::open_editor(menu.page(), input, battle, candidate, result);
-                }
-                let MenuOrder::Strip {
-                    selected,
-                    request,
-                    cancel,
-                    change_character,
-                    control_mode,
-                    formation,
-                } = order
-                else {
-                    return Ok(Transition::Stay);
-                };
-                if change_character
-                    && let Some(actor) =
-                        candidate.change_character(battle, session.admission.controller)?
-                {
-                    session.admission.actor = actor;
-                    result.cue(ServiceCue::Navigate);
-                }
-                if control_mode {
-                    candidate.show_or_cycle_control_mode(battle, session.admission.actor)?;
-                    result.cue(ServiceCue::Navigate);
-                }
-                if formation {
-                    let formation = self.formation.get_or_insert_default();
-                    if formation.remaining > 0 {
-                        battle.reverse_party_formation();
-                        formation.reversed = !formation.reversed;
-                    }
-                    formation.remaining = 30;
-                    formation.age = 0;
-                }
-                let enabled = self.effective_enabled(session.admission.enabled);
-                let confirm = request != Request::Stay;
-                if confirm && enabled & selected.mask() == 0 {
-                    result.cue(ServiceCue::Error);
-                }
-                match selected.intent(confirm, cancel, enabled) {
-                    StripIntent::Stay => Transition::Stay,
-                    StripIntent::Close => {
-                        result.cue(ServiceCue::Cancel);
-                        Transition::Close
-                    }
-                    StripIntent::Choose(command) => {
-                        let page = match command {
-                            Command::Tech => MenuPage::Tech,
-                            Command::Unison => MenuPage::Unison,
-                            Command::Strategy => MenuPage::Strategy,
-                            Command::Equipment => MenuPage::Equip,
-                            Command::Items => {
-                                result.cue(ServiceCue::Confirm);
-                                return items::Picker::open(request, &candidate.items(), battle);
-                            }
-                            Command::Escape => {
-                                self.escape_requested =
-                                    candidate.toggle_escape(battle, session.admission.actor)?;
-                                result.cue(if self.escape_requested {
-                                    ServiceCue::Confirm
-                                } else {
-                                    ServiceCue::Cancel
-                                });
-                                return Ok(Transition::Close);
-                            }
-                        };
-                        result.cue(ServiceCue::Confirm);
-                        Self::open_editor(page, input, battle, candidate, result)?
-                    }
-                }
-            }
-            Page::Editor(page) => {
-                let (visit, cast) = candidate.advance_editor(
-                    *page,
-                    battle,
-                    &input.connected,
-                    session.admission.actor,
-                    order.editor_input(input),
-                )?;
-                if let Some(cue) = visit.cue {
-                    result.cue(cue);
-                }
-                if visit.closed {
-                    match cast {
-                        Some(Cast::Enemy(target)) => Transition::Open(Page::TechTarget(target)),
-                        Some(Cast::SelfTarget) => Transition::Close,
-                        Some(Cast::Ally) | None => Transition::Open(Page::Strip),
-                    }
-                } else {
-                    Transition::Stay
-                }
-            }
-            Page::TechTarget(target) => {
-                let previous = target.selected;
-                let (actor, confirm, cancel) = match order {
-                    MenuOrder::Target {
-                        actor,
-                        confirm,
-                        cancel,
-                    } => (actor, confirm, cancel),
-                    _ => (previous, false, false),
-                };
-                let eligible = |id| {
-                    battle
-                        .prepared_technique(target.actor, target.technique)
-                        .is_some_and(|row| {
-                            battle.technique_target_eligible(target.actor, row.action, id)
-                        })
-                };
-                target.selected = actor.filter(|&id| eligible(id));
-                if target.selected != previous
-                    && target.selected.is_some()
-                    && (input.step != 0 || previous.is_some_and(eligible))
-                {
-                    result
-                        .events
-                        .push(Event::Cue(BattleCue::TargetChanged.raw()));
-                }
-                if confirm && candidate.queue_tech_target(battle, *target)? {
-                    result.cue(ServiceCue::Confirm);
-                    Transition::Close
-                } else if cancel {
-                    result.cue(ServiceCue::Cancel);
-                    Transition::Open(Page::Strip)
-                } else {
-                    if target.selected.is_some() {
-                        target.selected = battle.select_command_target(
-                            target.issuer,
-                            target.actor,
-                            target.technique,
-                            target.selected,
-                            0,
-                        )?;
-                    } else {
-                        battle.clear_command_target();
-                    }
-                    result.paused = target.selected.is_none();
-                    if confirm {
-                        result.cue(ServiceCue::Error);
-                    }
-                    Transition::Stay
-                }
-            }
-            Page::Items(items) => items.step(
-                order,
-                session.admission.actor,
-                &candidate.items(),
-                battle,
-                &mut result.events,
-            )?,
-        })
-    }
-
-    fn open_editor(
-        page: MenuPage,
-        input: Input,
-        battle: &Battle,
-        candidate: &mut Candidate,
-        result: &mut Step,
-    ) -> Result<Transition> {
-        let visit = candidate.start_editor(page, battle, input.connected)?;
-        if let Some(cue) = visit.cue {
-            result.cue(cue);
+        let Session { admission, page } = session;
+        let actor = admission.actor;
+        if order == MenuOrder::Close {
+            return Ok(result.reply(Cancel, Close));
         }
+        match page {
+            Page::Items(items) => {
+                return items.step(order, actor, &candidate.items(), battle, &mut result.events);
+            }
+            Page::TechTarget(target) => return target.step(order, input.step, battle, result),
+            Page::Editor(page) => {
+                let action = order.editor_input(input);
+                let (visit, cast) =
+                    candidate.advance_editor(*page, battle, &input.connected, actor, action)?;
+                result.editor_cue(visit.cue);
+                return Ok(match (visit.closed, cast) {
+                    (false, _) => Stay,
+                    (_, Some(Cast::Enemy(target))) => Open(Page::TechTarget(target)),
+                    (_, Some(Cast::SelfTarget)) => Close,
+                    (_, Some(Cast::Ally) | None) => Open(Page::Strip),
+                });
+            }
+            Page::Strip => {}
+        }
+        let page = if let Some(menu) = candidate.editor() {
+            menu.page()
+        } else {
+            let MenuOrder::Strip {
+                selected,
+                request,
+                cancel,
+                change_character,
+                control_mode,
+                formation,
+            } = order
+            else {
+                return Ok(Stay);
+            };
+            if change_character
+                && let Some(id) = candidate.change_character(battle, admission.controller)?
+            {
+                admission.actor = id;
+                result.cue(Navigate);
+            }
+            if control_mode {
+                candidate.show_or_cycle_control_mode(battle, admission.actor)?;
+                result.cue(Navigate);
+            }
+            if formation {
+                let notice = self.formation.get_or_insert_default();
+                if notice.remaining > 0 {
+                    battle.reverse_party_formation();
+                    notice.reversed = !notice.reversed;
+                }
+                notice.remaining = 30;
+                notice.age = 0;
+            }
+            let enabled = self.effective_enabled(admission.enabled);
+            let confirm = request != Request::Stay;
+            if confirm && enabled & selected.mask() == 0 {
+                result.cue(Error);
+            }
+            let selected = match selected.intent(confirm, cancel, enabled) {
+                StripIntent::Stay => return Ok(Stay),
+                StripIntent::Close => return Ok(result.reply(Cancel, Close)),
+                StripIntent::Choose(command) => command,
+            };
+            if selected != Command::Escape {
+                result.cue(Confirm);
+            }
+            match selected {
+                Command::Escape => {
+                    self.escape_requested = candidate.toggle_escape(battle, admission.actor)?;
+                    let cue = if self.escape_requested {
+                        Confirm
+                    } else {
+                        Cancel
+                    };
+                    return Ok(result.reply(cue, Close));
+                }
+                Command::Items => return items::Picker::open(request, &candidate.items(), battle),
+                Command::Tech => MenuPage::Tech,
+                Command::Unison => MenuPage::Unison,
+                Command::Strategy => MenuPage::Strategy,
+                Command::Equipment => MenuPage::Equip,
+            }
+        };
+        let visit = candidate.start_editor(page, battle, input.connected)?;
+        result.editor_cue(visit.cue);
         // A replacement may return before its first yield.
         if visit.closed {
             candidate.leave_editor();
-            Ok(Transition::Stay)
+            Ok(Stay)
         } else {
-            Ok(Transition::Open(Page::Editor(page)))
+            Ok(Open(Page::Editor(page)))
         }
+    }
+}
+
+impl TechTarget {
+    fn step(
+        &mut self,
+        order: MenuOrder,
+        step: i8,
+        battle: &mut Battle,
+        result: &mut Step,
+    ) -> Result<Transition> {
+        let Self {
+            actor,
+            issuer,
+            technique,
+            selected: previous,
+        } = *self;
+        let (target, confirm, cancel) = match order {
+            MenuOrder::Target {
+                actor,
+                confirm,
+                cancel,
+            } => (actor, confirm, cancel),
+            _ => (previous, false, false),
+        };
+        let action = battle
+            .prepared_technique(actor, technique)
+            .map(|row| row.action);
+        let eligible =
+            |id| action.is_some_and(|action| battle.technique_target_eligible(actor, action, id));
+        let selected = target.filter(|&id| eligible(id));
+        if selected.is_some()
+            && selected != previous
+            && (step != 0 || previous.is_some_and(eligible))
+        {
+            result
+                .events
+                .push(Event::Cue(BattleCue::TargetChanged.raw()));
+        }
+        if confirm
+            && let Some((action, target)) = action.zip(selected)
+            && battle.queue_technique_target_from(actor, action, target, issuer)?
+        {
+            return Ok(result.reply(Confirm, Close));
+        }
+        if cancel {
+            return Ok(result.reply(Cancel, Open(Page::Strip)));
+        }
+        if selected.is_some() {
+            self.selected = battle.select_command_target(issuer, actor, technique, selected, 0)?;
+        } else {
+            self.selected = None;
+            battle.clear_command_target();
+        }
+        result.paused = self.selected.is_none();
+        if confirm {
+            result.cue(Error);
+        }
+        Ok(Stay)
     }
 }
 

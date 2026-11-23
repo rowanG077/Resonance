@@ -14,10 +14,12 @@ fn particle(data: ParticleTemplate) -> Particle {
         member: 19,
         data,
     };
-    let id = effects
-        .spawn_at_origin(crate::ResourceId(1), definition)
-        .unwrap();
-    effects.particles.remove(&id).unwrap()
+    effects
+        .prepare_particle(
+            Arc::new(definition),
+            &EffectRequest::fixture(crate::ResourceId(1), [0.; 3]),
+        )
+        .unwrap()
 }
 
 impl Effects {
@@ -26,14 +28,10 @@ impl Effects {
         resource: crate::ResourceId,
         definition: ParticleDefinition,
     ) -> Result<ParticleId> {
-        self.spawn_particle(
-            resource,
-            Arc::new(definition),
-            ActorId(0),
-            ActorId(0),
-            [0.; 3],
-            0.,
-        )
+        let request = EffectRequest::fixture(resource, [0.; 3]);
+        Ok(self
+            .prepare_particle(Arc::new(definition), &request)?
+            .publish(self))
     }
 }
 

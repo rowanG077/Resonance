@@ -1,5 +1,5 @@
 //! Inward stars charge a flickering glow, then disperse when released.
-use super::{normalized, particle, rotated};
+use super::normalized;
 use crate::{
     effect::{Fade, STAR_SPRITE},
     world::random,
@@ -20,21 +20,15 @@ pub(crate) enum Phase {
     Done,
 }
 
-#[derive(Debug, Clone, Default)]
-pub(crate) struct Gathering {
-    size: f32,
-    pub phase: Phase,
+parameters! {
+    Gathering {
+        0 => delay: u32 => NONNEGATIVE,
+    }
+    state { size: f32, phase: Phase, }
 }
 impl Gathering {
-    pub fn emit(
-        &mut self,
-        center: [f32; 3],
-        born: u32,
-        clock: u32,
-        rng: &mut u32,
-        out: &mut super::Births,
-    ) {
-        random(rng);
+    pub fn emit(&mut self, visit: super::Visit<'_>) {
+        let super::Visit { src, rng, out } = visit;
         let charged = matches!(self.phase, Phase::Charging(0));
         if let Phase::Charging(remaining) = &mut self.phase {
             *remaining = remaining.saturating_sub(1);
@@ -44,7 +38,7 @@ impl Gathering {
         }
         let release = charged || matches!(self.phase, Phase::Release);
         let mut glow = |release| {
-            let mut p = particle(center, born, PALETTE, if release { 181 } else { 2 });
+            let mut p = src.particle(PALETTE, if release { 181 } else { 2 });
             p.size = [self.size + (random(rng) % 10) as f32; 2];
             p.rgba[3] = if release { 200 } else { 100 };
             p.fade = Fade::Linear(if release { -2. } else { 0. });
@@ -60,19 +54,10 @@ impl Gathering {
         } else {
             usize::from(matches!(self.phase, Phase::Gathering))
         } {
-            let spin = if random(rng).is_multiple_of(2) {
-                -3.
-            } else {
-                3.
-            };
-            let mut direction = [if release { 1. } else { 100. }; 3];
-            for axis in [[1., 0., 0.], [0., 1., 0.], [0., 0., 1.]] {
-                direction = rotated(direction, axis, (random(rng) % 360) as f32);
-            }
+            let spin = super::signed(rng, 3.);
+            let direction = super::random_rotation([if release { 1. } else { 100. }; 3], rng);
             let distance = direction.iter().map(|v| v * v).sum::<f32>().sqrt();
-            let mut star = particle(
-                center,
-                born,
+            let mut star = src.particle(
                 PALETTE,
                 if release {
                     61
@@ -98,13 +83,13 @@ impl Gathering {
                 }
             });
             if !release {
-                star.position = std::array::from_fn(|i| center[i] + direction[i]);
+                star.position = std::array::from_fn(|i| src.center[i] + direction[i]);
             }
             out.push(star);
         }
         if release {
             self.phase = Phase::Done;
-        } else if clock.is_multiple_of(5) {
+        } else if src.clock.is_multiple_of(5) {
             self.size = (self.size + 4.).min(200.);
         }
     }

@@ -7,13 +7,9 @@ use crate::casino::{
 };
 use service::number;
 
-macro_rules! commands {
-    ($($name:ident),+) => {
-        menu_enum!(COMMAND, "game::casino::Command", Command { $($name),+ });
-        const COMMANDS: &[Command] = &[$(Command::$name),+];
-    }
-}
-commands!(Wait, Stake, Play, Advance, Cancel, Yes, No);
+menu_enum! { COMMAND = casino::Command as Command {
+    Wait, Stake, Play, Advance, Cancel, Yes, No,
+} }
 
 macro_rules! phases {
     ($($name:ident),+) => {
@@ -27,23 +23,10 @@ macro_rules! phases {
     }
 }
 const SLOTS: i32 = BlackjackPhase::SplitResult as i32 + 1;
-phases!(
-    Bet,
-    Deal,
-    Split,
-    Insurance,
-    Hit,
-    Showdown,
-    Result,
-    Again,
-    Collect,
-    InsuranceWin,
-    InsuranceLoss,
-    InsuranceVoid,
-    Bust,
-    NoSplit,
-    SplitResult
-);
+phases! {
+    Bet, Deal, Split, Insurance, Hit, Showdown, Result, Again, Collect,
+    InsuranceWin, InsuranceLoss, InsuranceVoid, Bust, NoSplit, SplitResult
+}
 
 const OUTCOME: Type = variants!("game::casino::Outcome", Outcome, Win, Lose, Push);
 const CARD: Type = record!("game::casino::Card", suit, rank);
@@ -65,9 +48,7 @@ menu_record! {
 menu_record! {
     HAND = casino::Hand;
     fn hand(cards: &[Card]) {
-        if cards.len() > MAX_HAND_CARDS {
-            return Err("oversized blackjack hand".into());
-        }
+        reject!(cards.len() > MAX_HAND_CARDS, "oversized blackjack hand");
         let mut dealt = [[0; 2]; MAX_HAND_CARDS];
         for (pair, card) in dealt.iter_mut().zip(cards) {
             *pair = [card.suit, card.rank];
@@ -94,7 +75,7 @@ menu_record! {
 }
 
 impl<'a> ServiceView<'a> {
-    fn casino(self) -> Result<&'a Casino, String> {
+    fn casino(self) -> Reply<&'a Casino> {
         match self {
             Self::Casino(c) => Ok(c),
             _ => Err("no active casino table".into()),
@@ -104,7 +85,7 @@ impl<'a> ServiceView<'a> {
 
 fn order(casino: &Casino, tag: i32, value: i32) -> Option<Order> {
     use Command::*;
-    let command = *COMMANDS.get(tag as usize)?;
+    let command = Command::try_from(tag).ok()?;
     if value != 0 && !matches!(command, Stake) {
         return None;
     }
@@ -191,7 +172,6 @@ menu_api! {
             .filter(|_| matches!(h.menu.scripts.field_request, service::Request::Idle))
             .ok_or("invalid or duplicate casino command")?;
         h.menu.scripts.field_request = service::Request::Casino(command);
-        Ok(DONE)
     };
 }
 

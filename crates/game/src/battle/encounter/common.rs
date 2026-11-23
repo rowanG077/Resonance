@@ -13,11 +13,14 @@ use resonance_content::{
     battle_effect::{EffectImage, SourceBank, TINTS_PATH, Tints, document as effects},
     battle_model::{self, document as models},
     battle_scene::document as scenes,
+    battle_victory::document::{Selection as VictorySelection, capture as capture_victory},
+    characters::Key as CharacterKey,
+    costumes::Key as CostumeKey,
     diagnostics::Diagnostics,
+    items::Key as ItemKey,
     library::Snapshot,
     media::StorageKey,
     preparation::{ASSET_LIMIT, JSON_LIMIT},
-    sound::Role,
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -25,46 +28,58 @@ use std::{
 };
 
 pub struct Body {
-    pub character: resonance_content::characters::Key,
-    pub costume: resonance_content::costumes::Key,
+    pub character: CharacterKey,
+    pub costume: CostumeKey,
     pub files: Arc<Files>,
     inputs: Vec<String>,
     pub(super) victory_motions: Arc<crate::battle::victory::PreparedMotions>,
-    pub source: battle_model::Party,
-    pub selection: resonance_content::battle_victory::document::Selection,
+    pub source: Arc<battle_model::Party>,
+    pub selection: VictorySelection,
     pub motions: BTreeMap<u16, Arc<Motion>>,
 }
 
 /// One equipped item's captured inputs; retired when no party member selects it.
 pub struct Equipment {
-    pub item: resonance_content::items::Key,
+    pub item: ItemKey,
     pub files: Arc<Files>,
     pub attachment: battle_model::Attachment,
     inputs: Vec<String>,
 }
 
+/// Costumes and equipment retain only the paths added to resident inputs.
+fn capture_extra<T>(
+    common: &Files,
+    library_error: &'static str,
+    cancelled: &impl Fn() -> bool,
+    capture: impl FnOnce(&mut Snapshot, &Diagnostics) -> Result<T>,
+) -> Result<(T, Arc<Files>, Vec<String>)> {
+    let mut snapshot = common
+        .library()
+        .context(library_error)?
+        .snapshot_with(common)?;
+    let diagnostics = common.diagnostics();
+    let value = capture(&mut snapshot, diagnostics)?;
+    let files = Arc::new(Files::from_snapshot(
+        snapshot,
+        cancelled,
+        diagnostics.clone(),
+    )?);
+    let inputs = files
+        .keys()
+        .filter(|path| !common.contains_key(path))
+        .cloned()
+        .collect();
+    Ok((value, files, inputs))
+}
+
 impl Equipment {
-    fn capture(
-        common: &Files,
-        item: &resonance_content::items::Key,
-        cancelled: &impl Fn() -> bool,
-    ) -> Result<Arc<Self>> {
-        let mut snapshot = common
-            .library()
-            .context("common equipment library missing")?
-            .snapshot_with(common)?;
-        let attachment =
-            Self::capture_attachment(&mut snapshot, item, common.diagnostics(), cancelled)?;
-        let files = Arc::new(Files::from_snapshot(
-            snapshot,
+    fn capture(common: &Files, item: &ItemKey, cancelled: &impl Fn() -> bool) -> Result<Arc<Self>> {
+        let (attachment, files, inputs) = capture_extra(
+            common,
+            "common equipment library missing",
             cancelled,
-            common.diagnostics().clone(),
-        )?);
-        let inputs = files
-            .keys()
-            .filter(|path| !common.contains_key(path))
-            .cloned()
-            .collect();
+            |snapshot, diag| Self::capture_attachment(snapshot, item, diag, cancelled),
+        )?;
         Ok(Arc::new(Self {
             item: item.clone(),
             files,
@@ -73,9 +88,24 @@ impl Equipment {
         }))
     }
 
+    /// Reuse a resident item's bytes when present, for menus and combat alike.
+    pub(super) fn selected(
+        snapshot: &mut Snapshot,
+        common: Option<&Common>,
+        item: &ItemKey,
+        diagnostics: &Diagnostics,
+        cancelled: &impl Fn() -> bool,
+    ) -> Result<battle_model::Attachment> {
+        if let Some(ready) = common.and_then(|common| common.equipment(item)) {
+            ready.adopt(snapshot, cancelled)?;
+            return Ok(ready.attachment.clone());
+        }
+        Self::capture_attachment(snapshot, item, diagnostics, cancelled)
+    }
+
     pub(super) fn capture_attachment(
         snapshot: &mut Snapshot,
-        item: &resonance_content::items::Key,
+        item: &ItemKey,
         diagnostics: &Diagnostics,
         cancelled: &impl Fn() -> bool,
     ) -> Result<battle_model::Attachment> {
@@ -94,15 +124,9 @@ impl Equipment {
     }
 
     pub fn parts(&self) -> impl Iterator<Item = &ScenePart> {
-        let weapon = match &self.attachment {
-            battle_model::Attachment::Weapon(weapon) | battle_model::Attachment::Shield(weapon) => {
-                Some(weapon)
-            }
-            battle_model::Attachment::Nonvisual => None,
-        };
-        weapon
+        super::preparation::attachment(&self.attachment)
             .into_iter()
-            .flat_map(|weapon| weapon.parts.values())
+            .flat_map(|(weapon, _)| weapon.parts.values())
             .flat_map(|part| &part.layers)
             .map(|layer| &layer.scene)
     }
@@ -143,27 +167,13 @@ pub enum ModelKind {
 pub struct Common {
     pub files: Arc<Files>,
     pub ui: resonance_content::battle_ui::Art,
-    pub bodies: BTreeMap<
-        (
-            resonance_content::characters::Key,
-            resonance_content::costumes::Key,
-        ),
-        Arc<Body>,
-    >,
-    alternates: RwLock<
-        BTreeMap<
-            (
-                resonance_content::characters::Key,
-                resonance_content::costumes::Key,
-            ),
-            Arc<Body>,
-        >,
-    >,
-    equipment: RwLock<BTreeMap<resonance_content::items::Key, Arc<Equipment>>>,
+    pub bodies: BTreeMap<(CharacterKey, CostumeKey), Arc<Body>>,
+    alternates: RwLock<BTreeMap<(CharacterKey, CostumeKey), Arc<Body>>>,
+    equipment: RwLock<BTreeMap<ItemKey, Arc<Equipment>>>,
     pub banks: BTreeMap<String, Arc<SourceBank>>,
     // One captured public path per layer-qualified sheet, for this language.
     sprite_paths: BTreeMap<StorageKey, String>,
-    pub scenes: BTreeMap<scenes::Key, super::EncounterScene<Option<Arc<SourceBank>>>>,
+    pub scenes: assets::SceneSources,
     pub rules: resonance_content::battle_rules::Captured,
     pub audio: Arc<resonance_content::battle_audio::document::Catalogue>,
     pub actions: super::resources::SelectedActions,
@@ -179,11 +189,7 @@ impl Common {
             .chain(std::iter::once(crate::battle::lifecycle::VICTORY_MUSIC))
             .filter_map(|id| self.audio.bindings.music.find(u32::from(id)).cloned())
     }
-    pub fn body(
-        &self,
-        owner: &resonance_content::characters::Key,
-        costume: &resonance_content::costumes::Key,
-    ) -> Option<Arc<Body>> {
+    pub fn body(&self, owner: &CharacterKey, costume: &CostumeKey) -> Option<Arc<Body>> {
         let appearance = costume.battle_costume(self.files.library()?).ok()?;
         let key = (owner.clone(), appearance.clone());
         self.bodies
@@ -193,34 +199,21 @@ impl Common {
     }
     pub fn prepare_costume(
         &self,
-        character: &resonance_content::characters::Key,
-        costume: &resonance_content::costumes::Key,
+        character: &CharacterKey,
+        costume: &CostumeKey,
         cancelled: &impl Fn() -> bool,
     ) -> Result<Arc<Body>> {
-        let mut snapshot = self
-            .files
-            .library()
-            .context("common battle library missing")?
-            .snapshot_with(&self.files)?;
-        let captured = BodyInputs::capture(
-            &mut snapshot,
-            character,
-            costume,
-            self.files.diagnostics(),
+        let ((captured, victory), files, inputs) = capture_extra(
+            &self.files,
+            "common battle library missing",
             cancelled,
+            |snapshot, diag| {
+                let body = BodyInputs::capture(snapshot, character, costume, diag, cancelled)?;
+                let victory = capture_victory(snapshot, [body.victory()], diag, cancelled)?;
+                Ok((body, victory))
+            },
         )?;
-        let victory = resonance_content::battle_victory::document::capture(
-            &mut snapshot,
-            [(character.clone(), costume.clone(), &captured.selection)],
-            self.files.diagnostics(),
-            cancelled,
-        )?;
-        let files = Arc::new(Files::from_snapshot(
-            snapshot,
-            cancelled,
-            self.files.diagnostics().clone(),
-        )?);
-        captured.prepare(files, &victory, Some(&self.files), cancelled)
+        captured.prepare(files, &victory, inputs, cancelled)
     }
 
     pub fn install_costume(&self, body: Arc<Body>) {
@@ -229,20 +222,20 @@ impl Common {
             .unwrap()
             .insert((body.character.clone(), body.costume.clone()), body);
     }
-    pub fn retire_costume(&self, character: &resonance_content::characters::Key) {
+    pub fn retire_costume(&self, character: &CharacterKey) {
         self.alternates
             .write()
             .unwrap()
             .retain(|(owner, _), _| owner != character);
     }
 
-    pub fn equipment(&self, item: &resonance_content::items::Key) -> Option<Arc<Equipment>> {
+    pub fn equipment(&self, item: &ItemKey) -> Option<Arc<Equipment>> {
         self.equipment.read().unwrap().get(item).cloned()
     }
 
     pub fn prepare_equipment(
         &self,
-        item: &resonance_content::items::Key,
+        item: &ItemKey,
         cancelled: &impl Fn() -> bool,
     ) -> Result<Arc<Equipment>> {
         Equipment::capture(&self.files, item, cancelled)
@@ -255,17 +248,8 @@ impl Common {
             .insert(equipment.item.clone(), equipment);
     }
 
-    pub fn retire_equipment(&self, item: &resonance_content::items::Key) {
+    pub fn retire_equipment(&self, item: &ItemKey) {
         self.equipment.write().unwrap().remove(item);
-    }
-
-    pub(super) fn adopt_body(
-        &self,
-        snapshot: &mut Snapshot,
-        body: &Body,
-        cancelled: &impl Fn() -> bool,
-    ) -> Result<()> {
-        adopt_inputs(snapshot, &body.files, &body.inputs, "costume", cancelled)
     }
 
     /// The same source geometry can have an additive layer recipe (notably
@@ -377,7 +361,7 @@ impl Common {
         cancelled: &impl Fn() -> bool,
     ) -> Result<Self> {
         let ui = resonance_content::battle_ui::document::capture(snapshot, diagnostics, cancelled)?;
-        let mut rules = resonance_content::battle_rules::capture(snapshot, cancelled)?;
+        let rules = resonance_content::battle_rules::capture(snapshot, cancelled)?;
         let audio = Arc::new(
             resonance_content::battle_audio::document::Catalogue::capture(snapshot, cancelled)?,
         );
@@ -389,14 +373,19 @@ impl Common {
                 banks.insert(path.to_owned(), Arc::new(bank));
             }
         }
-        let (actions, mut extra_sounds) = capture_actions(
+        let mut extra_sounds = Selection::default();
+        let keys = resident_actions(snapshot, &rules)?;
+        let (actions, effects) = assets::Scope::Warm.actions(
             snapshot,
-            &mut rules,
-            &mut banks,
+            keys,
             &audio,
+            &mut extra_sounds,
             diagnostics,
             cancelled,
         )?;
+        for (effect, bank) in effects {
+            banks.entry(effect.entry_path()).or_insert(bank);
+        }
         let owners: Vec<_> = snapshot
             .catalogue::<resonance_content::characters::Entry>()?
             .iter()
@@ -423,37 +412,22 @@ impl Common {
             &rules.techniques,
             owners.iter().map(|(key, _)| key),
         )?;
-        let scene_keys = learned
-            .scenes
-            .into_values()
-            .chain(
-                rules
-                    .unison
-                    .combinations
-                    .iter()
-                    .map(|row| row.scene.clone()),
-            )
-            .collect();
+        let mut scene_keys = learned.scenes.into_values().collect::<BTreeSet<_>>();
+        scene_keys.extend(
+            rules
+                .unison
+                .combinations
+                .iter()
+                .map(|row| row.scene.clone()),
+        );
         let scenes = capture_scenes(snapshot, scene_keys, &mut banks, diagnostics, cancelled)?;
-        let victory = resonance_content::battle_victory::document::capture(
+        let victory = capture_victory(
             snapshot,
-            inputs.iter().map(|body| {
-                (
-                    body.character.clone(),
-                    body.costume.clone(),
-                    &body.selection,
-                )
-            }),
+            inputs.iter().map(BodyInputs::victory),
             diagnostics,
             cancelled,
         )?;
-        for key in victory
-            .groups
-            .iter()
-            .filter_map(|group| group.voice.as_ref())
-        {
-            audio.select_key(&mut extra_sounds, key, Role::ActionVoice)?;
-        }
+        assets::victory_audio(&victory, &audio, &mut extra_sounds)?;
         snapshot.read(TINTS_PATH, JSON_LIMIT)?;
         snapshot.read(
             resonance_content::model_preview::document::TOON_RAMP,
@@ -470,7 +444,7 @@ impl Common {
             if let Some(body) = diagnostics.preload(
                 &format!("common battle character {character:?}"),
                 cancelled,
-                || input.prepare(files.clone(), &victory, None, cancelled),
+                || input.prepare(files.clone(), &victory, Vec::new(), cancelled),
             )? {
                 bodies.insert(character, body);
             }
@@ -546,17 +520,41 @@ impl Common {
 /// Capture default and alternate bodies through the same path. Action-local
 /// motions are installed only on the selected encounter's model clone.
 pub(super) struct BodyInputs {
-    character: resonance_content::characters::Key,
-    costume: resonance_content::costumes::Key,
+    character: CharacterKey,
+    costume: CostumeKey,
     pub(super) source: battle_model::Party,
-    pub(super) selection: resonance_content::battle_victory::document::Selection,
+    pub(super) selection: VictorySelection,
+}
+
+impl Body {
+    /// A preview and a battle both adopt the costume's files before taking a
+    /// reference to resident geometry. A fresh capture installs its own clips.
+    pub(super) fn selected(
+        snapshot: &mut Snapshot,
+        common: Option<&Common>,
+        owner: &CharacterKey,
+        costume: &CostumeKey,
+        diagnostics: &Diagnostics,
+        cancelled: &impl Fn() -> bool,
+    ) -> Result<(
+        VictorySelection,
+        Arc<battle_model::Party>,
+        Option<Arc<Self>>,
+    )> {
+        if let Some(body) = common.and_then(|cache| cache.body(owner, costume)) {
+            adopt_inputs(snapshot, &body.files, &body.inputs, "costume", cancelled)?;
+            return Ok((body.selection.clone(), body.source.clone(), Some(body)));
+        }
+        let fresh = BodyInputs::capture(snapshot, owner, costume, diagnostics, cancelled)?;
+        Ok((fresh.selection, Arc::new(fresh.source), None))
+    }
 }
 
 impl BodyInputs {
     pub(super) fn capture(
         snapshot: &mut Snapshot,
-        character: &resonance_content::characters::Key,
-        costume: &resonance_content::costumes::Key,
+        character: &CharacterKey,
+        costume: &CostumeKey,
         diagnostics: &Diagnostics,
         cancelled: &impl Fn() -> bool,
     ) -> Result<Self> {
@@ -579,11 +577,19 @@ impl BodyInputs {
         })
     }
 
+    fn victory(&self) -> (CharacterKey, CostumeKey, &VictorySelection) {
+        (
+            self.character.clone(),
+            self.costume.clone(),
+            &self.selection,
+        )
+    }
+
     fn prepare(
         self,
         files: Arc<Files>,
         victory: &resonance_content::battle_victory::Performances,
-        common: Option<&Files>,
+        inputs: Vec<String>,
         cancelled: &impl Fn() -> bool,
     ) -> Result<Arc<Body>> {
         let motions = model::motions(
@@ -599,18 +605,11 @@ impl BodyInputs {
             &self.source.body.skeleton,
             cancelled,
         )?);
-        let inputs = common.map_or_else(Vec::new, |common| {
-            files
-                .keys()
-                .filter(|path| !common.contains_key(path))
-                .cloned()
-                .collect()
-        });
         ensure!(!cancelled(), "battle body preparation cancelled");
         Ok(Arc::new(Body {
             character: self.character,
             costume: self.costume,
-            source: self.source,
+            source: Arc::new(self.source),
             selection: self.selection,
             files,
             inputs,
@@ -620,81 +619,59 @@ impl BodyInputs {
     }
 }
 
-fn capture_actions(
-    snapshot: &mut Snapshot,
-    rules: &mut resonance_content::battle_rules::Captured,
-    reserved: &mut BTreeMap<String, Arc<SourceBank>>,
-    audio: &resonance_content::battle_audio::document::Catalogue,
-    diagnostics: &Diagnostics,
-    cancelled: &impl Fn() -> bool,
-) -> Result<(super::resources::SelectedActions, Selection)> {
+fn resident_actions(
+    snapshot: &Snapshot,
+    rules: &resonance_content::battle_rules::Captured,
+) -> Result<BTreeSet<resonance_content::action::Key>> {
     let mut keys = snapshot
         .catalogue::<resonance_content::arte::document::Entry>()?
         .iter()
         .map(|(_, entry)| entry.action.clone())
         .collect::<BTreeSet<_>>();
-    keys.extend(rules.party.members.values().flat_map(|member| {
-        member
-            .normal_attacks
-            .values()
-            .map(|normal| normal.action.clone())
-    }));
-    keys.extend(
-        rules
-            .unison
-            .members
-            .values()
-            .map(|member| member.opener.clone()),
-    );
-    keys.extend(rules.unison.combinations.iter().flat_map(|row| {
-        row.execution
-            .roles
-            .iter()
-            .filter_map(|role| role.source.action().cloned())
-    }));
-    let mut actions = BTreeSet::new();
-    let mut sounds = Selection::default();
-    for key in keys {
-        if let Some(captured) =
-            diagnostics.preload(&format!("common action {key}"), cancelled, || {
-                resonance_content::action::capture_additional(snapshot, &key, cancelled, |effect| {
-                    reserved.contains_key(&effect.entry_path())
-                })
-            })?
-        {
-            for sound in captured.sounds {
-                audio.select_key(&mut sounds, &sound, Role::ActionVoice)?;
-            }
-            for (effect, bank) in captured.effects {
-                reserved
-                    .entry(effect.entry_path())
-                    .or_insert_with(|| Arc::new(bank));
-            }
-            actions.insert(key);
+    for member in rules.party.members.values() {
+        keys.extend(
+            member
+                .normal_attacks
+                .values()
+                .map(|normal| normal.action.clone()),
+        );
+    }
+    for member in rules.unison.members.values() {
+        keys.insert(member.opener.clone());
+    }
+    for combination in &rules.unison.combinations {
+        for role in &combination.execution.roles {
+            keys.extend(role.source.action().cloned());
         }
     }
-    Ok((snapshot.catalogue()?.select(actions)?, sounds))
+    Ok(keys)
 }
+
 fn capture_scenes(
     snapshot: &mut Snapshot,
     keys: BTreeSet<scenes::Key>,
     banks: &mut BTreeMap<String, Arc<SourceBank>>,
     diagnostics: &Diagnostics,
     cancelled: &impl Fn() -> bool,
-) -> Result<BTreeMap<scenes::Key, super::EncounterScene<Option<Arc<SourceBank>>>>> {
+) -> Result<assets::SceneSources> {
     let common = banks.get(effects::COMMON).cloned();
     let mut result = BTreeMap::new();
     for key in keys {
-        if let Some(mut scene) =
+        if let Some(scene) =
             diagnostics.preload(&format!("common scene {key}"), cancelled, || {
-                super::EncounterScene::capture(snapshot, &key, diagnostics, cancelled)
+                super::EncounterScene::capture(
+                    snapshot,
+                    &key,
+                    common.as_deref(),
+                    diagnostics,
+                    cancelled,
+                )
             })?
         {
-            if let Some(bank) = &mut scene.bank {
-                inherit_textures(bank, common.as_deref());
-                if let Some(path) = &bank.document {
-                    banks.entry(path.clone()).or_insert_with(|| bank.clone());
-                }
+            if let Some(bank) = &scene.bank
+                && let Some(path) = &bank.document
+            {
+                banks.entry(path.clone()).or_insert_with(|| bank.clone());
             }
             result.insert(key, scene);
         }

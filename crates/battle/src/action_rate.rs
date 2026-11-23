@@ -52,49 +52,38 @@ impl crate::Battle {
     pub(crate) fn refresh_haste_motion(&mut self, actor: crate::ActorId, previous: f32) {
         let owner = &self.actors[actor.index()];
         let current = owner.haste.multiplier();
-        if current != previous
-            && matches!(
-                self.activity(actor),
-                crate::Activity::Idle | crate::Activity::Approaching | crate::Activity::Escaping
-            )
-            && (matches!(
+        use crate::{Activity::*, Locomotion, ModelRequest::*};
+        if current == previous {
+            return;
+        }
+        match self.activity(actor) {
+            Approaching | Escaping => {}
+            Idle if matches!(
                 owner.movement.locomotion,
-                crate::Locomotion::Walk | crate::Locomotion::Run
-            ) || matches!(
-                self.activity(actor),
-                crate::Activity::Approaching | crate::Activity::Escaping
-            ))
-        {
-            let pending = self
-                .model_requests
-                .iter()
-                .rev()
-                .find_map(|request| match request {
-                    crate::ModelRequest::Play {
-                        actor: owner, pose, ..
-                    }
-                    | crate::ModelRequest::PlayKeepingParts {
-                        actor: owner, pose, ..
-                    } if *owner == actor => Some(pose.rate),
-                    crate::ModelRequest::AnimationRate { actor: owner, rate }
-                        if *owner == actor =>
-                    {
-                        Some(*rate)
-                    }
-                    _ => None,
-                });
-            if let Some(rate) = pending.or_else(|| {
-                self.models
-                    .as_ref()
-                    .and_then(|models| models.main_motion_observation(actor))
-                    .map(|motion| motion.rate)
-            }) {
-                self.model_requests
-                    .push(crate::ModelRequest::AnimationRate {
-                        actor,
-                        rate: rate / previous * current,
-                    });
-            }
+                Locomotion::Walk | Locomotion::Run
+            ) => {}
+            _ => return,
+        }
+        let pending = self
+            .model_requests
+            .iter()
+            .rev()
+            .find_map(|request| match request {
+                Play {
+                    actor: id, pose, ..
+                }
+                | PlayKeepingParts {
+                    actor: id, pose, ..
+                } if *id == actor => Some(pose.rate),
+                AnimationRate { actor: id, rate } if *id == actor => Some(*rate),
+                _ => None,
+            });
+        let active = || Some(self.models.as_ref()?.main_motion_observation(actor)?.rate);
+        if let Some(rate) = pending.or_else(active) {
+            self.model_requests.push(AnimationRate {
+                actor,
+                rate: rate / previous * current,
+            });
         }
     }
 }

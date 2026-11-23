@@ -18,18 +18,50 @@ pub struct EquipmentTraits {
     pub critical_chance_bonus: u16,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
-pub struct Stats {
-    pub hp: u16,
-    pub tp: u16,
-    pub strength: u16,
-    pub slash: u16,
-    pub thrust: u16,
-    pub defense: u16,
-    pub intelligence: u16,
-    pub accuracy: u16,
-    pub evasion: u16,
-    pub luck: u16,
+// Read the same base, units and cap for flat equipment changes and for each
+// independently rounded percentage. Strength contributes to all three attack
+// totals, while a weapon's slash and thrust additions remain independent.
+macro_rules! party_stats {
+    ($member:ident; $($field:ident: $stat:ident($base:expr, $units:literal, $cap:expr)
+        $(+ equipment[$slot:literal])?;)+) => {
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+        pub struct Stats {
+            $(pub $field: u16,)+
+        }
+        impl Stats {
+            fn base($member: &Member) -> Self {
+                Self { $($field: ($base / $units).min($cap),)+ }
+            }
+            fn equip(&mut self, flat: [i16; 7]) {
+                $($(add(&mut self.$field, flat[$slot].into(), $cap);)?)+
+            }
+            fn bonus(&mut self, $member: &Member, bonus: &ExStatBonus) {
+                $(if bonus.stat == ExStat::$stat {
+                    let divisor = 100 * $units;
+                    let delta = (i32::from($base) * i32::from(bonus.percent) + divisor / 2) / divisor;
+                    add(&mut self.$field, delta, $cap);
+                })+
+            }
+        }
+    };
+}
+
+fn add(value: &mut u16, delta: i32, cap: u16) {
+    *value = (i32::from(*value) + delta).clamp(0, i32::from(cap)) as u16;
+}
+
+party_stats! {
+    m;
+    hp: MaxHp(m.base_stats[0], 1, BASE_STAT_LIMITS[0]);
+    tp: MaxTp(m.base_stats[1], 1, BASE_STAT_LIMITS[1]);
+    strength: Strength(m.base_stats[2], 10, 3000);
+    slash: Strength(m.base_stats[2], 10, 3000) + equipment[0];
+    thrust: Strength(m.base_stats[2], 10, 3000) + equipment[1];
+    defense: Defense(m.base_stats[3], 10, 3000) + equipment[2];
+    intelligence: Intelligence(m.base_stats[4], 10, 999) + equipment[3];
+    accuracy: Accuracy(m.base_stats[6], 10, 999) + equipment[4];
+    evasion: Evasion(m.base_stats[5], 10, 999) + equipment[5];
+    luck: Luck(u16::from(m.luck) * 10, 10, 999) + equipment[6];
 }
 
 impl Member {
@@ -160,61 +192,17 @@ impl Member {
     /// Apply each item's flat stats, then its bonuses, then equipped EX bonuses.
     /// The vitals-only path skips combat stats without a second gear traversal.
     fn derive_stats<const COMBAT: bool>(&self, rules: Option<(&MenuItems, &ExSkillData)>) -> Stats {
-        let [hp, tp, strength, defense, intelligence, evasion, accuracy] = self.base_stats;
-        let mut stats = Stats {
-            hp: hp.min(BASE_STAT_LIMITS[0]),
-            tp: tp.min(BASE_STAT_LIMITS[1]),
-            strength: (strength / 10).min(3000),
-            slash: (strength / 10).min(3000),
-            thrust: (strength / 10).min(3000),
-            defense: (defense / 10).min(3000),
-            intelligence: (intelligence / 10).min(999),
-            accuracy: (accuracy / 10).min(999),
-            evasion: (evasion / 10).min(999),
-            luck: u16::from(self.luck),
-        };
-        let add = |value: &mut u16, delta: i32, cap: i32| {
-            *value = (i32::from(*value) + delta).clamp(0, cap) as u16
-        };
-        // Bonuses round independently from the base. Combat stats are stored in tenths.
-        let bonus = |s: &mut Stats, b: &ExStatBonus| {
-            let (target, base, cap, divisor) = match b.stat {
-                ExStat::MaxHp => (&mut s.hp, hp, 9999, 100),
-                ExStat::MaxTp => (&mut s.tp, tp, 999, 100),
-                _ if !COMBAT => return,
-                ExStat::Strength => (&mut s.strength, strength, 3000, 1000),
-                ExStat::Defense => (&mut s.defense, defense, 3000, 1000),
-                ExStat::Accuracy => (&mut s.accuracy, accuracy, 999, 1000),
-                ExStat::Evasion => (&mut s.evasion, evasion, 999, 1000),
-                ExStat::Luck => (&mut s.luck, u16::from(self.luck) * 10, 999, 1000),
-                ExStat::Intelligence => (&mut s.intelligence, intelligence, 999, 1000),
-            };
-            let delta = (i32::from(base) * i32::from(b.percent) + divisor / 2) / divisor;
-            add(target, delta, cap);
-            if b.stat == ExStat::Strength {
-                add(&mut s.slash, delta, cap);
-                add(&mut s.thrust, delta, cap);
+        let mut stats = Stats::base(self);
+        let bonus = |stats: &mut Stats, b: &ExStatBonus| {
+            if COMBAT || matches!(b.stat, ExStat::MaxHp | ExStat::MaxTp) {
+                stats.bonus(self, b);
             }
         };
         if let Some((items, _)) = rules {
             for id in self.equipment.iter().flatten() {
                 let item = &items[id];
                 if COMBAT {
-                    let targets = [
-                        &mut stats.slash,
-                        &mut stats.thrust,
-                        &mut stats.defense,
-                        &mut stats.intelligence,
-                        &mut stats.accuracy,
-                        &mut stats.evasion,
-                        &mut stats.luck,
-                    ];
-                    let caps = [3000, 3000, 3000, 999, 999, 999, 999];
-                    for ((stat, cap), delta) in
-                        targets.into_iter().zip(caps).zip(item.equipment_stats)
-                    {
-                        add(stat, i32::from(delta), cap);
-                    }
+                    stats.equip(item.equipment_stats);
                 }
                 for b in &item.properties.stat_bonuses {
                     bonus(&mut stats, b);

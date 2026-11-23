@@ -45,98 +45,42 @@ pub use symphonia_constants::{
     RingLightningColor as LightningColor,
 };
 
-impl SorcerersRing {
-    const MODES: &[(Self, Mode, u8)] = &[
-        (Self::Disabled, Mode::Disabled, 0),
-        (Self::Fire, Mode::Fire, 0),
-        (Self::Fire, Mode::FireAlternate, 0),
-        (Self::Shrink, Mode::Shrink, 0),
-        (Self::Mana, Mode::Mana, 0),
-        (
-            Self::ElectricOrb(ElectricOrbKind::Sylvarant),
-            Mode::SylvarantElectricOrb,
-            0,
-        ),
-        (Self::Radar, Mode::Radar, 0),
-        (Self::Water, Mode::Water, 0),
-        (Self::Wind, Mode::Wind, 0),
-        (Self::LongRangeFire, Mode::LongRangeFire, 0),
-        (Self::Sunlight, Mode::Sunlight, 0),
-        (
-            Self::ElectricOrb(ElectricOrbKind::Tethealla),
-            Mode::TetheAllaElectricOrb,
-            0,
-        ),
-        (Self::Bomb, Mode::Bomb, 0),
-        (
-            Self::Lightning(LightningColor::Blue),
-            Mode::Lightning,
-            LightningColor::Blue.raw(),
-        ),
-        (
-            Self::Lightning(LightningColor::Yellow),
-            Mode::Lightning,
-            LightningColor::Yellow.raw(),
-        ),
-        (
-            Self::Lightning(LightningColor::Red),
-            Mode::Lightning,
-            LightningColor::Red.raw(),
-        ),
-        (Self::Ice, Mode::Ice, 0),
-        (Self::Earthquake, Mode::Earthquake, 0),
-        (Self::Darkness, Mode::Darkness, 0),
-        (Self::Sound, Mode::Sound, 0),
-        (
-            Self::AnimalCall(CallColor::Pink),
-            Mode::AnimalCall,
-            CallColor::Pink.raw(),
-        ),
-        (
-            Self::AnimalCall(CallColor::White),
-            Mode::AnimalCall,
-            CallColor::White.raw(),
-        ),
-        (
-            Self::AnimalCall(CallColor::Blue),
-            Mode::AnimalCall,
-            CallColor::Blue.raw(),
-        ),
-        (
-            Self::Bubble(BubblePhase::Release),
-            Mode::Bubble,
-            BubblePhase::Release.raw(),
-        ),
-        (
-            Self::Bubble(BubblePhase::Float),
-            Mode::Bubble,
-            BubblePhase::Float.raw(),
-        ),
-    ];
+// Only three modes carry a variant byte. The two orb modes have different
+// native IDs, and both fire IDs save back as the primary fire mode.
+macro_rules! ring_modes {
+    ($($plain:ident),* ; $($mode:ident($variant:ident)),*) => {
+        impl TryFrom<[u8; 2]> for SorcerersRing {
+            type Error = String;
+            fn try_from([id, variant]: [u8; 2]) -> Result<Self, String> {
+                let invalid = || format!("invalid Sorcerer's Ring mode/variant {id}/{variant}");
+                Ok(match (Mode::try_from(i32::from(id)).map_err(|_| invalid())?, variant) {
+                    $((Mode::$plain, 0) => Self::$plain,)*
+                    $((Mode::$mode, v) => Self::$mode($variant::try_from(v).map_err(|_| invalid())?),)*
+                    (Mode::FireAlternate, 0) => Self::Fire,
+                    (Mode::SylvarantElectricOrb, 0) => Self::ElectricOrb(ElectricOrbKind::Sylvarant),
+                    (Mode::TetheAllaElectricOrb, 0) => Self::ElectricOrb(ElectricOrbKind::Tethealla),
+                    _ => return Err(invalid()),
+                })
+            }
+        }
+        impl From<SorcerersRing> for [u8; 2] {
+            fn from(ring: SorcerersRing) -> Self {
+                use SorcerersRing::*;
+                let (mode, variant) = match ring {
+                    $($plain => (Mode::$plain, 0),)*
+                    $($mode(v) => (Mode::$mode, v.raw()),)*
+                    ElectricOrb(ElectricOrbKind::Sylvarant) => (Mode::SylvarantElectricOrb, 0),
+                    ElectricOrb(ElectricOrbKind::Tethealla) => (Mode::TetheAllaElectricOrb, 0),
+                };
+                [mode.raw() as u8, variant]
+            }
+        }
+    };
 }
-impl TryFrom<[u8; 2]> for SorcerersRing {
-    type Error = String;
-    fn try_from(input: [u8; 2]) -> Result<Self, String> {
-        Self::MODES
-            .iter()
-            .find(|(_, mode, variant)| mode.raw() == i32::from(input[0]) && *variant == input[1])
-            .map(|(ring, _, _)| *ring)
-            .ok_or_else(|| {
-                format!(
-                    "invalid Sorcerer's Ring mode/variant {}/{}",
-                    input[0], input[1]
-                )
-            })
-    }
-}
-impl From<SorcerersRing> for [u8; 2] {
-    fn from(ring: SorcerersRing) -> Self {
-        let &(_, mode, variant) = SorcerersRing::MODES
-            .iter()
-            .find(|(kind, _, _)| *kind == ring)
-            .unwrap();
-        [mode.raw() as u8, variant]
-    }
+ring_modes! {
+    Disabled, Fire, Shrink, Mana, Radar, Water, Wind, LongRangeFire,
+    Sunlight, Bomb, Ice, Earthquake, Darkness, Sound;
+    Lightning(LightningColor), AnimalCall(CallColor), Bubble(BubblePhase)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

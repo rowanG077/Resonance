@@ -1,9 +1,13 @@
 //! A field handoff can open a nearby scenery door before activating its destination.
+use crate::{Actor, Operation, world::distance_squared};
 use crate::{
-    ActorMotion, Animation, AudioCommand, BoneAdjustment, Fade, FieldTransition, GameWorld,
-    ResourceLibrary, animation::slot,
+    ActorMotion, Animation, BoneAdjustment, Fade, FieldTransition, GameWorld, ResourceLibrary,
+    animation::slot,
 };
-use resonance_content::field::{Door, ServiceMotion};
+use resonance_content::{
+    field::{Door, ServiceMotion, document::Key as FieldKey},
+    field_audio::ServiceCue,
+};
 
 const APPROACH_SPEED: f32 = 6.;
 const APPROACH_LIMIT: u32 = 90;
@@ -43,7 +47,7 @@ impl crate::prediction::Fork for DoorExit {
 #[derive(Debug, Clone)]
 pub(crate) enum Transfer {
     Field {
-        map: resonance_content::field::document::Key,
+        map: FieldKey,
         position: [f32; 3],
         heading: f32,
     },
@@ -64,26 +68,57 @@ impl Transfer {
                 heading,
             } => {
                 world.check_transition()?;
-                let operation = world.operations.begin()?;
-                let request = FieldTransition {
-                    map,
-                    position,
-                    heading: heading.rem_euclid(360.),
-                    camera: world
-                        .field_camera
-                        .as_ref()
-                        .and_then(|rig| rig.entry.clone()),
-                    operation: operation.clone(),
-                };
-                world.begin_field_exit(request, resources)?;
-                world.input_enabled = false;
-                Ok(operation)
+                world.request_field(map, position, heading, Some(resources))
             }
         }
     }
 }
 
+fn opening_animation(
+    resources: &ResourceLibrary,
+    actor: &Actor,
+    door: &Door,
+    tick: u32,
+) -> Result<Animation, String> {
+    let motion = if door.pull {
+        ServiceMotion::PullDoor
+    } else {
+        ServiceMotion::OpenDoor
+    };
+    resources
+        .actor_model(actor)
+        .ok_or("door actor has no prepared model")?
+        .service_animation(motion, tick)
+}
+
 impl GameWorld {
+    /// Immediate scene destinations bypass the door sequence and its entry camera.
+    pub(crate) fn request_field(
+        &mut self,
+        map: FieldKey,
+        position: [f32; 3],
+        heading: f32,
+        doors: Option<&ResourceLibrary>,
+    ) -> Result<Operation, String> {
+        let operation = self.operations.begin()?;
+        let request = FieldTransition {
+            map,
+            position,
+            heading: heading.rem_euclid(360.),
+            camera: doors
+                .and(self.field_camera.as_ref())
+                .and_then(|rig| rig.entry.clone()),
+            operation: operation.clone(),
+        };
+        if let Some(resources) = doors {
+            self.begin_field_exit(request, resources)?;
+        } else {
+            self.field_transition = Some(request);
+        }
+        self.input_enabled = false;
+        Ok(operation)
+    }
+
     pub(crate) fn reap_cancelled_door_exit(&mut self) {
         let Some(exit) = self.field_exit.take_if(|exit| {
             exit.request.operation.progress().outcome == Some(crate::Outcome::Cancelled)
@@ -115,52 +150,40 @@ impl GameWorld {
         request: FieldTransition,
         resources: &ResourceLibrary,
     ) -> Result<(), String> {
-        let nearest = self.actors.get(&self.controlled_actor).and_then(|actor| {
-            resources
-                .doors
-                .iter()
-                .filter_map(|door| {
-                    if let Some(bone) = self.exit_door {
-                        return (door.bone == bone).then_some((door, 0.));
-                    }
-                    let distance = (0..3)
-                        .map(|i| (door.position[i] - actor.position[i]).powi(2))
-                        .sum::<f32>()
-                        .sqrt();
-                    (distance <= self.door_interaction_radius.unwrap_or(250.))
-                        .then_some((door, distance))
-                })
-                .min_by(|a, b| a.1.total_cmp(&b.1))
-                .map(|(door, _)| door.clone())
-        });
-        if let Some(door) = nearest {
-            let actor = &self.actors[&self.controlled_actor];
-            resources
-                .actor_model(actor)
-                .ok_or("door actor has no prepared model")?
-                .service_animation(
-                    if door.pull {
-                        ServiceMotion::PullDoor
-                    } else {
-                        ServiceMotion::OpenDoor
-                    },
-                    self.tick,
-                )?;
-            if !self.actors.contains_key(&SCENERY_ACTOR) {
-                return Err("door scenery actor is missing".into());
-            }
-            let actor = self.actors.get_mut(&self.controlled_actor).unwrap();
-            actor.scripted_animation = true;
-            self.preload_field = Some(request.map.clone());
-            self.field_exit = Some(DoorExit {
-                request,
-                door,
-                phase: Phase::Prepare,
-                previous_fade: None,
+        let has_scenery = self.actors.contains_key(&SCENERY_ACTOR);
+        let selected = self
+            .actors
+            .get_mut(&self.controlled_actor)
+            .and_then(|actor| {
+                let door = if let Some(bone) = self.exit_door {
+                    resources.doors.iter().find(|door| door.bone == bone)
+                } else {
+                    let radius = self.door_interaction_radius.unwrap_or(250.);
+                    let distance = |d: &Door| distance_squared(d.position, actor.position).sqrt();
+                    resources
+                        .doors
+                        .iter()
+                        .filter(|door| distance(door) <= radius)
+                        .min_by(|a, b| distance(a).total_cmp(&distance(b)))
+                };
+                door.map(|door| (actor, door))
             });
-        } else {
+        let Some((actor, door)) = selected else {
             self.field_transition = Some(request);
+            return Ok(());
+        };
+        opening_animation(resources, actor, door, self.tick)?;
+        if !has_scenery {
+            return Err("door scenery actor is missing".into());
         }
+        actor.scripted_animation = true;
+        self.preload_field = Some(request.map.clone());
+        self.field_exit = Some(DoorExit {
+            request,
+            door: door.clone(),
+            phase: Phase::Prepare,
+            previous_fade: None,
+        });
         Ok(())
     }
 
@@ -173,87 +196,65 @@ impl GameWorld {
             .actors
             .get_mut(&self.controlled_actor)
             .ok_or("door approach actor is missing")?;
-        match exit.phase {
-            Phase::Prepare => {
+        use Phase::*;
+        exit.phase = match exit.phase {
+            Prepare => {
                 // A request preserves the current pose until the door service
                 // runs. Preparation does not start the approach in the same poll.
-                if let Some(clip) = resources
-                    .actor_model(actor)
-                    .and_then(|m| m.clips.get(&slot::EVENT_IDLE))
-                {
-                    let mut animation = Animation::new(
+                if let Some(model) = resources.actor_model(actor)
+                    && let Some(mut idle) = model.local_animation(
                         actor.model_resource().ok_or("door actor has no model")?,
-                        slot::EVENT_IDLE,
-                        clip.duration_ticks,
+                        &[slot::EVENT_IDLE],
                         self.tick,
-                    );
-                    animation.blend_ticks = 8;
-                    actor.animation = Some(animation);
+                    )
+                {
+                    idle.blend_ticks = 8;
+                    actor.animation = Some(idle);
                 }
-                exit.phase = Phase::Approach;
+                Approach
             }
-            Phase::Approach => {
+            Approach => {
                 actor.scripted_animation = false;
                 actor.set_script_motion(ActorMotion {
                     target: exit.door.approach,
                     speed: APPROACH_SPEED,
                 });
-                exit.phase = Phase::Walking(self.tick);
+                Walking(self.tick)
             }
-            Phase::Walking(start) => {
-                if actor.motion.is_none() || self.tick - start > APPROACH_LIMIT {
-                    actor.interrupt_motion();
-                    actor.target_heading = exit.door.heading;
-                    actor.scripted_animation = true;
-                    exit.phase = Phase::Facing;
-                }
+            Walking(start) if actor.motion.is_none() || self.tick - start > APPROACH_LIMIT => {
+                actor.interrupt_motion();
+                actor.target_heading = exit.door.heading;
+                actor.scripted_animation = true;
+                Facing
             }
-            Phase::Facing => {
-                if actor.heading == actor.target_heading {
-                    exit.phase = Phase::StartAnimation;
-                }
-            }
-            Phase::StartAnimation => {
-                let mut animation = resources
-                    .actor_model(actor)
-                    .ok_or("door actor has no prepared model")?
-                    .service_animation(
-                        if exit.door.pull {
-                            ServiceMotion::PullDoor
-                        } else {
-                            ServiceMotion::OpenDoor
-                        },
-                        self.tick,
-                    )?;
+            Facing if actor.heading == actor.target_heading => StartAnimation,
+            StartAnimation => {
+                let mut animation = opening_animation(resources, actor, &exit.door, self.tick)?;
                 animation.blend_ticks = 1;
                 animation.repeat = false;
                 actor.animation = Some(animation);
                 actor.scripted_animation = true;
-                exit.phase = Phase::Animation;
+                Animation
             }
-            Phase::Animation => {
-                let animation = actor
+            Animation
+                if actor
                     .animation
                     .as_ref()
-                    .ok_or("door-opening animation disappeared")?;
-                if animation.elapsed(self.tick, 0) >= OPENING_CONTACT_TICK {
-                    let alpha = self
-                        .fade
-                        .as_ref()
-                        .map_or(0., |f| f.before_update(self.tick));
-                    exit.previous_fade = self
-                        .fade
-                        .replace(Fade::new(self.tick, FADE_TICKS, alpha, 256., false));
-                    self.audio_commands.push(AudioCommand::Sound {
-                        id: resonance_content::field_audio::ServiceCue::Door as i16,
-                        volume: 127,
-                        pan: 64,
-                        slot: None,
-                    });
-                    exit.phase = Phase::Opening(0.);
-                }
+                    .ok_or("door-opening animation disappeared")?
+                    .elapsed(self.tick, 0)
+                    >= OPENING_CONTACT_TICK =>
+            {
+                let alpha = self
+                    .fade
+                    .as_ref()
+                    .map_or(0., |f| f.before_update(self.tick));
+                exit.previous_fade = self
+                    .fade
+                    .replace(Fade::new(self.tick, FADE_TICKS, alpha, 256., false));
+                self.service_sound(ServiceCue::Door, 127);
+                Opening(0.)
             }
-            Phase::Opening(angle) => {
+            Opening(angle) => {
                 let scenery = self
                     .actors
                     .get_mut(&SCENERY_ACTOR)
@@ -277,17 +278,14 @@ impl GameWorld {
                 if angle.abs() > exit.door.angle.abs() {
                     // Retain the door pose until the transfer commits or is cancelled.
                     self.field_transition = Some(exit.request.clone());
-                    exit.phase = Phase::HandedOff;
+                    HandedOff
                 } else {
-                    exit.phase = Phase::Opening(angle);
+                    Opening(angle)
                 }
             }
-            Phase::HandedOff => {
-                if !exit.request.operation.is_pending() {
-                    return Ok(());
-                }
-            }
-        }
+            HandedOff if !exit.request.operation.is_pending() => return Ok(()),
+            waiting => waiting,
+        };
         self.field_exit = Some(exit);
         Ok(())
     }

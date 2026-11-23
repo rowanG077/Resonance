@@ -1,3 +1,8 @@
+use crate::{Actor, Animation, BoneAdjustment, BoneTarget, GameWorld, animation::AnimationSource};
+use anyhow::Context;
+use resonance_content::animation::{
+    Bone, Matrix, Motion, Skeleton, euler_rotation, pose::LocalPose, transform_point,
+};
 use resonance_content::{
     characters::{self, CharacterBound},
     costumes,
@@ -6,8 +11,15 @@ use resonance_content::{
     resources::{Key, Resource},
     titles,
 };
+use resonance_content::{field::ServiceMotion, library::Library};
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+use symphonia_script::authored::AssetReference;
 use symphonia_script::vm::NativeValue;
+
+type Binding = (ResourceKind, u32);
+type Clips = BTreeMap<u16, AnimationClip>;
+type Lookup<T> = Result<T, String>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ResourceKind {
@@ -25,10 +37,10 @@ pub struct MemoryCircleText {
 }
 #[derive(Clone, Default)]
 pub struct ResourceLibrary {
-    pub library: Option<resonance_content::library::Library>,
+    pub library: Option<Library>,
     pub dynamic_resources: bool,
     pub local_resources: BTreeSet<u32>,
-    pub joint_mappings: std::sync::Arc<BTreeMap<String, String>>,
+    pub joint_mappings: Arc<BTreeMap<String, String>>,
     pub texture_animations: Vec<resonance_content::field::FieldTextureAnimation>,
     pub field_wind: Option<resonance_content::field::FieldWind>,
     pub rising_light_destination: Option<[f32; 3]>,
@@ -36,20 +48,20 @@ pub struct ResourceLibrary {
     pub halve_actor_tint_writes: bool,
     pub particle_only_actor_blend: bool,
     pub memory_circle_text: MemoryCircleText,
-    pub station_script: Option<std::sync::Arc<symphonia_script::Program>>,
-    pub interactions: Vec<(Interaction, std::sync::Arc<symphonia_script::Program>)>,
-    pub landmark_modules: BTreeMap<String, std::sync::Arc<symphonia_script::Program>>,
+    pub station_script: Option<Arc<symphonia_script::Program>>,
+    pub interactions: Vec<(Interaction, Arc<symphonia_script::Program>)>,
+    pub landmark_modules: BTreeMap<String, Arc<symphonia_script::Program>>,
     pub blink: Option<resonance_content::effect::BlinkCycle>,
-    pub menu_data: Option<std::sync::Arc<resonance_content::menu_data::MenuData>>,
-    pub skits: Option<std::sync::Arc<resonance_content::skit::SkitCatalog>>,
-    pub bindings: BTreeMap<i32, (ResourceKind, u32)>,
+    pub menu_data: Option<Arc<resonance_content::menu_data::MenuData>>,
+    pub skits: Option<Arc<resonance_content::skit::SkitCatalog>>,
+    pub bindings: BTreeMap<i32, Binding>,
     pub models: BTreeMap<u32, ModelResource>,
-    pub animations: BTreeMap<u32, BTreeMap<u16, AnimationClip>>,
+    pub animations: BTreeMap<u32, Clips>,
     pub particles: BTreeMap<i32, ParticleKind>,
     pub actor_names: BTreeMap<i32, String>,
-    pub text: std::sync::Arc<resonance_content::session::GameText>,
+    pub text: Arc<resonance_content::session::GameText>,
     pub locators: BTreeSet<i32>,
-    pub session_data: Option<std::sync::Arc<resonance_content::session::SessionData>>,
+    pub session_data: Option<Arc<resonance_content::session::SessionData>>,
     pub fields: resonance_content::field::document::Catalogue,
     pub doors: Vec<resonance_content::field::Door>,
     pub camera_tracks: BTreeMap<u32, resonance_content::camera_motion::CameraMotion>,
@@ -68,16 +80,16 @@ pub enum ResourceAction {
 /// Preparation is scene-owned; only actual native loads publish a transient handle.
 #[derive(Debug, Clone)]
 pub struct ResourceRequest {
-    pub selection: resonance_content::field::document::ResourceSelection,
+    pub selection: ResourceSelection,
     pub action: ResourceAction,
     pub operation: crate::Operation,
 }
-impl crate::GameWorld {
+impl GameWorld {
     pub fn request_resource(
         &mut self,
-        selection: resonance_content::field::document::ResourceSelection,
+        selection: ResourceSelection,
         action: ResourceAction,
-    ) -> Result<crate::Operation, String> {
+    ) -> Lookup<crate::Operation> {
         if let Some(request) = self.resource_requests.iter().find(|request| {
             request.selection == selection
                 && request.action == action
@@ -95,7 +107,7 @@ impl crate::GameWorld {
     }
 }
 impl ResourceLibrary {
-    pub(crate) fn prepared_model(&self, model: &ModelKey) -> Result<Option<u32>, String> {
+    pub(crate) fn prepared_model(&self, model: &ModelKey) -> Lookup<Option<u32>> {
         let index = self
             .namespace()?
             .catalogue::<Model>()
@@ -104,10 +116,7 @@ impl ResourceLibrary {
         let handle = u32::try_from(index).map_err(|_| "model handle exceeds range")?;
         Ok(self.models.contains_key(&handle).then_some(handle))
     }
-    pub fn selection(
-        &self,
-        selection: &ResourceSelection,
-    ) -> Result<Option<(ResourceKind, u32)>, String> {
+    pub fn selection(&self, selection: &ResourceSelection) -> Lookup<Option<Binding>> {
         Ok(match selection {
             ResourceSelection::Model { model, .. } => self
                 .prepared_model(model)?
@@ -122,7 +131,7 @@ impl ResourceLibrary {
                 .then_some((ResourceKind::Camera, *resource)),
         })
     }
-    pub fn namespace(&self) -> Result<&resonance_content::library::Library, String> {
+    pub fn namespace(&self) -> Lookup<&Library> {
         let library = self
             .library
             .as_ref()
@@ -137,14 +146,14 @@ impl ResourceLibrary {
         }
         Ok(library)
     }
-    pub(crate) fn entry<T: Resource>(&self, key: &Key<T>) -> Result<&T, String> {
+    pub(crate) fn entry<T: Resource>(&self, key: &Key<T>) -> Lookup<&T> {
         self.namespace()?
             .catalogue::<T>()
             .and_then(|catalogue| catalogue.get(key))
             .map_err(|e| format!("{e:#}"))
     }
 
-    fn native_title(&self, number: i32) -> Result<Option<&titles::Key>, String> {
+    fn native_title(&self, number: i32) -> Lookup<Option<&titles::Key>> {
         // Negative query sentinels are unbound even without a loaded library.
         let Ok(packed) = u16::try_from(number) else {
             return Ok(None);
@@ -153,18 +162,18 @@ impl ResourceLibrary {
     }
 
     /// Bind an original selector in its command-specific domain, then require a prepared entry.
-    pub(crate) fn native_key<T: Resource>(&self, domain: &str, id: u32) -> Result<Key<T>, String> {
+    pub(crate) fn native_key<T: Resource>(&self, domain: &str, id: u32) -> Lookup<Key<T>> {
         let reference = self
             .namespace()?
             .native_asset(domain, id)
             .map_err(|e| format!("{e:#}"))?;
         self.key(&NativeValue::Asset(reference))
     }
-    pub fn key<T: Resource>(&self, value: &NativeValue) -> Result<Key<T>, String> {
+    pub fn key<T: Resource>(&self, value: &NativeValue) -> Lookup<Key<T>> {
         self.key_if_bound(value)?
             .ok_or_else(|| format!("unbound {} resource {value:?}", T::FAMILY))
     }
-    pub fn key_if_bound<T: Resource>(&self, value: &NativeValue) -> Result<Option<Key<T>>, String> {
+    pub fn key_if_bound<T: Resource>(&self, value: &NativeValue) -> Lookup<Option<Key<T>>> {
         let path = match value {
             NativeValue::Asset(reference) => {
                 if reference.family != T::FAMILY {
@@ -193,7 +202,7 @@ impl ResourceLibrary {
         .transpose()
     }
     pub fn asset<T: Resource>(key: &Key<T>) -> NativeValue {
-        NativeValue::Asset(symphonia_script::authored::AssetReference {
+        NativeValue::Asset(AssetReference {
             family: T::FAMILY.into(),
             key: key.as_str().into(),
         })
@@ -203,55 +212,46 @@ impl ResourceLibrary {
         resource: u32,
         position: [f32; 3],
         party: Option<&crate::party::Party>,
-    ) -> Result<crate::Actor, String> {
-        let mut actor = crate::Actor::new(resource, position);
+    ) -> Lookup<Actor> {
+        let mut actor = Actor::new(resource, position);
         let base = self.model(resource).ok_or("actor model is not prepared")?;
+        actor.character = base.character.clone();
+        let selected = if let Some(owner) = &base.character
+            && let Some(member) = party.and_then(|party| party.member(owner))
+            && let Some(initial) = &self.entry(owner)?.initial
+            && let Some(default_model) = &self.entry(&initial.costume)?.field
+            && base.key.as_ref() == Some(default_model)
         {
-            actor.character = base.character.clone();
-            let selected = if let Some(owner) = &base.character
-                && let Some(member) = party.and_then(|party| party.member(owner))
-                && let Some(initial) = &self.entry(owner)?.initial
-                && let Some(default_model) = &self.entry(&initial.costume)?.field
-                && base.key.as_ref() == Some(default_model)
-            {
-                self.costume_model(&member.costume)?
-            } else {
-                resource
-            };
-            let model = self
-                .model(selected)
-                .ok_or("selected model is not prepared")?;
-            actor.appearance.model = (selected != resource).then_some(selected);
-            actor.native_resource = model.native_resource;
-            actor
-                .appearance
-                .hidden_nodes
-                .clone_from(&model.hidden_nodes);
-        }
+            self.costume_model(&member.costume)?
+        } else {
+            resource
+        };
+        let model = self
+            .model(selected)
+            .ok_or("selected model is not prepared")?;
+        actor.appearance.model = (selected != resource).then_some(selected);
+        actor.native_resource = model.native_resource;
+        actor
+            .appearance
+            .hidden_nodes
+            .clone_from(&model.hidden_nodes);
         Ok(actor)
     }
-    pub fn costume_model_key(
-        &self,
-        costume: &costumes::Key,
-    ) -> Result<resonance_content::field::document::ModelKey, String> {
+    pub fn costume_model_key(&self, costume: &costumes::Key) -> Lookup<ModelKey> {
         costume
             .field_model(self.namespace()?)
             .map_err(|error| error.to_string())?
             .ok_or_else(|| "costume has no declared field model".into())
     }
-    pub fn costume_model(&self, costume: &costumes::Key) -> Result<u32, String> {
+    pub fn costume_model(&self, costume: &costumes::Key) -> Lookup<u32> {
         let key = self.costume_model_key(costume)?;
         self.prepared_model(&key)?
             .ok_or_else(|| format!("selected costume model {key} is not prepared"))
     }
-    pub fn item(&self, value: &NativeValue) -> Result<items::Key, String> {
+    pub fn item(&self, value: &NativeValue) -> Lookup<items::Key> {
         self.key(value)
     }
-    pub fn costume(
-        &self,
-        owner: &characters::Key,
-        value: &NativeValue,
-    ) -> Result<costumes::Key, String> {
+    pub fn costume(&self, owner: &characters::Key, value: &NativeValue) -> Lookup<costumes::Key> {
         let key = match value {
             NativeValue::Asset(_) => self.key(value)?,
             NativeValue::Scalar(id) => owner
@@ -267,7 +267,7 @@ impl ResourceLibrary {
         }
         Ok(key)
     }
-    pub(crate) fn names(&self, world: &crate::GameWorld) -> crate::dialogue::Names {
+    pub(crate) fn names(&self, world: &GameWorld) -> crate::dialogue::Names {
         let mut characters = self.text.characters.clone();
         if let Some(party) = &world.party
             && party.members.iter().any(|member| member.name.is_some())
@@ -308,89 +308,68 @@ impl ResourceLibrary {
         .map(|(i, name)| (i as i32 + 1, name.into()))
         .collect()
     }
-    pub fn resolve(&self, script_id: i32, kind: ResourceKind) -> Result<u32, String> {
-        if matches!(
-            self.bindings.get(&script_id),
-            Some((ResourceKind::UnboundGeometry, _))
-        ) {
-            return Err(format!(
+    pub fn resolve(&self, script_id: i32, kind: ResourceKind) -> Lookup<u32> {
+        match self.bindings.get(&script_id) {
+            Some((ResourceKind::UnboundGeometry, _)) => Err(format!(
                 "geometry resource {script_id:#x} requires caller-supplied textures"
-            ));
+            )),
+            Some(&(bound, handle)) if bound == kind => Ok(handle),
+            _ => Err(format!("unmapped {kind:?} resource {script_id}")),
         }
-        self.bindings
-            .get(&script_id)
-            .filter(|(k, _)| *k == kind)
-            .map(|(_, id)| *id)
-            .ok_or_else(|| format!("unmapped {kind:?} resource {script_id}"))
     }
-    pub fn request(&self, script_id: i32) -> Result<(ResourceKind, u32), String> {
+    pub fn request(&self, script_id: i32) -> Lookup<Binding> {
         self.binding(script_id)
             .ok_or_else(|| format!("unmapped script resource {:#x}", script_id as u32))
     }
 
-    pub fn binding(&self, script_id: i32) -> Option<(ResourceKind, u32)> {
+    pub fn binding(&self, script_id: i32) -> Option<Binding> {
         let id = script_id as u32;
         // Native field-owned entries in the standalone-ID range are models.
         // In particular field model 33 shadows the global rock-motion bank 33.
-        if id < symphonia_constants::FIRST_SHARED_FIELD_RESOURCE {
-            if self.local_resources.contains(&id) {
-                return self.bindings.get(&script_id).copied();
-            }
-            let model = resonance_content::field::STANDALONE_MODEL_RESOURCE_BASE | id;
-            return self
-                .animations
-                .contains_key(&id)
-                .then_some((ResourceKind::Animation, id))
-                .or_else(|| {
-                    self.bindings
-                        .get(&(model as i32))
-                        .copied()
-                        .filter(|(kind, target)| {
-                            *kind == ResourceKind::Model && self.models.contains_key(target)
-                        })
-                })
-                .or_else(|| {
-                    self.bindings
-                        .get(&script_id)
-                        .copied()
-                        .filter(|(kind, _)| *kind != ResourceKind::Model)
-                });
+        let direct = self.bindings.get(&script_id).copied();
+        let standalone = id < symphonia_constants::FIRST_SHARED_FIELD_RESOURCE;
+        if standalone && self.local_resources.contains(&id) {
+            return direct;
         }
-        self.animations
-            .contains_key(&(script_id as u32))
-            .then_some((ResourceKind::Animation, script_id as u32))
-            .or_else(|| self.bindings.get(&script_id).copied())
+        if self.animations.contains_key(&id) {
+            return Some((ResourceKind::Animation, id));
+        }
+        if !standalone {
+            return direct;
+        }
+        let model = resonance_content::field::STANDALONE_MODEL_RESOURCE_BASE | id;
+        self.bindings
+            .get(&(model as i32))
+            .copied()
+            .filter(|(kind, handle)| {
+                *kind == ResourceKind::Model && self.models.contains_key(handle)
+            })
+            .or_else(|| direct.filter(|(kind, _)| *kind != ResourceKind::Model))
     }
     pub fn model(&self, asset: u32) -> Option<&ModelResource> {
         self.models.get(&asset)
     }
-    pub fn actor_model(&self, actor: &crate::Actor) -> Option<&ModelResource> {
+    pub fn actor_model(&self, actor: &Actor) -> Option<&ModelResource> {
         actor
             .model_resource()
             .and_then(|resource| self.model(resource))
     }
 
-    pub fn clips(
-        &self,
-        resource: u32,
-        source: crate::animation::AnimationSource,
-    ) -> Option<&BTreeMap<u16, AnimationClip>> {
+    pub fn clips(&self, resource: u32, source: AnimationSource) -> Option<&Clips> {
         match source {
-            crate::animation::AnimationSource::Model => {
-                self.models.get(&resource).map(|model| &model.clips)
-            }
-            crate::animation::AnimationSource::Resource => self.animations.get(&resource),
+            AnimationSource::Model => self.models.get(&resource).map(|model| &model.clips),
+            AnimationSource::Resource => self.animations.get(&resource),
         }
     }
 
     pub fn clip_duration(
         &self,
-        actor: &crate::Actor,
+        actor: &Actor,
         resource: u32,
-        source: crate::animation::AnimationSource,
+        source: AnimationSource,
         slot: u16,
     ) -> Option<u32> {
-        if source == crate::animation::AnimationSource::Resource
+        if source == AnimationSource::Resource
             && let Some(model) = self.actor_model(actor)
             && let Some(&duration) = model.bank_durations.get(&(resource, slot))
         {
@@ -399,32 +378,23 @@ impl ResourceLibrary {
         Some(self.clips(resource, source)?.get(&slot)?.duration_ticks)
     }
 
-    pub fn attachment_point(
-        &self,
-        actor: &crate::Actor,
-        node: usize,
-        tick: u32,
-    ) -> Result<[f32; 3], String> {
+    pub fn attachment_point(&self, actor: &Actor, node: usize, tick: u32) -> Lookup<[f32; 3]> {
         let model = self.actor_model(actor).ok_or("actor model is missing")?;
         let name = model.names.get(node).ok_or("bone index is missing")?;
         let matrix = self
             .bone_matrix(actor, name, tick)
             .map_err(|e| format!("{e:#}"))?;
         let point = matrix[3][..3].try_into().unwrap();
-        Ok(resonance_content::animation::transform_point(
-            actor.local_matrix(),
-            point,
-        ))
+        Ok(transform_point(actor.local_matrix(), point))
     }
 
     /// Local node position, independent of the actor's placement and its parents.
     pub(crate) fn node_translation(
         &self,
-        actor: &crate::Actor,
+        actor: &Actor,
         name: &str,
         tick: u32,
     ) -> anyhow::Result<[f32; 3]> {
-        use anyhow::Context;
         let model = self.actor_model(actor).context("node model missing")?;
         let skeleton = model
             .attachments
@@ -434,40 +404,19 @@ impl ResourceLibrary {
         let bone = skeleton.bone(name).context("node missing")?;
         let bind = skeleton.bones[usize::from(bone)].bind;
         let mut position = bind.translation;
-        for animation in actor
-            .animation
-            .iter()
-            .chain(actor.scenery_animations.values())
-            .rev()
-        {
-            let pose = self
-                .attachment_animation_pose(actor, animation)
-                .context("node animation pose missing")?;
-            if let Some(track) = pose.motion.tracks.iter().find(|track| track.bone == bone) {
+        for layer in self.motion_layers(actor, model, tick).rev() {
+            let (motion, frame) = layer.context("node animation pose missing")?;
+            if let Some(track) = motion.tracks.iter().find(|track| track.bone == bone) {
                 if model.reset_pose && !track.is_affine() && track.nodes[0].translation.is_none() {
                     continue;
                 }
-                let elapsed = animation.sample(
-                    tick,
-                    model.attachment_pose_delay,
-                    animation.duration_ticks as f32,
-                );
-                position = track.sample(pose.frame(elapsed), bind)?.translation;
+                position = track.sample(frame, bind)?.translation;
                 break;
             }
         }
-        for adjustment in actor.appearance.bone_adjustments.values() {
-            let matches = match &adjustment.bone {
-                crate::BoneTarget::Name(target) => target == name,
-                crate::BoneTarget::Index(target) => *target == bone,
-            };
-            if matches
-                && adjustment
-                    .translation
-                    .as_ref()
-                    .is_some_and(|translation| translation.absolute)
-            {
-                position = adjustment.translation(tick);
+        for adjustment in actor.adjustments(bone, name) {
+            if let Some(value) = adjustment.absolute_translation(tick) {
+                position = value;
             }
         }
         Ok(position)
@@ -475,11 +424,10 @@ impl ResourceLibrary {
 
     pub(crate) fn bone_matrix(
         &self,
-        actor: &crate::Actor,
+        actor: &Actor,
         name: &str,
         tick: u32,
-    ) -> anyhow::Result<resonance_content::animation::Matrix> {
-        use anyhow::Context;
+    ) -> anyhow::Result<Matrix> {
         let model = self
             .actor_model(actor)
             .context("attachment model is missing")?;
@@ -502,38 +450,49 @@ impl ResourceLibrary {
                 .context("attachment rest pose is not prepared")?,
         };
         let bone = skeleton.bone(name).context("attachment bone is missing")?;
-        let layers = actor
-            .animation
-            .iter()
-            .chain(actor.scenery_animations.values())
-            .map(|animation| {
-                let pose = self
-                    .attachment_animation_pose(actor, animation)
-                    .context("attachment pose is not prepared")?;
-                let elapsed = animation.sample(
-                    tick,
-                    model.attachment_pose_delay,
-                    animation.duration_ticks as f32,
-                );
-                Ok((pose.motion.as_ref(), pose.frame(elapsed)))
-            })
+        let layers = self
+            .motion_layers(actor, model, tick)
+            .map(|layer| layer.context("attachment pose is not prepared"))
             .collect::<anyhow::Result<Vec<_>>>()?;
         skeleton.sample_adjusted_matrix(&layers, bone, model.reset_pose, &|index, bone, local| {
             actor.adjust_bone_pose(index, bone, local, tick)
         })
     }
 
-    pub fn attachment_pose(&self, actor: &crate::Actor) -> Option<&AttachmentPose> {
+    // Node translations search backwards for the last authored channel. Matrix
+    // sampling composes every layer in order. Resolve both from the same clock.
+    fn motion_layers<'a>(
+        &'a self,
+        actor: &'a Actor,
+        model: &'a ModelResource,
+        tick: u32,
+    ) -> impl DoubleEndedIterator<Item = Option<(&'a Motion, f32)>> {
+        actor
+            .animation
+            .iter()
+            .chain(actor.scenery_animations.values())
+            .map(move |animation| {
+                let pose = self.attachment_animation_pose(actor, animation)?;
+                let time = animation.sample(
+                    tick,
+                    model.attachment_pose_delay,
+                    animation.duration_ticks as f32,
+                );
+                Some((pose.motion.as_ref(), pose.frame(time)))
+            })
+    }
+
+    pub fn attachment_pose(&self, actor: &Actor) -> Option<&AttachmentPose> {
         let animation = actor.animation.as_ref()?;
         self.attachment_animation_pose(actor, animation)
     }
 
     fn attachment_animation_pose(
         &self,
-        actor: &crate::Actor,
-        animation: &crate::Animation,
+        actor: &Actor,
+        animation: &Animation,
     ) -> Option<&AttachmentPose> {
-        let resource = if animation.source == crate::animation::AnimationSource::Model
+        let resource = if animation.source == AnimationSource::Model
             && Some(animation.resource) == actor.resource
         {
             actor.model_resource()?
@@ -547,18 +506,18 @@ impl ResourceLibrary {
             .or_else(|| self.animation(animation)?.attachments.as_ref())
     }
 
-    pub fn animation(&self, animation: &crate::Animation) -> Option<&AnimationClip> {
+    pub fn animation(&self, animation: &Animation) -> Option<&AnimationClip> {
         self.clips(animation.resource, animation.source)?
             .get(&animation.slot)
     }
 }
 #[derive(Clone, Default)]
 pub struct ModelResource {
-    pub key: Option<resonance_content::field::document::ModelKey>,
-    pub service_motions: BTreeMap<resonance_content::field::ServiceMotion, crate::Animation>,
+    pub key: Option<ModelKey>,
+    pub service_motions: BTreeMap<ServiceMotion, Animation>,
     pub character: Option<characters::Key>,
     pub native_resource: Option<u32>,
-    pub collision: std::sync::Arc<resonance_content::field::ModelCollision>,
+    pub collision: Arc<resonance_content::field::ModelCollision>,
     pub has_eyes: bool,
     pub toon_lighting: bool,
     /// Attachment queries observe the scene's last evaluated model pose.
@@ -567,18 +526,28 @@ pub struct ModelResource {
     pub reset_pose: bool,
     pub names: Vec<String>,
     pub hidden_nodes: BTreeSet<u16>,
-    pub clips: BTreeMap<u16, AnimationClip>,
+    pub clips: Clips,
     /// Only external bank slots whose duration differs from the shared clip.
     pub bank_durations: BTreeMap<(u32, u16), u32>,
     /// Pose bindings belong to the receiving skeleton, including external motion banks.
     pub attachments: ModelAttachments,
 }
 impl ModelResource {
-    pub fn service_animation(
+    /// Use the first available local clip. Service motions may instead reference
+    /// an external bank, so they keep their prepared resource and source.
+    pub(crate) fn local_animation(
         &self,
-        role: resonance_content::field::ServiceMotion,
+        resource: u32,
+        slots: &[u16],
         tick: u32,
-    ) -> Result<crate::Animation, String> {
+    ) -> Option<Animation> {
+        slots.iter().find_map(|&slot| {
+            let duration = self.clips.get(&slot)?.duration_ticks;
+            Some(Animation::new(resource, slot, duration, tick))
+        })
+    }
+
+    pub fn service_animation(&self, role: ServiceMotion, tick: u32) -> Lookup<Animation> {
         let mut animation = self.service_motions.get(&role).cloned().ok_or_else(|| {
             format!(
                 "model {:?} has no declared {role:?} service motion",
@@ -592,9 +561,9 @@ impl ModelResource {
 }
 #[derive(Clone, Default)]
 pub struct ModelAttachments {
-    pub skeleton: Option<std::sync::Arc<resonance_content::animation::Skeleton>>,
+    pub skeleton: Option<Arc<Skeleton>>,
     pub mesh_bounds: Option<[[f32; 3]; 2]>,
-    pub clips: BTreeMap<(crate::animation::AnimationSource, u32, u16), AttachmentPose>,
+    pub clips: BTreeMap<(AnimationSource, u32, u16), AttachmentPose>,
 }
 #[derive(Clone)]
 pub struct AnimationClip {
@@ -611,13 +580,9 @@ impl From<&resonance_content::SceneClip> for AnimationClip {
 }
 impl AnimationClip {
     pub fn sample_tick(&self, elapsed: u32, repeat: bool) -> u32 {
-        if repeat && self.duration_ticks > 0 && elapsed > self.duration_ticks {
-            let phase = elapsed % self.duration_ticks;
-            if phase == 0 {
-                self.duration_ticks
-            } else {
-                phase
-            }
+        if repeat && self.duration_ticks > 0 && elapsed > 0 {
+            // Loops sample the last tick at an exact multiple of the duration.
+            1 + (elapsed - 1) % self.duration_ticks
         } else {
             elapsed.min(self.duration_ticks)
         }
@@ -625,8 +590,8 @@ impl AnimationClip {
 }
 #[derive(Clone)]
 pub struct AttachmentPose {
-    skeleton: std::sync::Arc<resonance_content::animation::Skeleton>,
-    motion: std::sync::Arc<resonance_content::animation::Motion>,
+    skeleton: Arc<Skeleton>,
+    motion: Arc<Motion>,
 }
 impl From<resonance_content::field::attachments::Clip> for AttachmentPose {
     fn from(clip: resonance_content::field::attachments::Clip) -> Self {
@@ -636,10 +601,7 @@ impl From<resonance_content::field::attachments::Clip> for AttachmentPose {
 }
 
 impl AttachmentPose {
-    pub fn new(
-        skeleton: std::sync::Arc<resonance_content::animation::Skeleton>,
-        motion: std::sync::Arc<resonance_content::animation::Motion>,
-    ) -> anyhow::Result<Self> {
+    pub fn new(skeleton: Arc<Skeleton>, motion: Arc<Motion>) -> anyhow::Result<Self> {
         skeleton.validate()?;
         motion.validate(&skeleton)?;
         Ok(Self { skeleton, motion })
@@ -655,8 +617,7 @@ impl AttachmentPose {
         tick: f32,
         offset: [f32; 3],
     ) -> anyhow::Result<[f32; 3]> {
-        let point =
-            resonance_content::animation::transform_point(self.sample_matrix(name, tick)?, offset);
+        let point = transform_point(self.sample_matrix(name, tick)?, offset);
         anyhow::ensure!(
             point.iter().all(|v| v.is_finite()),
             "invalid attachment position"
@@ -664,11 +625,7 @@ impl AttachmentPose {
         Ok(point)
     }
 
-    pub fn sample_matrix(
-        &self,
-        name: &str,
-        tick: f32,
-    ) -> anyhow::Result<resonance_content::animation::Matrix> {
+    pub fn sample_matrix(&self, name: &str, tick: f32) -> anyhow::Result<Matrix> {
         anyhow::ensure!(tick.is_finite() && tick >= 0., "invalid attachment time");
         let bone = self
             .skeleton
@@ -684,25 +641,39 @@ impl AttachmentPose {
     }
 }
 
-impl crate::Actor {
+impl BoneAdjustment {
+    fn absolute_translation(&self, tick: u32) -> Option<[f32; 3]> {
+        self.translation
+            .as_ref()?
+            .absolute
+            .then(|| self.translation(tick))
+    }
+}
+
+impl Actor {
+    fn adjustments<'a>(
+        &'a self,
+        index: u16,
+        name: &'a str,
+    ) -> impl Iterator<Item = &'a BoneAdjustment> {
+        self.appearance
+            .bone_adjustments
+            .values()
+            .filter(move |adjustment| match &adjustment.bone {
+                BoneTarget::Name(target) => target == name,
+                BoneTarget::Index(target) => *target == index,
+            })
+    }
+
     /// Apply authored joint controllers to a sampled local pose before hierarchy composition.
     pub fn adjust_bone_pose(
         &self,
         index: u16,
-        bone: &resonance_content::animation::Bone,
-        mut local: resonance_content::animation::pose::LocalPose,
+        bone: &Bone,
+        mut local: LocalPose,
         tick: u32,
-    ) -> resonance_content::animation::pose::LocalPose {
-        use resonance_content::animation::{euler_rotation, pose::LocalPose};
-        for adjustment in self
-            .appearance
-            .bone_adjustments
-            .values()
-            .filter(|adjustment| match &adjustment.bone {
-                crate::BoneTarget::Name(name) => name == &bone.name,
-                crate::BoneTarget::Index(target) => *target == index,
-            })
-        {
+    ) -> LocalPose {
+        for adjustment in self.adjustments(index, &bone.name) {
             let angles = adjustment.sample(tick);
             let rotation = euler_rotation(angles);
             if adjustment.absolute_rotation {
@@ -718,12 +689,7 @@ impl crate::Actor {
             if let Some(scale) = &adjustment.scale {
                 local = local.with_scale(scale.sample(tick, bone.bind.scale));
             }
-            if adjustment
-                .translation
-                .as_ref()
-                .is_some_and(|translation| translation.absolute)
-            {
-                let position = adjustment.translation(tick);
+            if let Some(position) = adjustment.absolute_translation(tick) {
                 match &mut local {
                     LocalPose::Trs(value) => value.translation = position,
                     LocalPose::Affine(matrix) => matrix[3][..3].copy_from_slice(&position),
@@ -746,11 +712,7 @@ fn native_selector(family: &str, number: i32) -> Option<u32> {
 }
 
 impl symphonia_script::vm::NativeAssetResolver for ResourceLibrary {
-    fn matches_native(
-        &self,
-        asset: &symphonia_script::authored::AssetReference,
-        number: i32,
-    ) -> Result<bool, String> {
+    fn matches_native(&self, asset: &AssetReference, number: i32) -> Lookup<bool> {
         let library = self.namespace()?;
         library.validate_asset(asset).map_err(|e| e.to_string())?;
         if asset.family == titles::Entry::FAMILY {
@@ -777,10 +739,7 @@ impl symphonia_script::vm::NativeAssetResolver for ResourceLibrary {
             .native_asset_matches(asset, id)
             .map_err(|e| e.to_string())
     }
-    fn project_native(
-        &self,
-        asset: &symphonia_script::authored::AssetReference,
-    ) -> Result<i32, String> {
+    fn project_native(&self, asset: &AssetReference) -> Lookup<i32> {
         let library = self.namespace()?;
         library.validate_asset(asset).map_err(|e| e.to_string())?;
         if asset.family == titles::Entry::FAMILY {

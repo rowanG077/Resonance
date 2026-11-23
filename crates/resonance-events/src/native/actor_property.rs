@@ -3,13 +3,7 @@ use super::*;
 use ActorProperty::*;
 
 impl NativeHost<'_> {
-    pub(super) fn actor_property(
-        &mut self,
-        op: NativeCall,
-        a: &[i32],
-        _memory: &mut Memory,
-        args: &[NativeValue],
-    ) -> Result<NativeResult, String> {
+    pub(super) fn actor_property(&mut self, a: &[i32], args: &[NativeValue]) -> Reply {
         let id = a[0];
         let mut actor = self.world.actors.get_mut(&id);
         let mut owner = actor.as_ref().and_then(|a| a.character.clone());
@@ -26,7 +20,7 @@ impl NativeHost<'_> {
         }
         let selector =
             ActorProperty::try_from(a[1]).map_err(|_| "actor property shim is not implemented")?;
-        let write = (op == NativeCall::SetActorProperty).then(|| a[2]);
+        let write = a.get(2).copied();
         if let (Some(actor), Some(overlay)) =
             (actor.as_deref_mut(), self.world.overlays.get_mut(&id))
             && let Some(previous) = sprite_property(actor, overlay, selector, write)
@@ -50,10 +44,7 @@ impl NativeHost<'_> {
             property if party::is_party_property(property) => {
                 let Some(owner) = owner else { return answer(0) };
                 let live = actor.is_some();
-                return answer(
-                    self.party_property(&owner, property, write, live)?
-                        .unwrap_or(0),
-                );
+                return self.party_property(&owner, property, write, live);
             }
             _ => {}
         }
@@ -271,7 +262,7 @@ fn enemy_property(
     selector: ActorProperty,
     write: Option<i32>,
     args: &[NativeValue],
-) -> Result<NativeResult, String> {
+) -> Reply {
     let Some(enemy) = actor.enemy.as_mut() else {
         return answer(0);
     };

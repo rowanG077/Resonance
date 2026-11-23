@@ -101,10 +101,12 @@ impl HammerProjectile {
         let uses = battle.action_uses(sequence);
         let actor = battle.actor(owner)?;
         let position = actor.position;
+        let heading = actor.heading;
         let luck = actor.equipment.luck;
         let element = crate::damage::resolve_element(HitElement::Inherited, actor);
         for index in 0..self.ring.map_or(1, |ring| ring.count) {
-            let mut projectile = Arc::clone(self.choose(uses, luck, element, &mut battle.random));
+            let projectile = Arc::clone(self.choose(uses, luck, element, &mut battle.random));
+            let mut launch = crate::projectile::Launch::from(heading);
             if let Some(ring) = self.ring {
                 #[cfg(any(test, feature = "test-support"))]
                 let observed = battle
@@ -131,9 +133,9 @@ impl HammerProjectile {
                     observed.unwrap_or_else(|| std::array::from_fn(|_| battle.random.next_u16()));
                 #[cfg(not(any(test, feature = "test-support")))]
                 let values = std::array::from_fn(|_| battle.random.next_u16());
-                Arc::make_mut(&mut projectile).velocity = ring.velocity(index, values);
+                launch.velocity = Some(ring.velocity(index, values));
             }
-            battle.emit(projectile, action, owner, target, position)?;
+            battle.emit_at(projectile, action, owner, target, position, launch)?;
         }
         Ok(())
     }

@@ -61,89 +61,69 @@ impl Battle {
     /// Timed guard continues charging during local hit-stop.
     pub(crate) fn advance_guard_ex(&mut self, actor: ActorId, cues: &mut Vec<Cue>) {
         let owner = &mut self.actors[actor.index()];
-        if owner.equipment.control_ex.timed_guard && !owner.control_ex_state.guard_ready {
-            owner.control_ex_state.guard_hold = owner.control_ex_state.guard_hold.wrapping_add(1);
-            if owner.control_ex_state.guard_hold >= 180 {
-                owner.control_ex_state.guard_hold = 180;
-                owner.control_ex_state.guard_ready = true;
+        let state = &mut owner.control_ex_state;
+        if owner.equipment.control_ex.timed_guard && !state.guard_ready {
+            state.guard_hold = state.guard_hold.wrapping_add(1).min(180);
+            if state.guard_hold == 180 {
+                state.guard_ready = true;
                 cues.push(Cue::GuardReady { actor });
             }
         }
     }
+
     pub(crate) fn activate_counter(&mut self, actor: ActorId, cues: &mut Vec<Cue>) {
         let owner = &mut self.actors[actor.index()];
         if owner.equipment.control_ex.counter && owner.guard.can_counter() {
             owner.control_ex_state.counter_active = true;
-            // These modes can replace the preceding mode without its ordinary refusal.
-            owner.reaction.protection.mode = crate::ProtectionMode::Escape;
-            owner.reaction.protection.remaining = owner.reaction.protection.remaining.max(15);
+            // Replace the preceding mode without its ordinary refusal.
+            owner.reaction.protection.protect_transition(15);
             cues.push(Cue::Countered { actor });
             self.request_timed_hold(10, None);
         }
     }
-    pub(crate) fn advance_auto_charge(&mut self, actor: ActorId, cues: &mut Vec<Cue>) {
-        let index = actor.index();
-        if self.actors[index].control == crate::Control::Auto
-            && self.actor_command_ready(actor)
-            && !self.actors[index].needs_landing()
-        {
-            self.advance_attack_charge(actor, cues);
+
+    /// Run during grounded, flying and fixed-height idle after recovery departure.
+    pub(crate) fn advance_attack_charge(&mut self, actor: ActorId, cues: &mut Vec<Cue>) {
+        let owner = &mut self.actors[actor.index()];
+        let skills = owner.equipment.control_ex;
+        if !skills.charge {
+            return;
+        }
+        let state = &mut owner.control_ex_state;
+        if !self.cast_inputs[owner.control_slot.index()].attack_held {
+            state.charge_hold = 0;
+        } else if !state.charge.charged() {
+            state.charge_hold = state.charge_hold.wrapping_add(1);
+            if state.charge_hold < 90 {
+                return;
+            }
+            state.charge_hold = 0;
+            if !skills.lucky_charge || self.random.next_u16() & 1 != 0 {
+                state.charge = if skills.lucky_charge {
+                    ChargeLevel::Strong
+                } else {
+                    ChargeLevel::Normal
+                };
+                state.charge_remaining = 300;
+            }
+            cues.push(Cue::Charged {
+                actor,
+                level: state.charge,
+            });
         }
     }
 
-    /// Run during grounded, flying, and fixed-height idle processing after recovery departure.
-    pub(crate) fn advance_attack_charge(&mut self, actor: ActorId, cues: &mut Vec<Cue>) {
-        let index = actor.index();
-        let owner = &mut self.actors[index];
-        if !owner.equipment.control_ex.charge {
-            return;
-        }
-        let held = self.cast_inputs[owner.control_slot.index()].attack_held;
-        if !held {
-            owner.control_ex_state.charge_hold = 0;
-            return;
-        }
-        if owner.control_ex_state.charge.charged() {
-            return;
-        }
-        owner.control_ex_state.charge_hold = owner.control_ex_state.charge_hold.wrapping_add(1);
-        if owner.control_ex_state.charge_hold < 90 {
-            return;
-        }
-        let succeeds = !owner.equipment.control_ex.lucky_charge || self.random.next_u16() & 1 != 0;
-        owner.control_ex_state.charge_hold = 0;
-        if succeeds {
-            owner.control_ex_state.charge = if owner.equipment.control_ex.lucky_charge {
-                ChargeLevel::Strong
-            } else {
-                ChargeLevel::Normal
-            };
-            owner.control_ex_state.charge_remaining = 300;
-        }
-        cues.push(Cue::Charged {
-            actor,
-            level: owner.control_ex_state.charge,
-        });
-    }
     pub(crate) fn complete_taunt_recovery(&mut self, actor: ActorId, cues: &mut Vec<Cue>) {
-        let index = actor.index();
-        for (enabled, hp, tp) in [
-            (
-                self.actors[index].equipment.control_ex.taunt_vitals,
-                2,
-                true,
-            ),
-            (self.actors[index].equipment.control_ex.taunt_hp, 8, false),
-        ] {
-            if !enabled {
-                continue;
-            }
-            // Each enabled trait restores its own amount, without a Lucky Healing roll.
-            let owner = &mut self.actors[index];
-            cues.push(owner.recover_percent(actor, crate::RecoveryKind::Hp, hp, false));
-            if tp {
-                cues.push(owner.recover_percent(actor, crate::RecoveryKind::Tp, 1, false));
-            }
+        use crate::RecoveryKind::{Hp, Tp};
+        let owner = &mut self.actors[actor.index()];
+        let skills = owner.equipment.control_ex;
+        // Each enabled trait restores its own amount without a Lucky Healing roll.
+        if skills.taunt_vitals {
+            cues.push(owner.recover_percent(actor, Hp, 2, false));
+            cues.push(owner.recover_percent(actor, Tp, 1, false));
+        }
+        if skills.taunt_hp {
+            cues.push(owner.recover_percent(actor, Hp, 8, false));
         }
     }
 }

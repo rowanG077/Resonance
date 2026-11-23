@@ -7,8 +7,10 @@ use super::model::ModelSetup;
 use anyhow::{Context, Result, ensure};
 use resonance_battle::{Actor, Affinity, CombatStats, Control, Side};
 use resonance_content::battle_profile::Combat;
-use resonance_content::menu_data::{MenuData, ex_effect as ex};
-use resonance_events::party::{Member, Party};
+use resonance_content::menu_data::{ExEffect, MenuData, ex_effect as ex};
+use resonance_events::party::Member;
+#[cfg(test)]
+use resonance_events::party::Party;
 #[cfg(test)]
 use std::sync::Arc;
 
@@ -33,75 +35,6 @@ pub(crate) fn native_formation(
         }
     }
     Ok(roles)
-}
-
-/// Construct one roster member's combat state independently of artwork.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "Preparation borrows independently owned content and runtime resources."
-)]
-pub(super) fn prepare_actor(
-    recoil: &super::recoil::Parameters,
-    menus: &MenuData,
-    party: &Party,
-    slot: usize,
-    loadout: &Loadout,
-    position: [f32; 3],
-    heading: f32,
-    devils_arms_unlocked: bool,
-    profile: &resonance_content::battle_profile::ProfileBody,
-    collider: resonance_content::battle_profile::StandingCollider,
-    native_formation: &[u8],
-) -> Result<Actor> {
-    let owner = party
-        .formation
-        .get(slot)
-        .context("missing battle character")?;
-    let member = party.member(owner).context("missing party member")?;
-    let control = match party.settings.battle_controls[slot] {
-        0 => Control::Manual,
-        1 => Control::SemiAuto,
-        2 => Control::Auto,
-        _ => anyhow::bail!("invalid battle control for slot {slot}"),
-    };
-    let mut actor = actor(loadout, member, control, position, heading)?;
-    use resonance_events::battle::Rules;
-    let floor_bonus = |increase, decrease| {
-        i8::from(party.battle_rules.modifiers & increase != 0)
-            - i8::from(party.battle_rules.modifiers & decrease != 0)
-    };
-    actor.combat_adjustments = resonance_battle::CombatAdjustments {
-        attack: party.battle_rules.attack_adjustment,
-        defense: party.battle_rules.defense_adjustment,
-        intelligence: party.battle_rules.intelligence_adjustment,
-        attack_quarters: floor_bonus(Rules::ATTACK_UP, Rules::ATTACK_DOWN),
-        defense_eighths: floor_bonus(Rules::DEFENSE_UP, Rules::DEFENSE_DOWN),
-        // Both floor flags reduce accuracy, even the one labelled as an increase.
-        accuracy_quarters: u8::from(party.battle_rules.modifiers & Rules::ACCURACY_UP != 0)
-            + u8::from(party.battle_rules.modifiers & Rules::ACCURACY_DOWN != 0),
-    };
-    collider.validate()?;
-    actor.body.collider = Some(resonance_battle::Collider::standing(
-        collider.radius,
-        collider.height,
-    ));
-    // Project the battle-entry technique balance without changing the suspended party.
-    actor.equipment.contact.technique_balance = member.activated_technique_balance(menus)?;
-    actor.equipment.stats = loadout.battle_stats(
-        native_formation,
-        devils_arms_unlocked,
-        party.battles.kills.get(owner).copied().unwrap_or_default(),
-    );
-    super::profile::apply(recoil, profile, &mut actor)?;
-    actor.control_slot = resonance_battle::ControllerPort::from_index(slot)?;
-    // Guard recovery depends on position strategy and character identity, not formation slot.
-    actor.guard.recovery_bonus = recoil.guard_recovery_bonus(member.strategy[2], owner)?;
-    actor.guard.reduction = actor
-        .guard
-        .reduction
-        .saturating_add(loadout.guard_reduction_bonus)
-        .min(100);
-    Ok(actor)
 }
 
 fn validate_member(menus: &MenuData, member: &Member) -> Result<()> {
@@ -135,7 +68,7 @@ pub struct Loadout {
     pub attributes: resonance_battle::EquipmentAttributes,
     pub(super) gear: super::conditions::GearEffects,
     conditions: resonance_battle::conditions::Traits,
-    guard_reduction_bonus: u8,
+    pub(super) guard_reduction_bonus: u8,
     pub arte_chain_limit: Option<u8>,
     pub spell_charge: Option<resonance_battle::SpellChargeDefinition>,
     pub aerial_spells: bool,
@@ -190,13 +123,51 @@ pub(super) fn profile_loadout(
     combat: Combat,
 ) -> Result<Loadout> {
     validate_member(menus, member)?;
-    let compound = |effect| member.has_ex_effect(effect);
+    // Resolve equipped skills and matching compounds once. Multiple EX effects
+    // can enable a trait, while equipment and story modifiers remain explicit.
+    let effects = member
+        .ex_effects()
+        .collect::<std::collections::BTreeSet<_>>();
+    let has = |effect| effects.contains(&effect);
+    macro_rules! traits {
+        ($name:ident { $($field:ident: $first:ident $(| $other:ident)*),+ $(,)? } $($extra:tt)*) => {
+            resonance_battle::$name { $($field: has(ex::$first) $(|| has(ex::$other))*,)+ $($extra)* }
+        }
+    }
     let traits = member.equipment_traits(menus);
     let gear = super::conditions::GearEffects::equipped(menus, member);
     let weapon = member.equipment[0]
         .as_ref()
         .and_then(|key| menus.items.get(key));
-    let weapon_species = weapon.and_then(|item| item.properties.species_bonus);
+    let equipped = member
+        .equipment
+        .iter()
+        .flatten()
+        .map(|key| &menus.items[key].properties);
+    let rescue = [5, 3, 4].map(|slot| {
+        use resonance_battle::RescueEquipment;
+        use resonance_content::menu_data::EquipmentRescue;
+        let key = member.equipment[slot].as_ref()?;
+        menus.items[key]
+            .properties
+            .rescue
+            .map(|rescue| match rescue {
+                EquipmentRescue::Chance => RescueEquipment::Chance,
+                EquipmentRescue::Consumable => RescueEquipment::Consumable(slot as u8),
+            })
+    });
+    // The guard check looks only at the defender's four EX slots.
+    let charge_guard_break = member.active_skills().iter().flatten().any(|key| {
+        menus.ex_skills.skills[key]
+            .effects
+            .contains(&ex::CHARGE_GUARD_BREAK)
+    });
+    // Critical Up adds five after the equipment bonuses.
+    let critical_chance_bonus = traits
+        .critical_chance_bonus
+        .saturating_add(5 * u16::from(has(ex::CRITICAL_BONUS)))
+        .min(100);
+
     let stats = member.stats(menus);
     let mut affinities = [Affinity::Normal; 9];
     affinities[0] = affinity(traits.neutral_resistance);
@@ -204,20 +175,20 @@ pub(super) fn profile_loadout(
         *target = affinity(value);
     }
     // S. Guard protects against both physical and magical ailments.
-    let s_guard = compound(ex::PHYSICAL_AILMENT_GUARD_COMPOUND);
-    let (normal_combo_limit, arte_chain_limit) = combo_limits(member, combat);
+    let s_guard = has(ex::PHYSICAL_AILMENT_GUARD_COMPOUND);
+    let (normal_combo_limit, arte_chain_limit) = combo_limits(member.battle_form(), combat, has);
     Ok(Loadout {
         conditions: resonance_battle::conditions::Traits {
-            physical_ailment_guard: s_guard || compound(ex::PHYSICAL_AILMENT_GUARD),
-            magical_ailment_guard: s_guard || compound(ex::MAGICAL_AILMENT_GUARD),
-            extended_duration: compound(ex::EXTENDED_CONDITIONS),
+            physical_ailment_guard: s_guard || has(ex::PHYSICAL_AILMENT_GUARD),
+            magical_ailment_guard: s_guard || has(ex::MAGICAL_AILMENT_GUARD),
+            extended_duration: has(ex::EXTENDED_CONDITIONS),
         },
         attributes: resonance_battle::EquipmentAttributes {
             weapon: member.equipment[0].clone(),
             max_hp: i32::from(stats.hp),
             max_tp: stats.tp,
             luck: stats.luck,
-            guaranteed_steal: compound(ex::STEAL_SUCCESS),
+            guaranteed_steal: has(ex::STEAL_SUCCESS),
             stats: CombatStats {
                 slash: i32::from(stats.slash),
                 thrust: i32::from(stats.thrust),
@@ -231,190 +202,133 @@ pub(super) fn profile_loadout(
             affinities,
             dagger_reach: combat.dagger_reach
                 && weapon.is_some_and(|item| item.category == ItemCategory::Dagger),
-            casting: resonance_battle::CastingTraits {
-                speed_cast: member.has_ex_effect(ex::SPEED_CAST),
-                angel_song: member.has_ex_effect(ex::ANGEL_SONG),
-                rhythm: member.has_ex_effect(ex::RHYTHM),
-                spell_save: member.has_ex_effect(ex::SPELL_SAVE),
-                reprise: compound(ex::REPRISE),
-                nimble: compound(ex::NIMBLE),
-                reducer: compound(ex::REDUCER),
-                random: compound(ex::RANDOM_CAST),
-                lucky_magic: compound(ex::LUCKY_MAGIC),
-                quick: compound(ex::QUICK_CAST),
-            },
-            reaction_ex: resonance_battle::ContactEx {
-                follow_up: member.has_ex_effect(ex::FOLLOW_UP),
-                combo_hp: compound(ex::COMBO_HP),
-                combo_tp: compound(ex::COMBO_TP),
-                down_tp: compound(ex::DOWN_TP),
-                damage_tp: compound(ex::DAMAGE_TP),
-                reflect_damage: compound(ex::REFLECT_DAMAGE),
-                hammer_revenge: compound(ex::HAMMER_REVENGE),
-                aid_revenge: compound(ex::AID_REVENGE),
-            },
-            damage: resonance_battle::DamageTraits {
-                weapon_species,
-                alone: member.has_ex_effect(ex::ALONE),
-                rear_guard: member.has_ex_effect(ex::REAR_GUARD),
-                // The guard check looks only at the defender's four EX slots.
-                charge_guard_break: member.active_skills().iter().flatten().any(|key| {
-                    menus.ex_skills.skills[key]
-                        .effects
-                        .contains(&ex::CHARGE_GUARD_BREAK)
-                }),
-                guard_damage_boost: compound(ex::GUARD_DAMAGE_BOOST),
-                special_guard_reduction: compound(ex::SPECIAL_GUARD_REDUCTION),
-                low_hp_special_guard: compound(ex::LOW_HP_SPECIAL_GUARD),
-                special_guard_survival: compound(ex::SPECIAL_GUARD_SURVIVAL),
-                physical_stability: compound(ex::PHYSICAL_STABILITY),
-                elemental_stability: compound(ex::ELEMENTAL_STABILITY),
-                casting_stability: compound(ex::CASTING_STABILITY)
-                    || compound(ex::CASTING_STABILITY_COMPOUND),
-                stored_spell_stability: compound(ex::STORED_SPELL_STABILITY),
-                elemental_damage_reduction: compound(ex::ELEMENTAL_DAMAGE_REDUCTION),
-                run_magic_stability: compound(ex::RUN_MAGIC_STABILITY),
-                charged_neutral_stability: compound(ex::CHARGED_NEUTRAL_STABILITY),
-                charged_run_stability: compound(ex::CHARGED_RUN_STABILITY),
-                stability: compound(ex::STABILITY),
-                // Critical Up adds five after the equipment bonuses.
-                critical_chance_bonus: traits
-                    .critical_chance_bonus
-                    .saturating_add(if compound(ex::CRITICAL_BONUS) { 5 } else { 0 })
-                    .min(100),
-                physical_arte_boost: compound(ex::PHYSICAL_ARTE_BOOST),
+            casting: traits!(CastingTraits {
+                speed_cast: SPEED_CAST,
+                angel_song: ANGEL_SONG,
+                rhythm: RHYTHM,
+                spell_save: SPELL_SAVE,
+                reprise: REPRISE,
+                nimble: NIMBLE,
+                reducer: REDUCER,
+                random: RANDOM_CAST,
+                lucky_magic: LUCKY_MAGIC,
+                quick: QUICK_CAST,
+            }),
+            reaction_ex: traits!(ContactEx {
+                follow_up: FOLLOW_UP,
+                combo_hp: COMBO_HP,
+                combo_tp: COMBO_TP,
+                down_tp: DOWN_TP,
+                damage_tp: DAMAGE_TP,
+                reflect_damage: REFLECT_DAMAGE,
+                hammer_revenge: HAMMER_REVENGE,
+                aid_revenge: AID_REVENGE,
+            }),
+            damage: traits!(DamageTraits {
+                alone: ALONE, rear_guard: REAR_GUARD, guard_damage_boost: GUARD_DAMAGE_BOOST,
+                special_guard_reduction: SPECIAL_GUARD_REDUCTION,
+                low_hp_special_guard: LOW_HP_SPECIAL_GUARD,
+                special_guard_survival: SPECIAL_GUARD_SURVIVAL,
+                physical_stability: PHYSICAL_STABILITY, elemental_stability: ELEMENTAL_STABILITY,
+                casting_stability: CASTING_STABILITY | CASTING_STABILITY_COMPOUND,
+                stored_spell_stability: STORED_SPELL_STABILITY,
+                elemental_damage_reduction: ELEMENTAL_DAMAGE_REDUCTION,
+                run_magic_stability: RUN_MAGIC_STABILITY,
+                charged_neutral_stability: CHARGED_NEUTRAL_STABILITY,
+                charged_run_stability: CHARGED_RUN_STABILITY, stability: STABILITY,
+                physical_arte_boost: PHYSICAL_ARTE_BOOST, damage_reduction: DAMAGE_REDUCTION,
+                ailment_resistance: AILMENT_RESISTANCE, physical_counter: PHYSICAL_COUNTER,
+                elemental_physical_boost: ELEMENTAL_PHYSICAL_BOOST, variable_attack: VARIABLE_ATTACK,
+                suppress_small_hits: SUPPRESS_SMALL_HITS,
+                nullify_damage: NULLIFY_DAMAGE | NULLIFY_DAMAGE_COMPOUND,
+            }
+                weapon_species: weapon.and_then(|item| item.properties.species_bonus),
+                charge_guard_break, critical_chance_bonus,
                 // Duplicate damage-boosting rings do not stack.
                 physical_damage_boost: gear.physical_damage_boost,
                 physical_damage_reduction: gear.physical_damage_reduction,
                 magic_damage_boost: gear.magic_damage_boost,
-                damage_reduction: member.has_ex_effect(ex::DAMAGE_REDUCTION),
-                ailment_resistance: member.has_ex_effect(ex::AILMENT_RESISTANCE),
-                physical_counter: compound(ex::PHYSICAL_COUNTER),
-                elemental_physical_boost: compound(ex::ELEMENTAL_PHYSICAL_BOOST),
-                variable_attack: compound(ex::VARIABLE_ATTACK),
-                suppress_small_hits: compound(ex::SUPPRESS_SMALL_HITS),
-                nullify_damage: member.has_ex_effect(ex::NULLIFY_DAMAGE)
-                    || compound(ex::NULLIFY_DAMAGE_COMPOUND),
-            },
-            combo_traits: resonance_battle::ComboTraits {
-                sky_combo: member.has_ex_effect(ex::SKY_COMBO),
-                aerial_arte: member.has_ex_effect(ex::AERIAL_ARTE)
-                    || compound(ex::AERIAL_ARTE_COMPOUND),
-                ability_plus: member.has_ex_effect(ex::ABILITY_PLUS),
-                super_chain: member.has_ex_effect(ex::SUPER_CHAIN),
-                flash: member.has_ex_effect(ex::FLASH),
-                counter_combo: compound(ex::COUNTER_COMBO),
-                jump_combo: compound(ex::JUMP_COMBO),
-                landing: compound(ex::LANDING),
-                super_blast: compound(ex::SUPER_BLAST),
-                combo_force: compound(ex::COMBO_FORCE),
-            },
-            recovery: resonance_battle::RecoveryTraits {
-                boost: member.has_ex_effect(ex::BOOST),
-                lucky: compound(ex::LUCKY_RECOVERY),
-                life_drain: compound(ex::LIFE_DRAIN),
-                spirit_drain: compound(ex::SPIRIT_DRAIN),
-                lethal: resonance_battle::LethalRescueTraits {
-                    resurrect: member.has_ex_effect(ex::RESURRECT),
-                    angel_tear: compound(ex::ANGEL_TEAR),
-                    equipment: [5, 3, 4].map(|slot| {
-                        use resonance_battle::RescueEquipment;
-                        use resonance_content::menu_data::EquipmentRescue;
-                        let key = member.equipment[slot].as_ref()?;
-                        menus.items[key]
-                            .properties
-                            .rescue
-                            .map(|rescue| match rescue {
-                                EquipmentRescue::Chance => RescueEquipment::Chance,
-                                EquipmentRescue::Consumable => {
-                                    RescueEquipment::Consumable(slot as u8)
-                                }
-                            })
-                    }),
-                },
-                common: resonance_battle::CommonRecoveryTraits {
-                    low_hp: member.has_ex_effect(ex::LOW_HP_RECOVERY),
-                    last_hit: compound(ex::LAST_HIT_RECOVERY),
-                    self_cure: compound(ex::SELF_CURE),
-                    idle_hp_tp: compound(ex::IDLE_HP_TP),
-                    idle_hp: compound(ex::IDLE_HP),
-                    idle_tp: compound(ex::IDLE_TP),
-                },
-            },
-            contact: resonance_battle::ContactTraits {
-                technique_balance: member.active_balance(),
-                endure: member.has_ex_effect(ex::ENDURE),
-                hard_hit: compound(ex::HARD_HIT),
-                air_brake: compound(ex::AIR_BRAKE),
-                prolong: member.has_ex_effect(ex::PROLONG),
-            },
-            control_ex: resonance_battle::ControlExTraits {
-                counter: compound(ex::COUNTER),
-                rebound: compound(ex::REBOUND),
-                roll: compound(ex::ROLL),
-                aerial_guard: compound(ex::AERIAL_GUARD),
-                timed_guard: compound(ex::TIMED_GUARD),
-                double_jump: compound(ex::DOUBLE_JUMP),
-                charge: member.has_ex_effect(ex::CHARGE),
-                lucky_charge: compound(ex::LUCKY_CHARGE),
-                taunt_hp: compound(ex::TAUNT_HP),
-                taunt_vitals: compound(ex::TAUNT_VITALS),
-            },
-            spell_revenge: compound(ex::SPELL_REVENGE),
-            quick_escape: compound(ex::QUICK_ESCAPE),
-            taunt_guard: compound(ex::TAUNT_GUARD),
-            taunt_cancel: compound(ex::TAUNT_CANCEL),
-            quick_turn: compound(ex::QUICK_TURN),
-            backstep_guard: compound(ex::BACKSTEP_GUARD),
-            normal_guard: compound(ex::NORMAL_GUARD),
-            tp_cost_reduction: compound(ex::TP_COST_REDUCTION),
-            taunt_enabled: member.has_ex_effect(ex::TAUNT),
-            speed_multiplier: 1.0
-                + (gear.movement_bonus + i32::from(member.has_ex_effect(ex::DASH))) as f32 * 0.1,
+            ),
+            combo_traits: traits!(ComboTraits {
+                sky_combo: SKY_COMBO,
+                aerial_arte: AERIAL_ARTE | AERIAL_ARTE_COMPOUND,
+                ability_plus: ABILITY_PLUS,
+                super_chain: SUPER_CHAIN,
+                flash: FLASH,
+                counter_combo: COUNTER_COMBO,
+                jump_combo: JUMP_COMBO,
+                landing: LANDING,
+                super_blast: SUPER_BLAST,
+                combo_force: COMBO_FORCE,
+            }),
+            recovery: traits!(RecoveryTraits {
+                boost: BOOST, lucky: LUCKY_RECOVERY, life_drain: LIFE_DRAIN, spirit_drain: SPIRIT_DRAIN,
+            }
+                lethal: traits!(LethalRescueTraits {
+                    resurrect: RESURRECT, angel_tear: ANGEL_TEAR,
+                } equipment: rescue),
+                common: traits!(CommonRecoveryTraits {
+                    low_hp: LOW_HP_RECOVERY, last_hit: LAST_HIT_RECOVERY, self_cure: SELF_CURE,
+                    idle_hp_tp: IDLE_HP_TP, idle_hp: IDLE_HP, idle_tp: IDLE_TP,
+                }),
+            ),
+            contact: traits!(ContactTraits {
+                endure: ENDURE, hard_hit: HARD_HIT, air_brake: AIR_BRAKE, prolong: PROLONG,
+            } technique_balance: member.active_balance()),
+            control_ex: traits!(ControlExTraits {
+                counter: COUNTER,
+                rebound: REBOUND,
+                roll: ROLL,
+                aerial_guard: AERIAL_GUARD,
+                timed_guard: TIMED_GUARD,
+                double_jump: DOUBLE_JUMP,
+                charge: CHARGE,
+                lucky_charge: LUCKY_CHARGE,
+                taunt_hp: TAUNT_HP,
+                taunt_vitals: TAUNT_VITALS,
+            }),
+            spell_revenge: has(ex::SPELL_REVENGE),
+            quick_escape: has(ex::QUICK_ESCAPE),
+            taunt_guard: has(ex::TAUNT_GUARD),
+            taunt_cancel: has(ex::TAUNT_CANCEL),
+            quick_turn: has(ex::QUICK_TURN),
+            backstep_guard: has(ex::BACKSTEP_GUARD),
+            normal_guard: has(ex::NORMAL_GUARD),
+            tp_cost_reduction: has(ex::TP_COST_REDUCTION),
+            taunt_enabled: has(ex::TAUNT),
+            speed_multiplier: 1.0 + (gear.movement_bonus + i32::from(has(ex::DASH))) as f32 * 0.1,
             normal_combo_limit,
-            stun_ex_bonus: member.has_ex_effect(ex::STUN_BONUS),
-            free_arte_chance: member
-                .equipment
-                .iter()
-                .flatten()
-                .map(|key| menus.items[key].properties.free_arte_chance)
+            stun_ex_bonus: has(ex::STUN_BONUS),
+            free_arte_chance: equipped
+                .clone()
+                .map(|gear| gear.free_arte_chance)
                 .max()
                 .unwrap_or_default(),
-            combo_damage: member
-                .equipment
-                .iter()
-                .flatten()
-                .map(|key| menus.items[key].properties.combo_damage)
+            combo_damage: equipped
+                .map(|gear| gear.combo_damage)
                 .filter(|curve| curve.limit > 0)
                 .collect(),
         },
-        guard_reduction_bonus: if member.has_ex_effect(ex::GUARD_REDUCTION) {
-            5
-        } else {
-            0
-        },
-
+        guard_reduction_bonus: 5 * u8::from(has(ex::GUARD_REDUCTION)),
         arte_chain_limit,
-        spell_charge: member.has_ex_effect(ex::SPELL_CHARGE).then_some(
-            resonance_battle::SpellChargeDefinition {
-                automatic: combat.automatic_spell_charge,
-                enabled: true,
-            },
-        ),
-        aerial_spells: compound(ex::AERIAL_SPELL),
-        quick_item: member.has_ex_effect(ex::QUICK_ITEM),
-        extended_overlimit: compound(ex::EXTENDED_OVERLIMIT),
-        happiness: happiness(member),
-        spirit_healer: compound(ex::SPIRIT_HEALER),
-        maximum_vital_growth: [compound(ex::HP_GROWTH), compound(ex::TP_GROWTH)],
-        increase_experience: compound(ex::INCREASE_EXPERIENCE),
-        tough_experience: compound(ex::TOUGH_EXPERIENCE),
-        experience_plus: compound(ex::EXPERIENCE_PLUS),
-        item_finder: compound(ex::ITEM_FINDER),
-        gald_finder: compound(ex::GALD_FINDER),
-        battle_cry: compound(ex::BATTLE_CRY),
-        chivalry: compound(ex::CHIVALRY),
-        guilt: member.has_ex_effect(ex::GUILT),
+        spell_charge: has(ex::SPELL_CHARGE).then_some(resonance_battle::SpellChargeDefinition {
+            automatic: combat.automatic_spell_charge,
+            enabled: true,
+        }),
+        aerial_spells: has(ex::AERIAL_SPELL),
+        quick_item: has(ex::QUICK_ITEM),
+        extended_overlimit: has(ex::EXTENDED_OVERLIMIT),
+        happiness: has(ex::HAPPINESS),
+        spirit_healer: has(ex::SPIRIT_HEALER),
+        maximum_vital_growth: [has(ex::HP_GROWTH), has(ex::TP_GROWTH)],
+        increase_experience: has(ex::INCREASE_EXPERIENCE),
+        tough_experience: has(ex::TOUGH_EXPERIENCE),
+        experience_plus: has(ex::EXPERIENCE_PLUS),
+        item_finder: has(ex::ITEM_FINDER),
+        gald_finder: has(ex::GALD_FINDER),
+        battle_cry: has(ex::BATTLE_CRY),
+        chivalry: has(ex::CHIVALRY),
+        guilt: has(ex::GUILT),
         kills_damage: weapon.is_some_and(|item| item.properties.kills_damage),
         gear,
     })
@@ -516,17 +430,20 @@ fn affinity(value: i16) -> Affinity {
 
 /// Slasher overrides the normal count. For dolls it also requires Super Blast
 /// to link past the third normal unless the profile sets its own limit.
-fn combo_limits(member: &Member, combat: Combat) -> (u8, Option<u8>) {
-    let form = member.battle_form();
-    let slasher = member.has_ex_effect(ex::SIX_HIT_COMBO);
+fn combo_limits(
+    form: Option<&resonance_content::menu_data::BattleForm>,
+    combat: Combat,
+    has: impl Fn(ExEffect) -> bool,
+) -> (u8, Option<u8>) {
+    let slasher = has(ex::SIX_HIT_COMBO);
     let base = if slasher {
         6
     } else {
         form.map_or(combat.normal_combo_limit, |form| form.normal_combo_limit)
     };
     let normals = base
-        .saturating_add(u8::from(member.has_ex_effect(ex::ADDITIONAL_COMBO)))
-        .saturating_add(u8::from(member.has_ex_effect(ex::ADD_COMBO_2)));
+        .saturating_add(u8::from(has(ex::ADDITIONAL_COMBO)))
+        .saturating_add(u8::from(has(ex::ADD_COMBO_2)));
     let links = combat
         .arte_chain_limit
         .or((slasher && form.is_some()).then_some(3));

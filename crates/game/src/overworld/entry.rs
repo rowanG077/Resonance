@@ -2,12 +2,26 @@
 use super::travel::is_airborne;
 use super::{
     Position,
-    landmarks::Locations,
+    landmarks::{Locations, center},
     travel::{Mount, State},
 };
 use anyhow::{Context, Result, ensure};
 use resonance_content::overworld::{EntryPlacement, Interaction, MovementParameters};
 use std::f32::consts::TAU;
+
+/// Fallback placement for the first visit and for cinematic anchors.
+pub(super) fn standing(world: super::World, position: [f32; 3]) -> Result<State> {
+    Ok(State {
+        world,
+        position: Position::from_map(position)?,
+        heading: 0.,
+        camera_yaw: 0.,
+        alternate_perspective: false,
+        map_display: Default::default(),
+        mount: Mount::Foot,
+        altitude: position[2],
+    })
+}
 
 pub(super) fn resolve(
     locations: &Locations,
@@ -20,16 +34,7 @@ pub(super) fn resolve(
         .definition(key)
         .context("world return landmark is missing")?;
     let world = landmark.world;
-    let mut state = previous.cloned().unwrap_or(State {
-        world,
-        position: Position::from_map([0.; 3])?,
-        heading: 0.,
-        camera_yaw: 0.,
-        alternate_perspective: false,
-        map_display: Default::default(),
-        mount: Mount::Foot,
-        altitude: 0.,
-    });
+    let mut state = previous.cloned().unwrap_or(standing(world, [0.; 3])?);
     state.world = world;
     let rule = landmark.entry_override(direction);
     match rule
@@ -38,29 +43,27 @@ pub(super) fn resolve(
             allow_disabled: false,
         }) {
         EntryPlacement::Fixed { position } => state.position = Position::from_map(position)?,
-        EntryPlacement::LandmarkCenter { height } => {
-            state.position =
-                Position::from_map([landmark.position[0], landmark.position[1], height])?;
-        }
+        EntryPlacement::LandmarkCenter { height } => state.position = center(landmark, height)?,
         EntryPlacement::Perimeter { allow_disabled } => {
             if allow_disabled
                 || locations.appearance(key).unwrap().interaction != Interaction::Disabled
             {
                 let radius = (landmark.radius + 100.).trunc();
                 let diagonal = (radius / 2.0f32.sqrt()).trunc();
+                // Native sectors advance clockwise from positive X. Diagonal
+                // offsets use truncated radius, not a floating point rotation.
+                let [x, z] = landmark.position;
+                let axis = [
+                    radius, diagonal, 0., -diagonal, -radius, -diagonal, 0., diagonal,
+                ];
                 let (dx, dz, heading) = match direction {
-                    0 => (radius, 0., 2),
-                    1 => (diagonal, diagonal, 1),
-                    2 => (0., radius, 0),
-                    3 => (-diagonal, diagonal, 7),
-                    4 => (-radius, 0., 6),
-                    5 => (-diagonal, -diagonal, 5),
-                    6 => (0., -radius, 4),
-                    7 => (diagonal, -diagonal, 3),
+                    0..=7 => {
+                        let i = direction as usize;
+                        (axis[i], axis[(i + 6) % 8], (10 - i) % 8)
+                    }
                     _ => (0., 0., 0),
                 };
-                state.position =
-                    Position::from_map([landmark.position[0] + dx, landmark.position[1] + dz, 0.])?;
+                state.position = Position::from_map([x + dx, z + dz, 0.])?;
                 state.heading = quantize(
                     TAU * heading as f32 * 0.125,
                     parameters.heading_quantization,

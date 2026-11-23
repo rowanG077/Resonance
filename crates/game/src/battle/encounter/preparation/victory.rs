@@ -11,33 +11,29 @@ impl Assets {
         Vec<battle::results::PreparedGroup>,
         BTreeMap<CharacterKey, Vec<[Option<Sound>; 2]>>,
     )> {
-        let victory = &self.victory;
-        let party = &self.party;
-        let celebrate = self.enemies.settings.celebrate;
+        use battle::results::PreparedGroup;
+        use resonance_content::sound::Role;
+        let mut groups = Vec::<PreparedGroup>::new();
         let mut victory_voices = BTreeMap::new();
-        if celebrate {
-            for character in characters {
-                let source = model::ModelSource::Party(character.clone());
-                let Some(profile) = &voices.profile(source.clone())?.voices else {
-                    continue;
-                };
-                let choices = profile
-                    .victory
-                    .iter()
-                    .map(|pair| {
-                        Ok([
-                            voices.absolute_keyed(source.clone(), Some(&pair[0]), &mut sound)?,
-                            voices.absolute_keyed(source.clone(), Some(&pair[1]), &mut sound)?,
-                        ])
-                    })
-                    .collect::<Result<Vec<_>>>()?;
-                if choices.iter().flatten().any(Option::is_some) {
-                    victory_voices.insert(character.clone(), choices);
-                }
+        if !self.enemies.settings.celebrate {
+            return Ok((groups, victory_voices));
+        }
+        let party = &self.party;
+        for (index, character) in characters.iter().enumerate() {
+            let Some(profile) = voices.available_voices(&sources[index])? else {
+                continue;
+            };
+            let mut line =
+                |key: &resonance_content::sound::Key| sound(voices.sound(key, Role::ActionVoice)?);
+            let mut choices = Vec::new();
+            for [first, second] in &profile.victory {
+                choices.push([line(first)?, line(second)?]);
+            }
+            if choices.iter().flatten().any(Option::is_some) {
+                victory_voices.insert(character.clone(), choices);
             }
         }
-        let mut groups = Vec::new();
-        for group in victory.groups.iter().filter(|_| celebrate) {
+        for group in &self.victory.groups {
             let Some(actor) = characters.iter().position(|id| id == &group.character) else {
                 continue;
             };
@@ -48,23 +44,22 @@ impl Assets {
                 continue;
             }
             group.validate()?;
-            ensure!(
-                !groups.iter().any(|row: &battle::results::PreparedGroup| row
-                    .selection
-                    .conflicts_with(&group.selection)),
-                "ambiguous victory group priority"
-            );
+            let id = VictoryGroupId(group.id);
             ensure!(
                 !groups
                     .iter()
-                    .any(|row: &battle::results::PreparedGroup| row.id == VictoryGroupId(group.id)),
+                    .any(|row| row.selection.conflicts_with(&group.selection)),
+                "ambiguous victory group priority"
+            );
+            ensure!(
+                !groups.iter().any(|row| row.id == id),
                 "duplicate victory group identity"
             );
             if let Some(voice) =
                 voices.absolute_keyed(sources[actor].clone(), group.voice.as_ref(), &mut sound)?
             {
-                groups.push(battle::results::PreparedGroup {
-                    id: VictoryGroupId(group.id),
+                groups.push(PreparedGroup {
+                    id,
                     leader: group.character.clone(),
                     participants: group.participants.clone(),
                     required_leader: group.required_leader.clone(),

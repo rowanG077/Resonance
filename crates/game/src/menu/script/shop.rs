@@ -7,7 +7,7 @@ use resonance_events::party::Party;
 use service::{Request, number};
 
 impl<'a> ServiceView<'a> {
-    fn shop(self) -> Result<(&'a Shop, &'a Party), String> {
+    fn shop(self) -> Reply<(&'a Shop, &'a Party)> {
         match self {
             Self::Shop(s, p) => Ok((s, p)),
             _ => Err("not in a shop".into()),
@@ -19,22 +19,19 @@ impl Host<'_> {
     fn shop_order(&mut self, order: Order) -> Reply {
         self.require_writable()?;
         self.service_view()?.shop()?;
-        if matches!(self.menu.scripts.field_request, Request::Shop(_)) {
-            return Err("only one shop order per update".into());
-        }
+        reject!(
+            matches!(self.menu.scripts.field_request, Request::Shop(_)),
+            "only one shop order per update"
+        );
         self.menu.scripts.field_request = Request::Shop(order);
         Ok(DONE)
     }
 
     fn shop_offering(&mut self, browse: Option<ShopTrade>, category: i32) -> Reply {
         let (shop, party) = self.service_view()?.shop()?;
+        let trade = browse.unwrap_or(shop.trade());
         let ids = shop
-            .offering(
-                party,
-                browse.unwrap_or(shop.trade()),
-                category as usize,
-                browse.is_none(),
-            )
+            .offering(party, trade, category as usize, browse.is_none())
             .script()?;
         let first = items::optional_id(&shop.resources.data, ids.first())?;
         self.shop_order(match browse {

@@ -50,10 +50,9 @@ impl ProjectileShot {
         target: ActorId,
     ) -> Result<()> {
         let owner = battle.actor(actor)?;
-        let heading = owner.heading + self.heading_offset;
+        let mut launch = crate::projectile::Launch::from(owner.heading + self.heading_offset);
         let offset = crate::geometry::rotate(self.offset, owner.heading);
         let mut position = std::array::from_fn(|axis| owner.position[axis] + offset[axis]);
-        let mut definition = Arc::clone(&self.definition);
         if let Some(scatter) = self.scatter {
             #[cfg(any(test, feature = "test-support"))]
             let observed = battle
@@ -83,10 +82,18 @@ impl ProjectileShot {
                 |value: u16, range: u16| (i32::from(value as i16) % i32::from(range)) as f32;
             position[0] += scatter.position_step * sample(x, scatter.position_range);
             position[2] += scatter.position_step * sample(z, scatter.position_range);
-            Arc::make_mut(&mut definition).velocity[0] +=
-                scatter.lateral_step * sample(lateral, scatter.lateral_range);
+            let mut velocity = self.definition.velocity;
+            velocity[0] += scatter.lateral_step * sample(lateral, scatter.lateral_range);
+            launch.velocity = Some(velocity);
         }
-        battle.emit_at(definition, action, actor, target, position, heading)?;
+        battle.emit_at(
+            self.definition.clone(),
+            action,
+            actor,
+            target,
+            position,
+            launch,
+        )?;
         Ok(())
     }
 }

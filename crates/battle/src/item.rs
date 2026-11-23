@@ -150,6 +150,20 @@ pub enum Effect {
     Hourglass,
 }
 
+impl Effect {
+    /// These effects release from the user without a recipient picker.
+    pub fn targets_user(self) -> bool {
+        matches!(
+            self,
+            Self::PartyRecover { .. }
+                | Self::AllDivide
+                | Self::AllMultiply
+                | Self::UnisonGauge
+                | Self::Hourglass
+        )
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct Policy {
     pub effect: Effect,
@@ -260,35 +274,30 @@ impl Battle {
                 .is_some_and(|items| items.actors[user.index()].is_some()))
     }
     pub fn item_target_eligible(&self, item: u16, target: ActorId) -> Result<bool> {
+        Ok(self.item_for_target(item, target)?.is_some())
+    }
+
+    fn item_for_target(&self, item: u16, target: ActorId) -> Result<Option<Policy>> {
         let actor = self.actor(target)?;
-        let effect = self
-            .item_policy(item)
-            .context("unprepared battle item")?
-            .effect;
-        Ok(match effect {
+        let policy = *self.item_policy(item).context("unprepared battle item")?;
+        let valid = match policy.effect {
             Effect::Scan => {
                 let flags = self.prepared.items.as_ref().unwrap().targets[target.index()];
                 actor.side == Side::Enemy
                     && !flags.excluded
                     && (actor.available() || flags.inactive_selectable)
             }
+            _ if actor.side != Side::Party => false,
             Effect::Cure(cure) => {
-                actor.side == Side::Party
-                    && matches!(
-                        actor.availability,
-                        crate::ActorAvailability::Active | crate::ActorAvailability::Petrified
-                    )
-                    && (cure.eligible_base(actor.conditions.base())
+                (actor.available() || actor.is_petrified())
+                    && (actor.conditions.needs_cure(cure)
                         || cure == crate::conditions::Cure::All && actor.haste.remaining() > 0)
             }
-            Effect::Revive => {
-                actor.side == Side::Party && actor.availability == crate::ActorAvailability::Dead
-            }
-            Effect::Overlimit => {
-                actor.side == Side::Party && actor.available() && !actor.overlimit.is_active()
-            }
-            _ => actor.side == Side::Party && actor.available(),
-        })
+            Effect::Revive => actor.availability == crate::ActorAvailability::Dead,
+            Effect::Overlimit => actor.available() && !actor.overlimit.is_active(),
+            _ => actor.available(),
+        };
+        Ok(valid.then_some(policy))
     }
 
     pub fn queue_item(&mut self, request: Release) -> Result<()> {
@@ -342,7 +351,7 @@ impl Battle {
             || self.action_scene_blocks(actor)
             || self.phase() != crate::BattlePhase::Combat
             || !self.actors[index].available()
-            || self.activity(ActorId(index as u8)) != crate::Activity::Idle
+            || self.activity(actor) != crate::Activity::Idle
             || !matches!(self.runtime[index].task(), ActorTask::None)
         {
             return Ok(());
@@ -355,21 +364,21 @@ impl Battle {
             .context("missing item user binding")?;
         let action = self.allocate_action_id()?;
         self.interrupt_actor(actor, cues);
-        let owner = &mut self.actors[actor.index()];
-
+        let owner = &mut self.actors[index];
         owner.reaction.protection.item();
         owner.movement.gravity = -f32::from(u8::from(!owner.movement.flying));
         owner.movement.locomotion = crate::Locomotion::Action;
+        let duration = if binding.quick {
+            QUICK_USE_TICKS
+        } else {
+            USE_TICKS
+        };
         self.set_task(
-            actor.index(),
+            index,
             ActorTask::Item(Use {
                 action,
                 elapsed: 0,
-                duration: if binding.quick {
-                    QUICK_USE_TICKS
-                } else {
-                    USE_TICKS
-                },
+                duration,
             }),
         );
         cues.push(Cue::Started {

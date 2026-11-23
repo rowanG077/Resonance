@@ -67,48 +67,43 @@ impl Battle {
 
     /// Finish after grounded or forced movement exit, before recovery can replace the combo.
     pub(crate) fn finish_combo_recovery(&mut self, victim: ActorId, cues: &mut Vec<Cue>) {
-        if self.actors[victim.index()].equipment.reaction_ex.damage_tp {
-            let amount = (i64::from(self.actors[victim.index()].reaction.combo_damage) * 3 / 100)
+        let target = &mut self.actors[victim.index()];
+        let enemy = target.side == Side::Enemy;
+        if target.equipment.reaction_ex.damage_tp {
+            let amount = (i64::from(target.reaction.combo_damage) * 3 / 100)
                 .clamp(1, i64::from(i32::MAX)) as i32;
-            let before = self.actors[victim.index()].tp;
-            self.actors[victim.index()].recover_flat_tp(amount);
-            cues.push(Cue::Recovered {
-                floating: false,
-                actor: victim,
-                kind: RecoveryKind::Tp,
-                nominal: amount,
-                applied: i32::from(self.actors[victim.index()].tp) - i32::from(before),
-            });
+            cues.push(target.recover_flat(victim, RecoveryKind::Tp, amount, false));
             self.contact_ex_label(victim, cues);
         }
-        if self.actors[victim.index()].side == Side::Enemy {
-            // Only active party contributors receive their equipped combo recovery.
-            for index in 0..self.actors.len() {
-                let contributor_hits = self.actors[victim.index()].reaction.contributor_hits[index];
-                let actor = &self.actors[index];
-                let percent = i16::from(contributor_hits >> 1);
-                if actor.side != Side::Party || !actor.available() || percent == 0 {
-                    continue;
-                }
-                let id = ActorId(index as u8);
-                let traits = actor.equipment.reaction_ex;
-                for (enabled, kind) in [
-                    (traits.combo_hp, RecoveryKind::Hp),
-                    (traits.combo_tp, RecoveryKind::Tp),
-                ] {
-                    if enabled {
-                        cues.push(self.actors[index].recover_percent(
-                            id,
-                            kind,
-                            i32::from(percent),
-                            false,
-                        ));
-                    }
-                }
-                if traits.combo_hp || traits.combo_tp {
-                    self.contact_ex_label(id, cues);
+        if !enemy {
+            return;
+        }
+        // Only active party contributors receive their equipped combo recovery.
+        for index in 0..self.actors.len() {
+            let hits = self.actors[victim.index()].reaction.contributor_hits[index];
+            let percent = i32::from(hits >> 1);
+            let actor = &mut self.actors[index];
+            let traits = actor.equipment.reaction_ex;
+            if actor.side != Side::Party
+                || !actor.available()
+                || percent == 0
+                || !(traits.combo_hp || traits.combo_tp)
+            {
+                continue;
+            }
+            let id = ActorId(index as u8);
+            for (enabled, kind) in [
+                (traits.combo_hp, RecoveryKind::Hp),
+                (traits.combo_tp, RecoveryKind::Tp),
+            ] {
+                if enabled {
+                    cues.push(actor.recover_percent(id, kind, percent, false));
                 }
             }
+            cues.push(Cue::ExSkillLabel {
+                actor: id,
+                position: actor.condition_label_origin(),
+            });
         }
     }
 

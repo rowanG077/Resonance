@@ -158,16 +158,10 @@ impl crate::GameWorld {
         if first_line > last_line {
             return Err("invalid question line range".into());
         }
-        let notice = self.show_notice(body, 0)?;
-        let slot = self
-            .dialogue
-            .iter()
-            .find(|(_, d)| d.operation.id() == notice.id())
-            .unwrap()
-            .0;
+        let (slot, notice) = self.open_notice(body, 0)?;
         let choice = self.operations.begin()?;
         self.choices.insert(
-            *slot,
+            slot,
             Choice {
                 operation: choice.clone(),
                 selection: Selection::Lines(LineSelection {
@@ -187,6 +181,15 @@ impl crate::GameWorld {
     /// Open a centered notice using the same renderer and cancellation lifetime
     /// as script dialogue. The owning game service controls player input.
     pub fn show_notice(&mut self, body: ResolvedMessage, flags: u16) -> Result<Operation, String> {
+        self.open_notice(body, flags)
+            .map(|(_, operation)| operation)
+    }
+
+    fn open_notice(
+        &mut self,
+        body: ResolvedMessage,
+        flags: u16,
+    ) -> Result<(u8, Operation), String> {
         let slot = (0..DIALOGUE_SLOTS)
             .find(|slot| {
                 self.dialogue
@@ -213,7 +216,7 @@ impl crate::GameWorld {
                 height_offset: 0,
             },
         );
-        Ok(operation)
+        Ok((slot, operation))
     }
 }
 /// A caption snapshot for one dialogue evaluation; renamed owners keep their full keys.
@@ -239,104 +242,72 @@ pub(crate) fn resolve(
         NativeValue::Scalar(number) => Ok(*number),
         NativeValue::Asset(asset) => resources.project_native(asset),
     };
-    let mut tokens = Vec::new();
-    for token in &message.tokens {
-        match token {
-            Token::Text { text } => tokens.push(TextToken::Text { text: text.clone() }),
-            Token::Raw { value } => return Err(format!("undecoded message byte {value:#x}")),
-            Token::Control { opcode, expression } => {
-                let value = evaluate(expression, memory)?;
-                let label = match MessageControl::try_from(*opcode) {
-                    Ok(MessageControl::CharacterName) => {
-                        if let NativeValue::Scalar(id) = &value
-                            && let Some(name) = names.actors.get(&if *id == crate::CONTROLLED_ACTOR
-                            {
-                                controlled
-                            } else {
-                                *id
-                            })
-                        {
-                            Some(name.clone())
-                        } else {
-                            let key = if value == NativeValue::Scalar(crate::CONTROLLED_ACTOR) {
-                                names
-                                    .owners
-                                    .get(&controlled)
-                                    .cloned()
-                                    .ok_or("controlled actor has no character owner")?
-                            } else {
-                                resources.key::<resonance_content::characters::Entry>(&value)?
-                            };
-                            Some(
-                                names
-                                    .characters
-                                    .get(&key)
-                                    .ok_or("message character name is not cooked")?
-                                    .clone(),
-                            )
-                        }
-                    }
-                    Ok(MessageControl::ItemName) => {
-                        let key = resources.item(&value)?;
-                        Some(
-                            resources
-                                .text
-                                .items
-                                .get(&key)
-                                .ok_or("message item name is not cooked")?
-                                .clone(),
-                        )
-                    }
-                    Ok(MessageControl::TitleName) => {
-                        let key = resources.key::<resonance_content::titles::Entry>(&value)?;
-                        Some(
-                            resources
-                                .text
-                                .titles
-                                .get(&key)
-                                .ok_or("message title name is not cooked")?
-                                .clone(),
-                        )
-                    }
-                    Ok(MessageControl::TechniqueName) => {
-                        let key =
-                            resources.key::<resonance_content::arte::document::Entry>(&value)?;
-                        Some(
-                            resources
-                                .text
-                                .techniques
-                                .get(&key)
-                                .ok_or("message arte name is not cooked")?
-                                .clone(),
-                        )
-                    }
-                    Ok(MessageControl::Number) => Some(number(&value)?.to_string()),
-                    Ok(
-                        MessageControl::Delay
-                        | MessageControl::Color
-                        | MessageControl::Control7
-                        | MessageControl::NumberInput
-                        | MessageControl::InputGlyph
-                        | MessageControl::Voice,
-                    ) => {
-                        tokens.push(TextToken::Control {
-                            opcode: *opcode,
-                            value: number(&value)?,
-                        });
-                        None
-                    }
-                    Ok(MessageControl::Evaluate) => None,
-                    _ => {
-                        return Err(format!(
-                            "message substitution {opcode:#x} is not implemented"
-                        ));
-                    }
-                };
-                if let Some(text) = label {
-                    tokens.push(TextToken::Text { text });
-                }
+    use MessageControl::*;
+    use resonance_content::{arte, characters, titles};
+    let label = |name: Option<&String>, kind: &str| {
+        name.cloned()
+            .ok_or_else(|| format!("message {kind} name is not cooked"))
+    };
+    let character_name = |value: &NativeValue| {
+        if let NativeValue::Scalar(id) = value {
+            let actor = if *id == crate::CONTROLLED_ACTOR {
+                controlled
+            } else {
+                *id
+            };
+            if let Some(name) = names.actors.get(&actor) {
+                return Ok(name.clone());
             }
         }
+        let owner = if *value == NativeValue::Scalar(crate::CONTROLLED_ACTOR) {
+            names
+                .owners
+                .get(&controlled)
+                .cloned()
+                .ok_or("controlled actor has no character owner")?
+        } else {
+            resources.key::<characters::Entry>(value)?
+        };
+        label(names.characters.get(&owner), "character")
+    };
+    let text = &resources.text;
+    let mut tokens = Vec::with_capacity(message.tokens.len());
+    for token in &message.tokens {
+        let (opcode, value) = match token {
+            Token::Text { text } => {
+                tokens.push(TextToken::Text { text: text.clone() });
+                continue;
+            }
+            Token::Raw { value } => return Err(format!("undecoded message byte {value:#x}")),
+            Token::Control { opcode, expression } => (*opcode, evaluate(expression, memory)?),
+        };
+        let text = match MessageControl::try_from(opcode) {
+            Ok(CharacterName) => character_name(&value)?,
+            Ok(ItemName) => label(text.items.get(&resources.item(&value)?), "item")?,
+            Ok(TitleName) => {
+                let key = resources.key::<titles::Entry>(&value)?;
+                label(text.titles.get(&key), "title")?
+            }
+            Ok(TechniqueName) => {
+                let key = resources.key::<arte::document::Entry>(&value)?;
+                label(text.techniques.get(&key), "arte")?
+            }
+            Ok(Number) => number(&value)?.to_string(),
+            Ok(Delay | Color | Control7 | NumberInput | InputGlyph | Voice) => {
+                tokens.push(TextToken::Control {
+                    opcode,
+                    value: number(&value)?,
+                });
+                continue;
+            }
+            Ok(Evaluate) => continue,
+            _ => {
+                return Err(format!(
+                    "message substitution {opcode:#x} is not implemented"
+                ));
+            }
+        };
+        tokens.push(TextToken::Text { text });
     }
     Ok(ResolvedMessage { tokens })
 }

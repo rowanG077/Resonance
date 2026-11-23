@@ -1,4 +1,5 @@
 use super::*;
+use crate::effect::Emission;
 use crate::{
     Cue, EffectBank, EffectDefinition, EffectFollow, EffectModelAttachment, EffectModelFrame,
     EffectModelParent, EffectRequest, ModelFrame, PreparedEffectModel, ProjectileId, ResourceId,
@@ -95,15 +96,17 @@ impl Effects {
         self.particles[&id].frame.model.as_ref().unwrap()
     }
 
-    fn launch(&mut self, particle: ParticleDefinition, origin: [f32; 3]) -> Result<ParticleId> {
-        self.spawn_particle(
-            BANK,
-            Arc::new(particle),
-            ActorId(0),
-            ActorId(1),
+    fn pending(&mut self, particle: ParticleDefinition, origin: [f32; 3]) -> Result<Particle> {
+        let spawn = EffectRequest {
             origin,
-            90.,
-        )
+            heading: 90.,
+            ..request(1, None)
+        };
+        self.prepare_particle(Arc::new(particle), &spawn)
+    }
+
+    fn launch(&mut self, particle: ParticleDefinition, origin: [f32; 3]) -> Result<ParticleId> {
+        Ok(self.pending(particle, origin)?.publish(self))
     }
 
     fn follow_shot(
@@ -149,7 +152,7 @@ fn thrown_weapon_uses_current_equipment_and_retains_existing_projectiles() -> Re
     let mut frame = frame();
     let request = request(1, Some(FOLLOW));
     effects.advance(&frame, true)?;
-    effects.emit_child(&request, &frame, &mut vec![], false)?;
+    effects.emit_now(&request, &frame, &mut vec![], Emission::Normal)?;
     assert!(effects.particles.is_empty());
     frame
         .weapons
@@ -158,7 +161,7 @@ fn thrown_weapon_uses_current_equipment_and_retains_existing_projectiles() -> Re
     let first = effects.follow_shot(definition(), START)?;
     let weapon = frame.weapons.pop().unwrap();
     effects.advance(&frame, true)?;
-    effects.emit_child(&request, &frame, &mut vec![], false)?;
+    effects.emit_now(&request, &frame, &mut vec![], Emission::Normal)?;
     assert_eq!(effects.particles.len(), 1);
     frame.weapons.push(weapon);
     frame.weapons[0].resource = ResourceId(200);
@@ -261,19 +264,18 @@ fn attached_model_keeps_the_complete_joint_matrix_and_expires_with_its_parent() 
     }))?;
     let mut effects = with_model(model)?;
     let parent = effects.launch(definition(), START)?;
-    let child = effects.launch(definition(), START)?;
-    for id in [parent, child] {
-        let particle = effects.particles.get_mut(&id).unwrap();
+    let mut child = effects.pending(definition(), START)?;
+    for particle in [effects.particles.get_mut(&parent).unwrap(), &mut child] {
         let data = &mut Arc::make_mut(&mut particle.definition).data;
-        data.lifetime = Some(2);
+        particle.lifetime = Some(2);
         data.follow_origin = false;
-        data.follow_orientation = false;
+        particle.follow_orientation = false;
         particle.frame.state.geometry = size([2., 3., 4.]);
     }
-    let tip = effects.particles.get_mut(&child).unwrap();
-    tip.frame.state.offset = [400.; 3];
-    assert!(effects.attach_particle_model(child, parent, 1).is_err());
-    effects.attach_particle_model(child, parent, 0)?;
+    child.frame.state.offset = [400.; 3];
+    assert!(child.attach(&effects, parent, 1).is_err());
+    child.attach(&effects, parent, 0)?;
+    let child = child.publish(&mut effects);
     effects.advance_particles(&frame())?;
     let root = effects.model_frame(parent);
     let matrix = Mat4::from_cols_array_2d;
@@ -369,17 +371,13 @@ fn followed_model_uses_origin_delta_and_keeps_rotation_and_orbit_while_stationar
     assert_eq!(effects.particles[&id].frame.state.angles, angles);
     let particle = effects.particles.get_mut(&id).unwrap();
     particle.frame.state.angular_velocity = [0.; 3];
-    Arc::make_mut(&mut particle.definition)
-        .data
-        .follow_orientation = false;
+    particle.follow_orientation = false;
     for position in [[23., 24., 30.], [23., 34., 30.]] {
         frame.projectiles[0].position = position;
         effects.advance_particles(&frame)?;
         assert_eq!(effects.particles[&id].frame.state.angles, angles);
     }
-    Arc::make_mut(&mut effects.particles.get_mut(&id).unwrap().definition)
-        .data
-        .follow_orientation = true;
+    effects.particles.get_mut(&id).unwrap().follow_orientation = true;
     effects.advance_particles(&frame)?;
     assert_eq!(effects.particles[&id].frame.state.angles[..2], [225., 90.]);
     Ok(())
@@ -547,7 +545,7 @@ fn program_model_clip_starts_at_zero_and_loops_without_sharing_playback() -> Res
         }
         effects.tick(&mut frame)?;
         for parent in effects.particles.values().filter(|p| p.model.is_some()) {
-            assert_eq!(parent.definition.data.follow_orientation, tick < 10);
+            assert_eq!(parent.follow_orientation, tick < 10);
             if start > 0 {
                 let state = &parent.frame.state;
                 let expected = pitch + spin * (tick - start) as f32;

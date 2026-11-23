@@ -20,9 +20,7 @@ impl Candidate {
         }
         let character = self
             .setup
-            .actors
-            .iter()
-            .find_map(|(id, character)| (*id == leader).then_some(character))
+            .character(leader)
             .context("ordinary escape leader is not a prepared party member")?;
         self.party
             .battles

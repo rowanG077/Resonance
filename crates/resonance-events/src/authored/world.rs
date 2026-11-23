@@ -7,31 +7,14 @@ const FIELD: Type = Type::Asset("game::field::Field");
 const LOCATION: Type = Type::Asset("game::world::Location");
 const SKIT: Type = Type::Asset("game::skits::Skit");
 const SOUND: Type = Type::Asset("game::audio::Sound");
-const MUSIC_CONTROL: Type = field_enum!(
-    "game::audio::MusicControl",
-    MusicControl,
-    Stop,
-    Suspend,
-    Resume
-);
-// The three sound bus presets have decay times of 1, 3.6 and 4 seconds.
-const REVERB: Type = Type::Enum {
-    name: "game::audio::Reverb",
-    variants: &[
-        variant("Short", 1, &[]),
-        variant("Long", 2, &[]),
-        variant("VeryLong", 3, &[]),
-    ],
-};
-const TRANSITION: Type = field_enum!(
-    "game::effects::Transition",
-    TransitionMode,
-    FadeFromBlack,
-    FadeToBlack,
-    FadeFromWhite,
-    FadeToWhite,
-    Dissolve
-);
+field_types! {
+    MUSIC_CONTROL: audio::MusicControl = MusicControl { Stop, Suspend, Resume }
+    // The three sound bus presets have decay times of 1, 3.6 and 4 seconds.
+    REVERB: audio::Reverb = enum { Short = 1, Long = 2, VeryLong = 3 }
+    TRANSITION: effects::Transition = TransitionMode {
+        FadeFromBlack, FadeToBlack, FadeFromWhite, FadeToWhite, Dissolve,
+    }
+}
 
 pub(super) fn exit_direction(direction: i32) -> Result<i16, String> {
     match direction {
@@ -81,7 +64,7 @@ field_api! {
         let text = h.message(a)?;
         let scene = h.world.skit.as_mut().ok_or("subtitle outside a skit")?;
         scene.set_subtitle(text, h.world.tick);
-        Ok(NativeResult::Continue(None))
+        DONE
     };
     skits::viewed(skit: SKIT) -> Bool => IsSkitViewed;
     skits::set_prompts(enabled: Bool) -> Bool => |h, a, m| {
@@ -126,9 +109,7 @@ field_api! {
         h.scenario(NativeCall::PlaySound, &[a[0].clone(), a[1].clone(), a[2].clone(), unbound], m)
     };
     audio::set_reverb(preset: REVERB) => |h, a, m| {
-        if h.world.audio_commands.len() >= 512 {
-            return Err("audio command queue is not being consumed".into());
-        }
+        h.check_audio()?;
         h.scenario(NativeCall::SetSoundReverb, a, m)
     };
 

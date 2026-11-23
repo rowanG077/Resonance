@@ -5,7 +5,8 @@ use resonance_battle::{
     AttackEvent, PreparedAttack, VoicePriority, WeaponSlot, WeaponTrailDuration,
 };
 use resonance_content::{
-    battle_action::MeleeContact,
+    battle_action::{ActionHit, MeleeContact},
+    battle_martial::TrackEvent,
     battle_normal::{Attack, Event, WeaponFlight},
     battle_voice::Choice,
 };
@@ -84,25 +85,13 @@ pub fn prepare(
                 };
                 AttackEvent::Pose(pose)
             }
-            Event::Contact(contact) => {
-                if let Some(trail) = contact_trail(contact, false)? {
-                    events.push((*at, trail));
-                }
-                let hit =
-                    resources.native_hit(&contact.hit, actor.recoil, sound, Some(actor.common))?;
-                contact_event(contact, actor.model, hit)?
+            Event::Contact(_) | Event::Throw { .. } => {
+                weapon_event(event, actor.model, false, *at, &mut events, |hit| {
+                    resources.native_hit(hit, actor.recoil, sound, Some(actor.common))
+                })?
             }
             Event::Projectile { .. } | Event::EmitProjectile { .. } => {
                 anyhow::bail!("normal projectile recipe is not prepared")
-            }
-            Event::Throw {
-                slot,
-                flight: profile,
-                radius,
-                hit,
-            } => {
-                let hit = resources.native_hit(hit, actor.recoil, sound, Some(actor.common))?;
-                AttackEvent::Throw(Arc::new(flight(*slot, *profile, *radius, hit)))
             }
             Event::Sound { cue, priority } => AttackEvent::Sound {
                 sound: sound(Sound::Cue(*cue))?,
@@ -140,6 +129,37 @@ pub fn prepare(
         recovery: attack.recovery,
         ..PreparedAttack::new(attack.duration)
     })
+}
+
+/// The same carried-weapon commands appear on normal, martial and Unison tracks.
+pub(super) fn weapon_event<S, V>(
+    event: &TrackEvent<S, V>,
+    model: Option<&resonance_battle::ModelDefinition>,
+    manual_trails: bool,
+    at: u16,
+    events: &mut Vec<(u16, AttackEvent)>,
+    hit: impl FnOnce(&ActionHit) -> Result<resonance_battle::HitRule>,
+) -> Result<AttackEvent> {
+    match event {
+        Event::Contact(contact) => {
+            if let Some(trail) = contact_trail(contact, manual_trails)? {
+                events.push((at, trail));
+            }
+            contact_event(contact, model, hit(&contact.hit)?)
+        }
+        Event::Throw {
+            slot,
+            flight: profile,
+            radius,
+            hit: source,
+        } => Ok(AttackEvent::Throw(Arc::new(flight(
+            *slot,
+            *profile,
+            *radius,
+            hit(source)?,
+        )))),
+        _ => anyhow::bail!("expected a carried weapon command"),
+    }
 }
 
 pub(super) fn contact_event<H>(
@@ -264,80 +284,75 @@ pub(super) fn voice_or_movement<H, E, S, V, P, F>(
     }))
 }
 
+// All mapped enums remain exhaustive. Name fields that are copied unchanged,
+// and spell out only the fields whose representation changes at binding time.
+macro_rules! bind_variants {
+    (@field $name:ident) => { *$name };
+    (@field $name:ident => $binding:expr) => { $binding };
+    ($input:expr, $from:ident => $to:ident;
+        values [$($value:ident),* $(,)?]
+        records [$($record:ident { $($field:ident $(=> $binding:expr)?),+ $(,)? }),* $(,)?]
+        $($custom:tt)*
+    ) => {
+        match $input {
+            $($from::$value(value) => $to::$value(*value),)*
+            $($from::$record { $($field),* } => $to::$record {
+                $($field: crate::battle::normal::bind_variants!(@field $field $(=> $binding)?)),*
+            },)*
+            $($custom)*
+        }
+    };
+}
+pub(super) use bind_variants;
+
+// Enemy and party tracks share the same movement and attachment commands.
+macro_rules! bind_attack {
+    ($input:expr, $from:ident => $to:ident;
+        values [$($value:ident),* $(,)?]
+        records [$($record:tt)*]
+        $($custom:tt)*
+    ) => {
+        crate::battle::normal::bind_variants!($input,$from => $to;
+            values [Braking, Gravity, AnimationRate, ReactionArmor, $($value),*]
+            records [
+                SecondaryWind { enabled, duration },
+                Trail { slot, duration => resonance_battle::WeaponTrailDuration::Set(*duration) },
+                $($record)*
+            ]
+            $from::Forward(speed) => $to::Move { forward: Some(*speed), vertical: None },
+            $from::Vertical(speed) => $to::Move { forward: None, vertical: Some(*speed) },
+            $from::WeaponVisibility { slot, visible } => $to::WeaponVisibility(vec![(Some(*slot), *visible)]),
+            $($custom)*
+        )
+    };
+}
+pub(super) use bind_attack;
+
 /// Movement and visibility commands have the same meaning for normal attacks,
 /// martial artes, and combined Unison attacks.
 pub(super) fn movement_event<H, E, S, V, P, F, M>(
     event: &Event<H, E, S, V, P, F, M>,
 ) -> Result<AttackEvent> {
-    Ok(match event {
-        Event::Braking(value) => AttackEvent::Braking(*value),
-        Event::Gravity(value) => AttackEvent::Gravity(*value),
-        Event::AnimationRate(value) => AttackEvent::AnimationRate(*value),
-        Event::CameraShot(shot) => AttackEvent::CameraShot(std::sync::Arc::new(shot.clone())),
-        Event::CameraDistance {
-            distance,
-            duration,
-            focus_offset,
-        } => AttackEvent::CameraDistance {
-            distance: *distance,
-            duration: *duration,
-            focus_offset: *focus_offset,
-        },
-        Event::Turn(value) => AttackEvent::Turn(*value),
-        Event::TraverseTarget {
-            duration,
-            clearance,
-            max_distance,
-        } => AttackEvent::TraverseTarget {
-            duration: *duration,
-            clearance: *clearance,
-            max_distance: *max_distance,
-        },
-        Event::ReactionArmor(duration) => AttackEvent::ReactionArmor(*duration),
-        Event::TransitionProtection(duration) => AttackEvent::TransitionProtection(*duration),
-        Event::ActionScene { party_protection } => AttackEvent::ActionScene {
-            party_protection: *party_protection,
-        },
-        Event::HealOtherAllies {
-            radius,
-            percent,
-            tint,
-        } => AttackEvent::HealOtherAllies {
-            radius: *radius,
-            percent: *percent,
-            tint: *tint,
-        },
-        Event::HealSelf(percent) => AttackEvent::HealSelf(*percent),
+    Ok(bind_attack!(event, Event => AttackEvent;
+        values [Turn, TransitionProtection, HealSelf]
+        records [
+            CameraDistance { distance, duration, focus_offset },
+            TraverseTarget { duration, clearance, max_distance },
+            ActionScene { party_protection },
+            HealOtherAllies { radius, percent, tint },
+        ]
+        Event::CameraShot(shot) => AttackEvent::CameraShot(Arc::new(shot.clone())),
         Event::DefenseUp(amount) => AttackEvent::StatUp {
             condition: resonance_battle::conditions::Condition::DefenseUp,
             amount: *amount,
-        },
-        Event::SecondaryWind { enabled, duration } => AttackEvent::SecondaryWind {
-            enabled: *enabled,
-            duration: *duration,
         },
         Event::PassThrough(value) => AttackEvent::PassThrough {
             enabled: *value,
             duration: 0,
         },
-        Event::Forward(value) => AttackEvent::Move {
-            forward: Some(*value),
-            vertical: None,
-        },
-        Event::Vertical(value) => AttackEvent::Move {
-            forward: None,
-            vertical: Some(*value),
-        },
-        Event::WeaponVisibility { slot, visible } => {
-            AttackEvent::WeaponVisibility(vec![(Some(*slot), *visible)])
-        }
         Event::ActionWeaponVisibility { slot, visible } => {
             AttackEvent::ActionWeaponVisibility(vec![(Some(*slot), *visible)])
         }
-        Event::Trail { slot, duration } => AttackEvent::Trail {
-            slot: *slot,
-            duration: WeaponTrailDuration::Set(*duration),
-        },
         Event::Pose(_)
         | Event::Contact(_)
         | Event::Projectile { .. }
@@ -350,7 +365,7 @@ pub(super) fn movement_event<H, E, S, V, P, F, M>(
         | Event::Effect(_) => {
             anyhow::bail!("attack event requires actor resources")
         }
-    })
+    ))
 }
 
 #[cfg(test)]

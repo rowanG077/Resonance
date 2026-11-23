@@ -1,6 +1,15 @@
-use super::navigation::WalkMesh;
-use resonance_content::field::{CollisionQuery, SLIDING_SURFACE};
-use resonance_events::{ACTOR_CONTACT_HEIGHT, Actor, ActorContact, GameWorld};
+use super::{
+    FieldInput, SLIDING_SURFACE,
+    navigation::{PlayerFall, WalkMesh},
+};
+use resonance_content::field::CollisionQuery;
+use resonance_events::{
+    ACTOR_CONTACT_HEIGHT, Actor, ActorContact, ActorMotion, EventRuntime, GameWorld,
+};
+use std::{cell::Cell, collections::BTreeMap};
+
+type Point = [f32; 3];
+type Destination = (i32, Point, Option<f32>);
 
 const SLIDING_SPEED: f32 = 8.;
 
@@ -14,14 +23,33 @@ pub(super) fn rotate_stick([x, y]: [f32; 2], [right, forward]: [f32; 2]) -> [f32
     [y * right + x * forward, -x * right + y * forward]
 }
 
-pub(super) fn obstacles(world: &GameWorld) -> Vec<(i32, [f32; 3], f32)> {
+fn cylinder(actor: &Actor) -> bool {
+    actor.visible && actor.collidable && actor.contact == ActorContact::Cylinder
+}
+
+// Ordinary steps see each cylinder at its frame-start position until its
+// owner moves. Scripts see live bodies, including new and removed actors.
+#[derive(Default)]
+pub(super) struct Body {
+    start: Option<(Point, f32)>,
+    pub resolved: Option<Point>,
+}
+
+pub(super) fn snapshot(world: &GameWorld) -> BTreeMap<i32, Body> {
     world
         .actors
         .iter()
-        .filter(|(_, actor)| {
-            actor.visible && actor.collidable && actor.contact == ActorContact::Cylinder
+        .filter(|(_, actor)| cylinder(actor))
+        .map(|(&id, actor)| {
+            let start = Some((actor.position, actor.radius));
+            (
+                id,
+                Body {
+                    start,
+                    resolved: None,
+                },
+            )
         })
-        .map(|(&id, actor)| (id, actor.position, actor.radius))
         .collect()
 }
 
@@ -32,91 +60,90 @@ pub(super) fn grounded_step(actor: &Actor) -> bool {
         && !actor.anchored_to_player()
 }
 
-fn clips_bodies(actor: &Actor, controlled: bool, event_paused: bool) -> bool {
-    !controlled
+pub(super) fn resolve_motion(
+    base: &WalkMesh,
+    player_fall: &mut PlayerFall,
+    world: &mut GameWorld,
+    id: i32,
+    previous: Point,
+    bodies: Option<&BTreeMap<i32, Body>>,
+) {
+    let actor = &world.actors[&id];
+    let grounded = grounded_step(actor);
+    let carries = bodies.is_none()
+        && actor
+            .model_collision
+            .as_ref()
+            .is_some_and(|m| !m.floors.is_empty());
+    if !grounded && !carries {
+        return;
+    }
+    // Scripted steps construct their mesh from the live actors. Sample the
+    // support at the platform's previous transform before carrying its riders.
+    let live;
+    let walkmesh = if bodies.is_some() {
+        base
+    } else {
+        let moving = world.actors.get_mut(&id).unwrap();
+        let target = std::mem::replace(&mut moving.position, previous);
+        live = base.with_world_actors(world);
+        world.actors.get_mut(&id).unwrap().position = target;
+        &live
+    };
+    if !grounded {
+        walkmesh.carry_riders(world);
+        return;
+    }
+    let actor = &world.actors[&id];
+    let controlled = id == world.controlled_actor;
+    let scripted_control = !world.input_enabled;
+    let event_paused = world.mapped_input_disabled;
+    let grabbing = world.grabbed_block.is_some();
+    let mut target = actor.position;
+    // Enemy symbols follow navigable surfaces and model barriers. Only
+    // ordinary actors clip their steps against character cylinders.
+    if !controlled
         && actor.enemy.is_none()
         && !event_paused
         && actor.collidable
         && actor.contact == ActorContact::Cylinder
-}
-
-pub(super) fn resolve_script_motion(
-    walkmesh: &WalkMesh,
-    fall: &mut super::navigation::PlayerFall,
-    world: &mut GameWorld,
-    id: i32,
-    previous: [f32; 3],
-) {
-    let actor = &world.actors[&id];
-    let grounded = grounded_step(actor);
-    let carries = actor
-        .model_collision
-        .as_ref()
-        .is_some_and(|mesh| !mesh.floors.is_empty());
-    if !grounded && !carries {
-        return;
-    }
-    // Snapshot the support under a rider before applying the platform's step.
-    let moving = world.actors.get_mut(&id).unwrap();
-    let target = std::mem::replace(&mut moving.position, previous);
-    let mesh = walkmesh.with_world_actors(world);
-    world.actors.get_mut(&id).unwrap().position = target;
-    if grounded {
-        let bodies = if clips_bodies(
-            &world.actors[&id],
-            id == world.controlled_actor,
-            world.mapped_input_disabled,
-        ) {
-            obstacles(world)
-        } else {
-            Vec::new()
-        };
-        resolve_motion(&mesh, fall, world, id, previous, bodies.into_iter());
-    }
-    if carries {
-        mesh.carry_riders(world);
-    }
-}
-
-pub(super) fn resolve_motion(
-    walkmesh: &WalkMesh,
-    player_fall: &mut super::navigation::PlayerFall,
-    world: &mut GameWorld,
-    id: i32,
-    previous: [f32; 3],
-    obstacles: impl Iterator<Item = (i32, [f32; 3], f32)>,
-) {
-    let controlled_actor = world.controlled_actor;
-    let scripted_control = !world.input_enabled;
-    let event_paused = world.mapped_input_disabled;
-    let grabbing = world.grabbed_block.is_some();
-    let actor = world.actors.get_mut(&id).unwrap();
-    if grounded_step(actor) {
-        // Enemy symbols follow navigable surfaces and model barriers. Only
-        // ordinary actors clip their steps against character cylinders.
-        if clips_bodies(actor, id == controlled_actor, event_paused) {
-            for (other, position, radius) in obstacles {
-                if other == id || (actor.position[2] - position[2]).abs() > ACTOR_CONTACT_HEIGHT {
-                    continue;
+    {
+        let mut clip = |other, position: Point, radius| {
+            if other == id || (target[2] - position[2]).abs() > ACTOR_CONTACT_HEIGHT {
+                return;
+            }
+            let mut candidate = previous;
+            for axis in 0..2 {
+                let start = candidate;
+                candidate[axis] = target[axis];
+                if body_blocks_step(start, candidate, position, actor.radius + radius) {
+                    target[axis] = previous[axis];
+                    candidate[axis] = previous[axis];
                 }
-                let mut candidate = previous;
-                for axis in 0..2 {
-                    let start = candidate;
-                    candidate[axis] = actor.position[axis];
-                    if body_blocks_step(start, candidate, position, actor.radius + radius) {
-                        actor.position[axis] = previous[axis];
-                        candidate[axis] = previous[axis];
-                    }
+            }
+        };
+        if let Some(bodies) = bodies {
+            for (&other, body) in bodies {
+                if let Some((start, radius)) = body.start {
+                    clip(other, body.resolved.unwrap_or(start), radius);
+                }
+            }
+        } else {
+            for (&other, a) in &world.actors {
+                if cylinder(a) {
+                    clip(other, a.position, a.radius);
                 }
             }
         }
-        let position = if (id == controlled_actor && grabbing)
-            || (actor.enemy.is_none() && actor.has_authored_motion())
-        {
+    }
+    let actor = world.actors.get_mut(&id).unwrap();
+    actor.position = target;
+    let position =
+        if (controlled && grabbing) || (actor.enemy.is_none() && actor.has_authored_motion()) {
             // Grip and authored steps specify horizontal displacement. Projecting
             // along the ramp normal can make their XY target unreachable.
             walkmesh.resolve_motion(actor.position)
-        } else if id == controlled_actor && (!scripted_control || actor.motion.is_none()) {
+        } else if controlled && (!scripted_control || actor.motion.is_none()) {
             walkmesh
                 .resolve_player(previous, actor.position, player_fall, event_paused)
                 .or_else(|| {
@@ -129,32 +156,28 @@ pub(super) fn resolve_motion(
         } else {
             walkmesh.resolve_actor_motion(actor.position)
         };
-        if let Some(autonomy) = &mut actor.autonomy {
-            autonomy.resolve_floor(position.is_some());
+    if let Some(autonomy) = &mut actor.autonomy {
+        autonomy.resolve_floor(position.is_some());
+    }
+    actor.position = position.unwrap_or_else(|| {
+        if controlled && (scripted_control || event_paused) {
+            // Authored approaches can leave the floor at a doorway.
+            // Keep their horizontal motion and hold the last height.
+            [actor.position[0], actor.position[1], previous[2]]
+        } else {
+            actor.interrupt_motion();
+            previous
         }
-        actor.position = position.unwrap_or_else(|| {
-            if id == controlled_actor && (scripted_control || event_paused) {
-                // Authored approaches can leave the floor at a doorway.
-                // Keep their horizontal motion and hold the last height.
-                [actor.position[0], actor.position[1], previous[2]]
-            } else {
-                actor.interrupt_motion();
-                previous
-            }
-        });
+    });
+    if carries {
+        walkmesh.carry_riders(world);
     }
 }
 
 /// Allow a scripted NPC to separate from an overlapping body.
-pub(super) fn body_blocks_step(
-    start: [f32; 3],
-    end: [f32; 3],
-    obstacle: [f32; 3],
-    radius: f32,
-) -> bool {
+pub(super) fn body_blocks_step(start: Point, end: Point, obstacle: Point, radius: f32) -> bool {
     let offset = [start[0] - obstacle[0], start[1] - obstacle[1]];
-    let distance_squared =
-        |p: [f32; 3]| (p[0] - obstacle[0]).powi(2) + (p[1] - obstacle[1]).powi(2);
+    let distance_squared = |p: Point| (p[0] - obstacle[0]).powi(2) + (p[1] - obstacle[1]).powi(2);
     distance_squared(end) < radius * radius
         && (distance_squared(start) >= radius * radius
             || (end[0] - start[0]) * offset[0] + (end[1] - start[1]) * offset[1] < 0.)
@@ -167,6 +190,7 @@ pub(super) struct PlayerMovement {
     position: [f32; 2],
     velocity: [f32; 2],
     blocked_updates: u8,
+    pub(super) conversation_facing: Option<(i32, f32, f32)>,
 }
 
 impl PlayerMovement {
@@ -183,12 +207,93 @@ impl PlayerMovement {
         actor.ground_attributes & SLIDING_SURFACE != 0 && self.velocity(actor) != [0.; 2]
     }
 
+    /// Advance the input pose before actors move. The resolver applies the
+    /// accepted destination when the controlled actor gets its turn.
+    pub(super) fn prepare(
+        &mut self,
+        events: &mut EventRuntime,
+        walkmesh: &WalkMesh,
+        input: Option<FieldInput>,
+        falling: bool,
+        interaction_target: Option<i32>,
+        attempted_contact: &Cell<Option<i32>>,
+    ) -> anyhow::Result<Option<Destination>> {
+        let world = &events.world;
+        let id = world.controlled_actor;
+        let Some(actor) = super::player(world) else {
+            return Ok(None);
+        };
+        // Any live, non-walking update interrupts pressure on a body.
+        if (input.is_none() || falling) && actor.collidable && !world.mapped_input_disabled {
+            self.blocked_updates = 0;
+        }
+        let Some(input) = input else { return Ok(None) };
+        let start = actor.position;
+        let sliding = !falling
+            && walkmesh
+                .ground_surface(start)
+                .is_some_and(|surface| surface.attributes & SLIDING_SURFACE != 0);
+        let (delta, pace) = self.requested_step(world, actor, input, sliding);
+        let (target, contact) = if falling {
+            (start, None)
+        } else {
+            self.step(walkmesh, world, actor, delta)
+        };
+        attempted_contact.set(contact);
+        self.instance = Some(actor.instance);
+        self.position = [target[0], target[1]];
+        self.velocity = [target[0] - start[0], target[1] - start[1]];
+        let heading = (delta != [0.; 2]).then(|| super::movement_heading(delta));
+        let actor = events.world.actors.get_mut(&id).unwrap();
+        actor.set_movement_speed(pace);
+        // Facing and locomotion follow input, even when a wall blocks
+        // part of the step. Apply collision after advancing that intent;
+        // a short wall slide is not a completed scripted move.
+        let walking = !sliding && heading.is_some();
+        actor.set_input_motion(walking.then(|| ActorMotion {
+            target: [start[0] + delta[0], start[1] + delta[1], start[2]],
+            speed: pace,
+        }));
+        if walking {
+            events.step_field_movement()?;
+        }
+        if let Some(target) = interaction_target
+            && events.interact(target)?
+        {
+            // Ordinary field conversations turn the selected person
+            // toward Lloyd while leaving the player's facing alone.
+            let other = events.world.actors.get_mut(&target).unwrap();
+            if let Some(autonomy) = &mut other.autonomy {
+                autonomy.begin_conversation();
+            }
+            let previous_heading = other.target_heading;
+            other.target_heading = (start[0] - other.position[0])
+                .atan2(other.position[1] - start[1])
+                .to_degrees()
+                .rem_euclid(360.)
+                .trunc();
+            self.conversation_facing = Some((target, previous_heading, other.target_heading));
+        }
+        Ok(Some((id, target, heading)))
+    }
+    pub(super) fn restore_conversation(&mut self, world: &mut GameWorld) {
+        if world.input_enabled
+            && let Some((id, heading, automatic_heading)) = self.conversation_facing.take()
+            && let Some(actor) = world.actors.get_mut(&id)
+            && actor.target_heading == automatic_heading
+        {
+            // A script may select its own return heading.
+            // Restore the previous target only if the script left ours alone.
+            actor.target_heading = heading;
+        }
+    }
+
     /// Camera-relative movement before collision, together with the walking pace.
-    pub(super) fn requested_step(
+    fn requested_step(
         &self,
         world: &GameWorld,
         actor: &Actor,
-        input: super::FieldInput,
+        input: FieldInput,
         sliding: bool,
     ) -> ([f32; 2], f32) {
         let mut stick = input
@@ -234,17 +339,13 @@ impl PlayerMovement {
         (delta, 0.)
     }
 
-    pub(super) fn clear_contact_delay(&mut self) {
-        self.blocked_updates = 0;
-    }
-
-    pub(super) fn step(
+    fn step(
         &mut self,
         mesh: &WalkMesh,
         world: &GameWorld,
         player: &Actor,
         requested: [f32; 2],
-    ) -> ([f32; 3], Option<i32>) {
+    ) -> (Point, Option<i32>) {
         const SQUEEZE_DELAY: u8 = 60;
         const MODEL_PROBE_HEIGHT: f32 = 45.;
         let start = player.position;
@@ -270,9 +371,7 @@ impl PlayerMovement {
                 .filter(|&(&id, other)| {
                     let radius = player.radius + other.radius;
                     id != world.controlled_actor
-                        && other.visible
-                        && other.collidable
-                        && other.contact == ActorContact::Cylinder
+                        && cylinder(other)
                         && (start[2] - other.position[2]).abs() <= ACTOR_CONTACT_HEIGHT
                         && (start[0] - other.position[0]).abs() <= radius + requested[0].abs()
                         && (start[1] - other.position[1]).abs() <= radius + requested[1].abs()
@@ -322,21 +421,10 @@ impl PlayerMovement {
         }
         (terrain_step(motion), contact)
     }
-
-    pub(super) fn record(&mut self, actor: &Actor, target: [f32; 3]) {
-        self.instance = Some(actor.instance);
-        self.position = [target[0], target[1]];
-        self.velocity = [target[0] - actor.position[0], target[1] - actor.position[1]];
-    }
 }
 
 /// Clip X first, then test Y from the accepted X position.
-fn clip_cylinder(
-    start: [f32; 3],
-    mut delta: [f32; 2],
-    other: [f32; 3],
-    radius: f32,
-) -> ([f32; 2], bool) {
+fn clip_cylinder(start: Point, mut delta: [f32; 2], other: Point, radius: f32) -> ([f32; 2], bool) {
     let inside = |x: f32, y: f32| (x - other[0]).hypot(y - other[1]) < radius;
     let hit_x = inside(start[0] + delta[0], start[1]);
     if hit_x {

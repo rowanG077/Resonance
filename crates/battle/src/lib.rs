@@ -1,6 +1,40 @@
 /// Maximum active party size.
 pub const PARTY_CAPACITY: usize = 4;
 
+// Keep battle entry values with the fields they initialize. Required inputs
+// are constructor parameters, never placeholders in an invalid Default battle.
+// The constructor block binds any values shared by several field expressions.
+macro_rules! state_record {
+    (
+        $(#[$attr:meta])* $vis:vis struct $name:ident {
+            $(#[$doc:meta])* $ctor_vis:vis fn $ctor:ident($($params:tt)*) -> $out:ident $(<$ty:ty>)? {
+                $($setup:tt)*
+            }
+            $(
+                $(#[doc = $note:literal])* $(#[cfg($cfg:meta)])?
+                $fv:vis $field:ident: $ft:ty $(= $value:expr)?,
+            )*
+        }
+    ) => {
+        $(#[$attr])* $vis struct $name {
+            $($(#[doc = $note])* $(#[cfg($cfg)])? $fv $field: $ft,)*
+        }
+        impl $name {
+            $(#[$doc])* $ctor_vis fn $ctor($($params)*) -> $out $(<$ty>)? {
+                $($setup)*
+                let state = Self {
+                    $($(#[cfg($cfg)])? $field: state_record!(@value $($value)?),)*
+                };
+                state_record!(@return $out state)
+            }
+        }
+    };
+    (@value) => { Default::default() };
+    (@value $value:expr) => { $value };
+    (@return Result $state:ident) => { Ok($state) };
+    (@return Self $state:ident) => { $state };
+}
+
 mod action_scene;
 mod finisher;
 pub use finisher::{MartialFinisher, MartialTrigger};

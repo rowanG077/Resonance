@@ -6,13 +6,15 @@ use super::{
         victory_selection::{self, ColetteState, VictoryGroupId},
     },
     party::Character,
-    rewards::{EnemyReward, HappinessAward, MaximumVital, RewardModifiers, Rewards},
+    rewards,
+    rewards::{EnemyReward, MaximumVital, RewardModifiers, Rewards},
+    victory,
     victory::Performance,
 };
 use anyhow::{Context, Result, ensure};
 use resonance_battle::{
-    ActorAvailability, ActorId, Battle, BattleOutcome, BattlePhase, BattleResult, Control, Cue,
-    Sound, TechniqueId,
+    Actor, ActorAvailability, ActorId, Battle, BattleOutcome, BattlePhase, BattleResult, Control,
+    Cue, Sound, TechniqueId,
     conditions::{ConditionSet, POISON},
 };
 use resonance_content::{
@@ -27,7 +29,10 @@ use resonance_content::{
     session::SessionData,
     titles::Key as TitleKey,
 };
-use resonance_events::{battle::HuntingSymbol, party::Party};
+use resonance_events::{
+    battle::HuntingSymbol,
+    party::{Member, Party},
+};
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::Arc,
@@ -128,75 +133,36 @@ pub struct Setup {
     pub victory_story_flags: [bool; 2],
     pub groups: Vec<PreparedGroup>,
     pub performances: Vec<Performance>,
-    pub postures: Vec<super::victory::PostureBinding>,
+    pub postures: Vec<victory::PostureBinding>,
     /// Ordinary character voice cues resolved before activation.
     pub victory_voices: BTreeMap<CharacterKey, Vec<[Option<Sound>; 2]>>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ResultNotice {
-    Level {
-        character: CharacterKey,
-        level: u8,
-    },
-    TpRecovery {
-        character: CharacterKey,
-        amount: u16,
-    },
-    MaximumVital {
-        character: CharacterKey,
-        vital: MaximumVital,
-        amount: u16,
-    },
-    /// EX33 active-recipient result notices. These remain separate from
-    /// ordinary growth and technique notices to retain their display order.
-    HappinessExperience {
-        character: CharacterKey,
-        amount: u32,
-    },
-    HappinessGald {
-        character: CharacterKey,
-        amount: u32,
-    },
-    Technique {
-        character: CharacterKey,
-        name: String,
-        technique: ArteKey,
-    },
-    CompoundEx {
-        character: CharacterKey,
-    },
-    Title {
-        character: CharacterKey,
-        title: TitleKey,
-    },
-    Cooking {
-        character: CharacterKey,
-        recipe: RecipeKey,
-        success: bool,
-    },
+// All notices identify their recipient in the battle checkpoint. Display
+// names are presentation data and may change independently of the character.
+macro_rules! result_notices {
+    ($($(#[$attr:meta])* $kind:ident { $($fields:tt)* }),+ $(,)?) => {
+        #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+        #[serde(tag = "kind", rename_all = "snake_case")]
+        pub enum ResultNotice {
+            $($(#[$attr])* $kind { character: CharacterKey, $($fields)* },)+
+        }
+    };
 }
 
-/// Translate reward bonuses into result notices.
-fn happiness_notices(
-    awards: impl IntoIterator<Item = HappinessAward>,
-) -> impl Iterator<Item = ResultNotice> {
-    awards
-        .into_iter()
-        .flat_map(|award| {
-            [
-                (award.experience != 0).then_some(ResultNotice::HappinessExperience {
-                    character: award.character.clone(),
-                    amount: award.experience,
-                }),
-                (award.gald != 0).then_some(ResultNotice::HappinessGald {
-                    character: award.character,
-                    amount: award.gald,
-                }),
-            ]
-        })
-        .flatten()
+result_notices! {
+    Level { level: u8 },
+    TpRecovery { amount: u16 },
+    MaximumVital { vital: MaximumVital, amount: u16 },
+    /// EX33 active-recipient notices keep their order after ordinary growth.
+    HappinessExperience { amount: u32 },
+    HappinessGald { amount: u32 },
+    Technique { #[serde(skip)] name: String, technique: ArteKey },
+    CompoundEx {},
+    Title { title: TitleKey },
+    Cooking { recipe: RecipeKey, success: bool },
 }
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CookPrompt {
     pub character: CharacterKey,
@@ -263,7 +229,7 @@ pub struct Candidate {
     catalogue: Arc<Catalogue>,
     new_ex_skills: BTreeSet<CharacterKey>,
     selection: Option<Selection>,
-    performance: Option<super::victory::Playing>,
+    performance: Option<victory::Playing>,
     results: Option<Results>,
     accepted: bool,
     recorded_escape: bool,
@@ -344,14 +310,62 @@ impl Completed {
     }
 }
 
+impl Setup {
+    fn actor(&self, character: &CharacterKey) -> Option<ActorId> {
+        self.actors
+            .iter()
+            .find_map(|(id, key)| (key == character).then_some(*id))
+    }
+
+    fn character(&self, actor: ActorId) -> Option<&CharacterKey> {
+        self.actors
+            .iter()
+            .find_map(|(id, key)| (*id == actor).then_some(key))
+    }
+
+    fn present<'a>(
+        &'a self,
+        battle: &'a Battle,
+    ) -> impl Iterator<Item = &'a (ActorId, CharacterKey)> {
+        self.actors
+            .iter()
+            .filter(|(id, _)| battle.actors()[id.index()].availability != ActorAvailability::Absent)
+    }
+
+    fn enemy(&self, target: ActorId) -> Option<&PreparedEnemy> {
+        self.enemies.iter().find(|enemy| enemy.actor == target)
+    }
+
+    fn performance(&self, owner: &CharacterKey, pose: u8) -> Option<&Performance> {
+        self.performances
+            .iter()
+            .find(|row| row.character == *owner && row.selector == pose)
+    }
+
+    fn group(&self, id: VictoryGroupId) -> Option<&PreparedGroup> {
+        self.groups.iter().find(|row| row.id == id)
+    }
+}
+
+fn member_mut<'a>(party: &'a mut Party, key: &CharacterKey) -> Result<&'a mut Member> {
+    let index = party.member_index(key).map_err(anyhow::Error::msg)?;
+    Ok(&mut party.members[index])
+}
+
 impl Candidate {
     fn native_role(&self, owner: &CharacterKey) -> Result<Option<Character>> {
-        Ok(self
-            .session
-            .catalogue::<CharacterEntry>()?
-            .get(owner)?
-            .native_role)
+        let catalogue = self.session.catalogue::<CharacterEntry>()?;
+        Ok(catalogue.get(owner)?.native_role)
     }
+
+    fn victory_role(&self, key: &CharacterKey) -> Result<Option<Character>> {
+        Ok(self.native_role(key)?.filter(|_| {
+            self.party
+                .member(key)
+                .is_some_and(|m| m.battle_form().is_none())
+        }))
+    }
+
     fn technique_id(session: &SessionData, key: &ArteKey) -> Result<TechniqueId> {
         Ok(TechniqueId(u16::try_from(
             session.catalogue::<ArteEntry>()?.resolve(key)?,
@@ -367,16 +381,7 @@ impl Candidate {
     }
 
     pub(in crate::battle) fn refresh_menu_roster(&mut self, battle: &Battle) {
-        self.menu_actors = self
-            .setup
-            .actors
-            .iter()
-            .filter(|&(id, _)| {
-                battle.actors()[id.index()].availability
-                    != resonance_battle::ActorAvailability::Absent
-            })
-            .cloned()
-            .collect();
+        self.menu_actors = self.setup.present(battle).cloned().collect();
     }
 
     /// The editor can preview a pending loadout before it reaches the battle.
@@ -401,11 +406,9 @@ impl Candidate {
             "battle menu has no present party"
         );
         let mut party = self.party.clone();
-        party.formation.retain(|character| {
-            !self.setup.actors.iter().any(|&(actor, ref member)| {
-                member == character
-                    && battle.actors()[actor.index()].availability
-                        == resonance_battle::ActorAvailability::Absent
+        party.formation.retain(|key| {
+            self.setup.actor(key).is_none_or(|id| {
+                battle.actors()[id.index()].availability != ActorAvailability::Absent
             })
         });
         for (slot, original) in self.menu_slots() {
@@ -461,50 +464,6 @@ impl Candidate {
         }
     }
 
-    fn equipment_replacement(
-        &self,
-        battle: &Battle,
-        party: &Party,
-        actor_id: ActorId,
-        character: &CharacterKey,
-    ) -> Result<resonance_battle::EquipmentReplacement> {
-        let member = party.member_index(character).map_err(anyhow::Error::msg)?;
-        let live = battle
-            .actors()
-            .get(actor_id.index())
-            .context("equipment actor is absent")?;
-        let loadout = self
-            .setup
-            .menu_stats(party, battle.ledger())
-            .battle_loadout(
-                &self.session,
-                &self.menus,
-                &party.members[member],
-                &party.formation,
-            )?;
-        let (attributes, conditions) =
-            loadout.equipment_attributes(&party.members[member], &live.conditions, false)?;
-        let current = &party.members[member].equipment;
-        let previous = &self.party.members[member].equipment;
-        let equipment = if party.members[member].battle_form().is_none()
-            && (previous[0] != current[0] || previous[5] != current[5])
-        {
-            let handle = |key: &ItemKey| self.menus.item_ui_handle(key);
-            Some([
-                current[0].as_ref().map(handle).transpose()?,
-                current[5].as_ref().map(handle).transpose()?,
-            ])
-        } else {
-            None
-        };
-        Ok(resonance_battle::EquipmentReplacement {
-            actor: actor_id,
-            attributes,
-            conditions,
-            equipment,
-        })
-    }
-
     fn finish_equipment(&mut self, battle: &mut Battle) -> Result<()> {
         let next = self
             .menu_party
@@ -518,35 +477,58 @@ impl Candidate {
 
     fn commit_equipment(&mut self, battle: &mut Battle, mut next: Party) -> Result<()> {
         self.restore_menu_roster(&mut next);
-        let magic_mist = super::escape::magic_mist(
-            &next,
-            &self.menus,
-            self.setup
-                .actors
-                .iter()
-                .map(|(_, character)| character.clone()),
-        )?;
+        let roster = &self.setup.actors;
+        let keys = roster.iter().map(|(_, key)| key.clone());
+        let magic_mist = super::escape::magic_mist(&next, &self.menus, keys)?;
         let library = self
             .session
             .namespace
             .as_ref()
             .context("missing resource namespace")?;
-        let mut replacements = Vec::with_capacity(self.setup.actors.len());
+        let stats = self.setup.menu_stats(&next, battle.ledger());
+        let mut replacements = Vec::with_capacity(roster.len());
         let mut weapon_changes = Vec::new();
-        for &(actor, ref character) in &self.setup.actors {
-            replacements.push(self.equipment_replacement(battle, &next, actor, character)?);
-            let member = self
-                .party
-                .member_index(character)
-                .map_err(anyhow::Error::msg)?;
-            if self.party.members[member].equipment[EquipmentSlot::Weapon.index()]
-                != next.members[member].equipment[EquipmentSlot::Weapon.index()]
+        let mut used_blade = false;
+        for &(actor, ref key) in roster {
+            let index = next.member_index(key).map_err(anyhow::Error::msg)?;
+            let member = &next.members[index];
+            let live = battle
+                .actors()
+                .get(actor.index())
+                .context("equipment actor is absent")?;
+            let loadout =
+                stats.battle_loadout(&self.session, &self.menus, member, &next.formation)?;
+            let (attributes, conditions) =
+                loadout.equipment_attributes(member, &live.conditions, false)?;
+            let current = &member.equipment;
+            let previous = &self.party.members[index].equipment;
+            let weapon = EquipmentSlot::Weapon.index();
+            let weapon_changed = previous[weapon] != current[weapon];
+            let equipment = if member.battle_form().is_none()
+                && (weapon_changed || previous[5] != current[5])
             {
-                next.battles.lloyd_non_wooden_blade_used |=
-                    next.members[member].lloyd_uses_non_wooden_blade(library)?;
+                let handle = |slot: usize| {
+                    current[slot]
+                        .as_ref()
+                        .map(|key| self.menus.item_ui_handle(key))
+                        .transpose()
+                };
+                Some([handle(0)?, handle(5)?])
+            } else {
+                None
+            };
+            replacements.push(resonance_battle::EquipmentReplacement {
+                actor,
+                attributes,
+                conditions,
+                equipment,
+            });
+            if weapon_changed {
+                used_blade |= member.lloyd_uses_non_wooden_blade(library)?;
                 weapon_changes.push(actor);
             }
         }
+        next.battles.lloyd_non_wooden_blade_used |= used_blade;
         battle.replace_equipment_batch(replacements)?;
         for actor in weapon_changes {
             battle.record_weapon_change(actor);
@@ -556,12 +538,9 @@ impl Candidate {
         Ok(())
     }
 
-    fn item_character(&self, actor: ActorId) -> Result<CharacterKey> {
+    fn item_character(&self, actor: ActorId) -> Result<&CharacterKey> {
         self.setup
-            .actors
-            .iter()
-            .find(|&&(id, _)| id == actor)
-            .map(|(_, character)| character.clone())
+            .character(actor)
             .context("item actor has no prepared character")
     }
 
@@ -593,105 +572,85 @@ impl Candidate {
     /// All external assets are prepared before this activation transaction.
     pub fn new(
         setup: Setup,
-        actors: &[resonance_battle::Actor],
+        actors: &[Actor],
         mut party: Party,
         gameplay_random: resonance_events::GameplayRandom,
         session: Arc<SessionData>,
         menus: Arc<MenuData>,
         catalogue: Arc<Catalogue>,
     ) -> Result<Self> {
+        let roster = &setup.actors;
+        let capacity = 1..=resonance_battle::PARTY_CAPACITY;
         ensure!(
-            (1..=resonance_battle::PARTY_CAPACITY).contains(&setup.actors.len())
+            capacity.contains(&roster.len())
                 && setup.formation_count > 0
                 && !setup.enemies.is_empty()
                 && (-8..=8).contains(&setup.level_difference)
                 && setup.enemies.iter().all(|enemy| enemy.level != 0),
             "invalid result roster"
         );
+        let keys = roster.iter().map(|(_, key)| key);
         ensure!(
-            party
-                .formation
-                .iter()
-                .take(4)
-                .eq(setup.actors.iter().map(|(_, key)| key)),
+            party.formation.iter().take(4).eq(keys),
             "result party differs from active roster"
         );
-        for (slot, enemy) in setup.enemies.iter().enumerate() {
-            ensure!(
-                !setup.actors.iter().any(|(id, _)| *id == enemy.actor)
-                    && !setup.enemies[..slot]
-                        .iter()
-                        .any(|other| other.actor == enemy.actor),
-                "invalid battle monster identity"
-            );
+        let mut ids: BTreeSet<_> = roster.iter().map(|(id, _)| *id).collect();
+        for enemy in &setup.enemies {
+            ensure!(ids.insert(enemy.actor), "invalid battle monster identity");
         }
         party.validate(&session)?;
+        let monsters = session.catalogue::<resonance_content::monster::Monster>()?;
         for enemy in &setup.enemies {
-            session
-                .catalogue::<resonance_content::monster::Monster>()?
-                .get(&enemy.reward.monster)?;
+            monsters.get(&enemy.reward.monster)?;
         }
-        let mut activation = Vec::with_capacity(setup.actors.len());
-        for (slot, &(actor, ref character)) in setup.actors.iter().enumerate() {
+        let mut activation = Vec::with_capacity(roster.len());
+        let mut prepared = BTreeSet::new();
+        let mut owners = BTreeSet::new();
+        for &(id, ref key) in roster {
             ensure!(
-                !setup.actors[..slot]
-                    .iter()
-                    .any(|&(other, ref id)| other == actor || id == character),
+                prepared.insert(id) && owners.insert(key),
                 "victory character is not prepared"
             );
-            let prepared = actors
-                .get(actor.index())
+            let actor = actors
+                .get(id.index())
                 .context("missing prepared result actor")?;
             ensure!(
-                prepared.side == resonance_battle::Side::Party,
+                actor.side == resonance_battle::Side::Party,
                 "result actor is not a party member"
             );
-            activation.push((
-                character.clone(),
-                prepared.equipment.contact.technique_balance,
-            ));
+            activation.push((key.clone(), actor.equipment.contact.technique_balance));
         }
-        let mut group_ids = std::collections::BTreeSet::new();
+        let mut group_ids = BTreeSet::new();
         for group in &setup.groups {
+            let party = &group.participants;
+            let mut members = BTreeSet::new();
             ensure!(
                 (1..64).contains(&group.id.0)
                     && group_ids.insert(group.id)
-                    && (1..=resonance_battle::PARTY_CAPACITY).contains(&group.participants.len())
-                    && group.participants.contains(&group.leader)
-                    && group
-                        .participants
+                    && capacity.contains(&party.len())
+                    && party.contains(&group.leader)
+                    && party
                         .iter()
-                        .enumerate()
-                        .all(|(index, character)| {
-                            setup.actors.iter().any(|(_, id)| id == character)
-                                && !group.participants[..index].contains(character)
-                        }),
+                        .all(|key| owners.contains(key) && members.insert(key)),
                 "invalid prepared victory group"
             );
         }
-        // Live conditions were prepared from these requests before activation.
-        // Clear only participating members, using character identity rather than slot count.
-        for (_, character) in &setup.actors {
-            let index = party.member_index(character).map_err(anyhow::Error::msg)?;
-            let member = &mut party.members[index];
-            member.queued_buffs.clear();
-        }
-        party.begin_battle(
-            &activation,
-            session
-                .namespace
-                .as_ref()
-                .context("missing resource namespace")?,
-        )?;
+        let library = session
+            .namespace
+            .as_ref()
+            .context("missing resource namespace")?;
+        party.begin_battle(&activation, library)?;
         party.battles.previous_formation = Some(setup.formation.clone());
         party.battles.species_history = setup.species_history;
-        // Discover active compound skills at battle entry and retain their result notices.
+        // Only participating members consumed their queued buffs during preparation.
+        // Discover their compound skills at entry and retain the result notices.
         let mut new_ex_skills = BTreeSet::new();
-        for (_, character) in &setup.actors {
-            let index = party.member_index(character).map_err(anyhow::Error::msg)?;
-            let member = &mut party.members[index];
-            if member.discover_compounds(&menus.ex_skills) {
-                new_ex_skills.insert(character.clone());
+        for member in &mut party.members {
+            if owners.contains(&member.character) {
+                member.queued_buffs.clear();
+                if member.discover_compounds(&menus.ex_skills) {
+                    new_ex_skills.insert(member.character.clone());
+                }
             }
         }
         let menu_actors = setup.actors.clone();
@@ -733,27 +692,20 @@ impl Candidate {
         self.selection.as_ref()
     }
     fn leader(&self, battle: &Battle) -> Result<(ActorId, CharacterKey)> {
-        battle
-            .ledger()
-            .last_party_killer
-            .and_then(|killer| {
-                self.setup
-                    .actors
-                    .iter()
-                    .find(|&&(actor, _)| {
-                        actor == killer && battle.actors()[actor.index()].available()
-                    })
-                    .cloned()
-            })
-            .or_else(|| {
-                self.setup
-                    .actors
-                    .iter()
-                    .find(|&&(actor, _)| battle.actors()[actor.index()].available())
-                    .cloned()
-            })
+        let killer = battle.ledger().last_party_killer;
+        let mut available = self
+            .setup
+            .actors
+            .iter()
+            .filter(|(id, _)| battle.actors()[id.index()].available());
+        available
+            .clone()
+            .find(|(id, _)| Some(*id) == killer)
+            .or_else(|| available.next())
+            .cloned()
             .context("victory has no available leader")
     }
+
     fn conditions(&self, battle: &Battle) -> Vec<ConditionSet> {
         self.setup
             .actors
@@ -778,23 +730,13 @@ impl Candidate {
                 .actors()
                 .get(id.index())
                 .context("missing result actor")?;
-            let index = party.member_index(character).map_err(anyhow::Error::msg)?;
-            let member = party
-                .members
-                .get_mut(index)
-                .context("missing result character")?;
+            let member = member_mut(&mut party, character)?;
             member.hp = u16::try_from(actor.hp).context("invalid persistent HP")?;
             member.tp = actor.tp;
             member.overlimit = actor.overlimit.saved_percent();
             member.ailments = super::conditions::export_ailments(actor.conditions.base());
-            for capability in actor
-                .equipment
-                .recovery
-                .lethal
-                .equipment
-                .into_iter()
-                .flatten()
-            {
+            let rescues = actor.equipment.recovery.lethal.equipment;
+            for capability in rescues.into_iter().flatten() {
                 if let resonance_battle::RescueEquipment::Consumed(slot) = capability {
                     *member
                         .equipment
@@ -804,11 +746,12 @@ impl Candidate {
             }
         }
         party.unison_gauge = battle.saved_unison_gauge();
+        let ledger = battle.ledger();
         for enemy in &self.setup.enemies {
-            let weakness = battle.ledger().discovered_weaknesses.contains(enemy.actor);
-            let resistance = battle.ledger().discovered_resistances.contains(enemy.actor);
-            let scanned = battle.ledger().discovered_scans.contains(enemy.actor);
-            let location = battle.ledger().discovered_locations.contains(enemy.actor);
+            let weakness = ledger.discovered_weaknesses.contains(enemy.actor);
+            let resistance = ledger.discovered_resistances.contains(enemy.actor);
+            let scanned = ledger.discovered_scans.contains(enemy.actor);
+            let location = ledger.discovered_locations.contains(enemy.actor);
             if weakness || resistance || scanned || location {
                 let knowledge = party
                     .monsters
@@ -829,76 +772,69 @@ impl Candidate {
                 && battle.phase() == BattlePhase::Results,
             "repeated or unselected victory rewards"
         );
-        let maximum_combo = battle.ledger().maximum_combo;
+        let setup = &self.setup;
+        let ledger = battle.ledger();
+        let maximum_combo = ledger.maximum_combo;
         let party = self.snapshot_party(battle)?;
-        let enemies: Vec<_> = self
-            .setup
+        let enemies: Vec<_> = setup
             .enemies
             .iter()
-            .filter(|enemy| battle.ledger().reward_eligible(enemy.actor))
+            .filter(|e| ledger.reward_eligible(e.actor))
             .map(|enemy| enemy.reward.clone())
             .collect();
-        let super::rewards::Awarded {
+        let input = rewards::RewardInput {
+            enemies: &enemies,
+            formation_count: setup.formation_count,
+            formation_drops: &setup.formation_drops,
+            maximum_combo,
+            technical_smash_bonus: ledger.technical_smash_bonus,
+            level_difference: setup.level_difference,
+            modifiers: self.reward_modifiers(battle)?,
+        };
+        let rewards::Awarded {
             mut party,
             random,
             rewards,
             advancement,
-            maximum_vitals,
-            happiness,
-        } = super::rewards::award(
+            notices: bonuses,
+        } = rewards::award(
             party,
             &self.session,
             &self.catalogue,
             &self.menus.titles,
-            super::rewards::RewardInput {
-                enemies: &enemies,
-                formation_count: self.setup.formation_count,
-                formation_drops: &self.setup.formation_drops,
-                maximum_combo,
-                technical_smash_bonus: battle.ledger().technical_smash_bonus,
-                level_difference: self.setup.level_difference,
-                modifiers: self.reward_modifiers(battle)?,
-            },
+            input,
             self.gameplay_random,
         )?;
         let mut notices = Vec::new();
-        let vitals = self
-            .setup
-            .actors
-            .iter()
-            .map(|&(id, ref character)| {
-                let index = party.member_index(character).map_err(anyhow::Error::msg)?;
-                let member = &mut party.members[index];
-                let loadout = super::party::loadout(&self.menus, member, &self.session)?;
-                let max_hp = u16::try_from(loadout.attributes.max_hp)?;
-                let max_tp = loadout.attributes.max_tp;
-                ensure!(
-                    max_hp > 0 && member.hp <= max_hp && member.tp <= max_tp,
-                    "invalid rewarded actor vitals"
-                );
-                if let Some(tp) = super::rewards::recover_tp_for_actor(
-                    member.tp,
-                    max_tp,
-                    if loadout.spirit_healer { 5 } else { 0 },
-                    battle.actors()[id.index()].availability,
-                    i32::from(member.hp),
-                ) {
-                    let amount = tp - member.tp;
-                    if amount != 0 {
-                        notices.push(ResultNotice::TpRecovery {
-                            character: character.clone(),
-                            amount,
-                        });
-                    }
-                    member.tp = tp;
-                }
-                Ok((id, member.hp, max_hp, member.tp, max_tp))
-            })
-            .collect::<Result<Vec<_>>>()?;
+        let mut vitals = Vec::with_capacity(setup.actors.len());
+        for &(id, ref character) in &setup.actors {
+            let member = member_mut(&mut party, character)?;
+            let loadout = super::party::loadout(&self.menus, member, &self.session)?;
+            let max_hp = u16::try_from(loadout.attributes.max_hp)?;
+            let max_tp = loadout.attributes.max_tp;
+            ensure!(
+                max_hp > 0 && member.hp <= max_hp && member.tp <= max_tp,
+                "invalid rewarded actor vitals"
+            );
+            let healer = if loadout.spirit_healer { 5 } else { 0 };
+            let availability = battle.actors()[id.index()].availability;
+            let hp = i32::from(member.hp);
+            if let Some(tp) =
+                rewards::recover_tp_for_actor(member.tp, max_tp, healer, availability, hp)
+                && tp != member.tp
+            {
+                notices.push(ResultNotice::TpRecovery {
+                    character: character.clone(),
+                    amount: tp - member.tp,
+                });
+                member.tp = tp;
+            }
+            vitals.push((id, hp, i32::from(max_hp), member.tp, max_tp));
+        }
         let conditions = self.conditions(battle);
-        let grades: Vec<_> = self.setup.enemies.iter().map(|enemy| enemy.grade).collect();
-        let grade = battle.finalize_grade(&conditions, &grades, self.setup.level_difference)?;
-        let multiplier = super::rewards::combined_multiplier_halves(self.setup.formation_count)?;
+        let grades: Vec<_> = setup.enemies.iter().map(|enemy| enemy.grade).collect();
+        let grade = battle.finalize_grade(&conditions, &grades, setup.level_difference)?;
+        let multiplier = rewards::combined_multiplier_halves(setup.formation_count)?;
         let grade = i32::try_from(i64::from(grade) * i64::from(multiplier) / 2)
             .context("combined Grade reward overflow")?;
         let grade = if party
@@ -911,23 +847,14 @@ impl Candidate {
             grade
         };
         battle.normalize_result_overlimit()?;
-        for &(id, ref character) in &self.setup.actors {
-            let index = party.member_index(character).map_err(anyhow::Error::msg)?;
-            party.members[index].overlimit = battle.actors()[id.index()].overlimit.saved_percent();
+        for &(id, ref key) in &setup.actors {
+            member_mut(&mut party, key)?.overlimit =
+                battle.actors()[id.index()].overlimit.saved_percent();
         }
         for (id, hp, maximum_hp, tp, maximum_tp) in vitals {
-            battle.set_actor_vitals(id, i32::from(hp), i32::from(maximum_hp), tp, maximum_tp)?;
+            battle.set_actor_vitals(id, hp, maximum_hp, tp, maximum_tp)?;
         }
-        notices.extend(
-            maximum_vitals
-                .into_iter()
-                .map(|award| ResultNotice::MaximumVital {
-                    character: award.character,
-                    vital: award.vital,
-                    amount: award.amount,
-                })
-                .chain(happiness_notices(happiness)),
-        );
+        notices.extend(bonuses);
         let font = self.dialogue_font();
         let names = party
             .members
@@ -965,33 +892,26 @@ impl Candidate {
             party.battles.hard_victories =
                 party.battles.hard_victories.saturating_add(1).min(9_999);
         }
-        let presea_leads = self
-            .setup
-            .actors
-            .first()
-            .map(|(id, character)| -> Result<bool> {
-                Ok(self.native_role(character)? == Some(Character::Presea)
-                    && (matches!(self.setup.hunting_symbol, Some(HuntingSymbol::Group(_)))
-                        || battle.actors()[id.index()].control != Control::Auto))
-            })
-            .transpose()?
-            .unwrap_or(false);
+        let (id, leader) = &setup.actors[0];
+        let presea_leads = self.native_role(leader)? == Some(Character::Presea)
+            && (matches!(setup.hunting_symbol, Some(HuntingSymbol::Group(_)))
+                || battle.actors()[id.index()].control != Control::Auto);
         party
             .battles
-            .record_hunt(self.setup.hunting_symbol.clone().filter(|_| presea_leads));
+            .record_hunt(setup.hunting_symbol.clone().filter(|_| presea_leads));
         notices.extend(titles::award(
             &self.menus.title_awards,
             &mut party,
             titles::CompletedBattle {
                 hard_victories_at_entry,
-                roster: &self.setup.actors,
+                roster: &setup.actors,
                 actors: battle.actors(),
                 ledger: battle.ledger(),
             },
-            &self.setup.formation,
-            self.setup.level_difference,
+            &setup.formation,
+            setup.level_difference,
         )?);
-        for (_, character) in &self.setup.actors {
+        for (_, character) in &setup.actors {
             if self.new_ex_skills.contains(character) {
                 notices.push(ResultNotice::CompoundEx {
                     character: character.clone(),
@@ -1010,16 +930,13 @@ impl Candidate {
             maximum_combo,
             combat_ticks: battle.ledger().combat_ticks,
             notices,
-            cook_prompt: match party.cooking_chef_index(&self.menus) {
-                Ok(index) => {
-                    let member = &party.members[index];
-                    Some(CookPrompt {
-                        character: member.character.clone(),
-                        name: names[&member.character].clone(),
-                    })
+            cook_prompt: party.cooking_chef_index(&self.menus).ok().map(|index| {
+                let character = party.members[index].character.clone();
+                CookPrompt {
+                    name: names[&character].clone(),
+                    character,
                 }
-                Err(_) => None,
-            },
+            }),
             names,
         };
         self.party = party;
@@ -1055,55 +972,41 @@ impl Candidate {
         };
         let mut experience_plus = false;
         for &(actor_id, ref character) in &self.setup.actors {
-            let index = self
+            let member = self
                 .party
-                .member_index(character)
-                .map_err(anyhow::Error::msg)?;
-            let member = &self.party.members[index];
+                .member(character)
+                .with_context(|| format!("party has no character {character}"))?;
             // Committed gear contributes even when its admitted owner is knocked out.
             let loadout = super::party::loadout(&self.menus, member, &self.session)?;
             let gear = &loadout.gear;
-            if loadout.happiness {
-                modifiers.happiness_recipients.insert(character.clone());
-            }
-            modifiers
-                .equipment_experience_percent
-                .insert(character.clone(), gear.experience_percent);
+            let bonus = modifiers.members.entry(character.clone()).or_default();
+            bonus.happiness = loadout.happiness;
+            bonus.equipment_percent = gear.experience_percent;
             modifiers.gald_one_and_a_half |= gear.gald_one_and_a_half;
             modifiers.gald_double |= gear.gald_double;
             let (available, hp, maximum_hp) = actor_state(actor_id);
             if available {
                 if loadout.happiness {
                     let luck = member.stats(&self.menus).luck;
-                    let luck = modifiers
-                        .happiness_luck
-                        .map_or(luck, |previous| previous.max(luck));
-                    modifiers.happiness_luck = Some(luck);
+                    modifiers.happiness_luck = modifiers.happiness_luck.max(Some(luck));
                 }
-                modifiers
-                    .maximum_vital_growth
-                    .insert(character.clone(), loadout.maximum_vital_growth);
+                bonus.vital_growth = loadout.maximum_vital_growth;
                 if loadout.item_finder {
                     modifiers.item_drop_bonus = 10;
                 }
                 modifiers.gald_finder |= loadout.gald_finder;
                 experience_plus |= loadout.experience_plus;
             }
-            modifiers.experience_bonus_percent.insert(
-                character.clone(),
-                super::rewards::experience_bonus_percent(
-                    loadout.increase_experience,
-                    loadout.tough_experience,
-                    hp,
-                    maximum_hp,
-                ),
+            bonus.skill_percent = rewards::experience_bonus_percent(
+                loadout.increase_experience,
+                loadout.tough_experience,
+                hp,
+                maximum_hp,
             );
         }
         if experience_plus {
-            for (_, character) in &self.setup.actors {
-                modifiers
-                    .experience_bonus_percent
-                    .insert(character.clone(), 10);
+            for bonus in modifiers.members.values_mut() {
+                bonus.skill_percent = 10;
             }
         }
         use resonance_events::battle::Rules;
@@ -1127,14 +1030,12 @@ impl Candidate {
         if let Some(pose) = selection.pose {
             let performance = self
                 .setup
-                .performances
-                .iter()
-                .find(|row| row.character == selection.character && row.selector == pose)
+                .performance(&selection.character, pose)
                 .context("missing selected performance")?;
             if self.native_role(&selection.character)? != Some(Character::Colette)
                 || self.setup.colette_state != ColetteState::Sealed
             {
-                self.performance = Some(super::victory::Playing::start_with_voice(
+                self.performance = Some(victory::Playing::start_with_voice(
                     battle,
                     selection.actor,
                     performance,
@@ -1182,25 +1083,18 @@ impl Candidate {
             self.party.battles.record_hunt(None);
         }
         let ledger = battle.ledger();
-        self.party.battles.combat_ticks = ledger.combat_ticks;
-        self.party.battles.formation_count = u32::try_from(self.setup.formation_count)?;
-        self.party.battles.maximum_combo_damage = self
-            .party
-            .battles
+        let history = &mut self.party.battles;
+        history.combat_ticks = ledger.combat_ticks;
+        history.formation_count = u32::try_from(self.setup.formation_count)?;
+        history.maximum_combo_damage = history
             .maximum_combo_damage
             .max(ledger.maximum_combo_damage);
+        // snapshot_party just validated every member in this roster.
         for (slot, &(id, ref character)) in self.setup.actors.iter().enumerate() {
-            self.party
-                .member_index(character)
-                .map_err(anyhow::Error::msg)?;
-            self.party.settings.battle_controls[slot] = match battle.actors()[id.index()].control {
-                resonance_battle::Control::Manual => 0,
-                resonance_battle::Control::SemiAuto => 1,
-                resonance_battle::Control::Auto => 2,
-                resonance_battle::Control::Enemy => anyhow::bail!("party actor has enemy control"),
-            };
+            self.party.settings.battle_controls[slot] =
+                saved_control_mode(battle.actors()[id.index()].control)?;
             let actor = id.index();
-            self.party.battles.record_actor_result(
+            history.record_actor_result(
                 character,
                 ledger.kills[actor],
                 ledger.deaths[actor],
@@ -1224,9 +1118,7 @@ impl resonance_battle::item::Provider for Candidate {
         self.item_character(request.user)?;
         let enemy = self
             .setup
-            .enemies
-            .iter()
-            .find(|enemy| enemy.actor == request.target)
+            .enemy(request.target)
             .context("steal target has no prepared monster")?;
         ensure!(enemy.steal_chance <= 100, "invalid enemy steal chance");
         if enemy.steal.is_none() && !request.gald {
@@ -1290,13 +1182,11 @@ impl resonance_battle::item::Provider for Candidate {
         use resonance_battle::item::{ItemLoan, ScanLoan};
         use std::collections::btree_map::Entry;
         let user_character = self.item_character(request.user)?;
-        let monster = self
+        let enemy = self
             .setup
-            .enemies
-            .iter()
-            .find(|enemy| enemy.actor == request.target)
-            .map(|enemy| enemy.reward.monster.clone())
+            .enemy(request.target)
             .context("scan target has no prepared monster")?;
+        let monster = enemy.reward.monster.clone();
         let item = self.validate_item_stack(request.item)?;
         ensure!(
             self.party
@@ -1305,7 +1195,7 @@ impl resonance_battle::item::Provider for Candidate {
                 .is_none_or(|row| row.variant < 16),
             "invalid monster knowledge"
         );
-        let is_raine = self.native_role(&user_character)? == Some(Character::Raine);
+        let is_raine = self.native_role(user_character)? == Some(Character::Raine);
         let Party {
             items,
             monsters,
@@ -1319,11 +1209,7 @@ impl resonance_battle::item::Provider for Candidate {
         // Acquisition is the release's final fallible operation. Do not add a
         // fallible tail after this first persistent write for a new species.
         let knowledge = monsters.entry(monster).or_default();
-        let location = if is_raine {
-            Some(&mut knowledge.location)
-        } else {
-            None
-        };
+        let location = is_raine.then_some(&mut knowledge.location);
         Ok(ScanLoan::new(item, &mut knowledge.scanned, location))
     }
 }
@@ -1368,60 +1254,49 @@ impl Candidate {
 
     pub fn victory_context(&self, battle: &Battle) -> Result<victory_selection::Context<'_>> {
         use victory_selection::{Context, Participant};
-        let candidate = self;
-        let (affinity, exchange) = affinity_orders(&candidate.party, &candidate.session)?;
-        let party = candidate
-            .setup
-            .actors
-            .iter()
-            .filter(|(id, _)| battle.actors()[id.index()].availability != ActorAvailability::Absent)
-            .map(|&(id, ref character)| {
-                let actor = &battle.actors()[id.index()];
-                let rank = |order: &[CharacterKey]| {
-                    order.iter().position(|id| id == character).unwrap_or(8) as u8
-                };
-                Ok(Participant {
-                    character: character.clone(),
-                    native_role: self.native_role(character)?.filter(|_| {
-                        self.party
-                            .member(character)
-                            .is_some_and(|m| m.battle_form().is_none())
-                    }),
-                    available: actor.available(),
-                    dead: actor.availability == ActorAvailability::Dead,
-                    hp_percent: actor.hp_percent() as u8,
-                    affinity_rank: rank(&affinity),
-                    exchange_rank: rank(&exchange),
-                    participation: u32::from(
-                        candidate
-                            .party
-                            .battles
-                            .participation
-                            .get(character)
-                            .copied()
-                            .unwrap_or_default(),
-                    ),
-                    poisoned: actor.conditions.effective().intersects(POISON),
-                    control: actor.control,
-                    kills: u32::from(battle.ledger().kills[id.index()]),
-                })
-            })
-            .collect::<Result<_>>()?;
+        let setup = &self.setup;
+        let history = &self.party.battles;
+        let (affinity, exchange) = affinity_orders(&self.party, &self.session)?;
+        let mut party = Vec::with_capacity(setup.actors.len());
+        for &(id, ref character) in setup.present(battle) {
+            let actor = &battle.actors()[id.index()];
+            let rank = |order: &[CharacterKey]| {
+                order.iter().position(|id| id == character).unwrap_or(8) as u8
+            };
+            let count = history
+                .participation
+                .get(character)
+                .copied()
+                .unwrap_or_default();
+            party.push(Participant {
+                character: character.clone(),
+                native_role: self.victory_role(character)?,
+                available: actor.available(),
+                dead: actor.availability == ActorAvailability::Dead,
+                hp_percent: actor.hp_percent() as u8,
+                affinity_rank: rank(&affinity),
+                exchange_rank: rank(&exchange),
+                participation: u32::from(count),
+                poisoned: actor.conditions.effective().intersects(POISON),
+                control: actor.control,
+                kills: u32::from(battle.ledger().kills[id.index()]),
+            });
+        }
         Ok(Context {
-            leader: candidate.leader(battle)?.1,
-            formation: candidate.setup.formation.clone(),
+            leader: self.leader(battle)?.1,
+            formation: setup.formation.clone(),
             party,
-            story: candidate.setup.story,
-            seen: candidate.party.battles.victory_groups,
-            colette: candidate.setup.colette_state,
-            presea_recovered: candidate.setup.victory_story_flags[1],
-            regal_recovered: candidate.setup.victory_story_flags[0],
+            story: setup.story,
+            seen: history.victory_groups,
+            colette: setup.colette_state,
+            presea_recovered: setup.victory_story_flags[1],
+            regal_recovered: setup.victory_story_flags[0],
             party_was_hit: battle.ledger().party_was_hit,
             enemy_was_scanned: battle.ledger().enemy_was_scanned,
-            level_difference: i16::from(candidate.setup.level_difference),
-            enemy_count: candidate.setup.enemies.len(),
-            prepared_groups: if candidate.setup.style.celebrate {
-                &candidate.setup.groups
+            level_difference: i16::from(setup.level_difference),
+            enemy_count: setup.enemies.len(),
+            prepared_groups: if setup.style.celebrate {
+                &setup.groups
             } else {
                 &[]
             },
@@ -1439,32 +1314,22 @@ impl Candidate {
         self.selection = Some(match choice {
             victory_selection::Selection::Solo(requested_pose) => {
                 let (actor, character) = self.leader(battle)?;
-                let role = self.native_role(&character)?.filter(|_| {
-                    self.party
-                        .member(&character)
-                        .is_some_and(|m| m.battle_form().is_none())
-                });
+                let role = self.victory_role(&character)?;
                 let can_speak =
                     role != Some(Character::Colette) || self.setup.colette_state.can_speak();
-                let voice = self
+                let choices = self
                     .setup
                     .victory_voices
                     .get(&character)
-                    .filter(|_| can_speak)
-                    .and_then(|choices| {
-                        victory_selection::ordinary_voice(
-                            role,
-                            requested_pose,
-                            self.cosmetic_random.next_u16(),
-                            choices,
-                        )
-                    });
+                    .filter(|_| can_speak);
+                let voice = choices.and_then(|rows| {
+                    let random = self.cosmetic_random.next_u16();
+                    victory_selection::ordinary_voice(role, requested_pose, random, rows)
+                });
                 let pose = self
                     .setup
-                    .performances
-                    .iter()
-                    .find(|row| row.character == character && row.selector == requested_pose)
-                    .map(|row| row.selector);
+                    .performance(&character, requested_pose)
+                    .map(|p| p.selector);
                 Selection {
                     actor,
                     character,
@@ -1476,20 +1341,17 @@ impl Candidate {
             victory_selection::Selection::Group(group) => {
                 let selected = self
                     .setup
-                    .groups
-                    .iter()
-                    .find(|row| row.id == group)
+                    .group(group)
                     .context("unprepared victory group")?;
                 // A dialogue keeps its designated speaker even when they were knocked out.
-                let (actor, character) = self
+                let character = selected.leader.clone();
+                let actor = self
                     .setup
-                    .actors
-                    .iter()
-                    .find(|(_, character)| character == &selected.leader)
+                    .actor(&character)
                     .context("absent group leader")?;
                 Selection {
-                    actor: *actor,
-                    character: character.clone(),
+                    actor,
+                    character,
                     pose: None,
                     group: Some(group),
                     voice: Some(selected.voice),
@@ -1499,50 +1361,45 @@ impl Candidate {
         Ok(())
     }
 
+    // A group takes the foreground in dialogue order. Otherwise the leader
+    // precedes level recipients, in the same formation order as their cues.
     fn result_foreground(&self, battle: &Battle, selection: &Selection) -> Result<Vec<ActorId>> {
         if let Some(id) = selection.group {
             let group = self
                 .setup
-                .groups
-                .iter()
-                .find(|row| row.id == id)
+                .group(id)
                 .context("missing selected victory group")?;
             return group
                 .participants
                 .iter()
-                .map(|character| {
-                    self.setup
-                        .actors
-                        .iter()
-                        .find(|(_, member)| member == character)
-                        .map(|&(actor, _)| actor)
-                        .context("missing victory participant")
-                })
+                .map(|key| self.setup.actor(key).context("missing victory participant"))
                 .collect();
         }
-        let results = self.results.as_ref().context("missing victory rewards")?;
-        let mut foreground = vec![selection.actor];
-        for &(actor, ref character) in &self.setup.actors {
-            let leveled_up = results.notices.iter().any(|notice| match notice {
-                ResultNotice::Level {
-                    character: recipient,
-                    ..
-                } => recipient == character,
+        let mut actors = self
+            .advancement_actors(battle, true)
+            .context("missing victory rewards")?;
+        actors.retain(|&id| id != selection.actor);
+        actors.insert(0, selection.actor);
+        Ok(actors)
+    }
+
+    fn advancement_actors(&self, battle: &Battle, level_up: bool) -> Option<Vec<ActorId>> {
+        let notices = &self.results.as_ref()?.notices;
+        let mut actors = Vec::new();
+        for (id, key) in self.setup.present(battle) {
+            if notices.iter().any(|notice| match notice {
+                ResultNotice::Level { character, .. } => level_up && character == key,
+                ResultNotice::CompoundEx { character } => !level_up && character == key,
                 _ => false,
-            });
-            if leveled_up
-                && actor != selection.actor
-                && battle.actors()[actor.index()].availability != ActorAvailability::Absent
-            {
-                foreground.push(actor);
+            }) {
+                actors.push(*id);
             }
         }
-        Ok(foreground)
+        Some(actors)
     }
 
     pub fn prepare_results(&mut self, battle: &mut Battle) -> Result<Vec<Cue>> {
         self.construct_rewards(battle)?;
-        let mut cues = Vec::new();
         // Award titles before hiding enemies and arranging the result scene.
         battle.hide_result_enemies()?;
         let selection = self
@@ -1565,60 +1422,28 @@ impl Candidate {
             solo_variation,
             self.setup.fixed_result_view,
         )?;
-        cues.extend(super::victory::construct_result_actors(
+        victory::construct_result_actors(
             battle,
             selection.actor,
             &self.setup.actors,
             &self.setup.postures,
             self.setup.colette_state,
-        )?);
-        Ok(cues)
+        )
     }
 
     pub(super) fn result_advancement(&self, battle: &Battle, age: u16) -> Option<Cue> {
-        const LEVEL_FEEDBACK_AGE: u16 = 100;
-        const COMPOUND_EX_FEEDBACK_AGE: u16 = 180;
-        if !matches!(age, LEVEL_FEEDBACK_AGE | COMPOUND_EX_FEEDBACK_AGE) {
-            return None;
-        }
-        let results = self.results.as_ref()?;
-        let actors: Vec<_> = self
-            .setup
-            .actors
-            .iter()
-            .filter(|(id, _)| battle.actors()[id.index()].availability != ActorAvailability::Absent)
-            .filter_map(|&(actor, ref character)| {
-                results
-                    .notices
-                    .iter()
-                    .any(|notice| match notice {
-                        ResultNotice::Level {
-                            character: recipient,
-                            ..
-                        } => age == LEVEL_FEEDBACK_AGE && recipient == character,
-                        ResultNotice::CompoundEx {
-                            character: recipient,
-                        } => age == COMPOUND_EX_FEEDBACK_AGE && recipient == character,
-                        _ => false,
-                    })
-                    .then_some(actor)
-            })
-            .collect();
-        (!actors.is_empty()).then_some(Cue::ResultAdvancement {
-            actors,
-            level_up: age == LEVEL_FEEDBACK_AGE,
-        })
+        let level_up = match age {
+            100 => true,
+            180 => false,
+            _ => return None,
+        };
+        let actors = self.advancement_actors(battle, level_up)?;
+        (!actors.is_empty()).then_some(Cue::ResultAdvancement { actors, level_up })
     }
 
     pub(super) fn update_cooking(&mut self, battle: &mut Battle) -> Result<bool> {
-        let before = self
-            .results
-            .as_ref()
-            .context("cooking before rewards")?
-            .notices
-            .len();
-        self.cook(battle)?;
-        Ok(self.results.as_ref().unwrap().notices.len() != before)
+        ensure!(self.results.is_some(), "cooking before rewards");
+        self.cook(battle)
     }
 
     pub(super) fn first_victory_exchange_playing(

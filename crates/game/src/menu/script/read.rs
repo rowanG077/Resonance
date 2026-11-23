@@ -3,9 +3,8 @@
 //! and are discarded before a controller changes the party.
 use super::*;
 use crate::menu::{Resources, stats::Projection};
-use crate::menu::{equipment, items::ItemRow, strategy, techniques, unison};
-use resonance_content::{font::BitmapFont, menu_data::MenuData, session::SessionData};
-use resonance_events::party::Party;
+use crate::menu::{equipment, techniques};
+use resonance_content::{menu_data::MenuData, session::SessionData};
 use symphonia_script::stdlib::TextStore;
 
 // The text store and the immutable game sample are disjoint. Lend the
@@ -21,67 +20,129 @@ pub(super) fn with_text<H: Read>(
     result
 }
 
-#[derive(Default)]
-pub(super) struct Cache {
-    pub catalogue: catalogue::Cache,
-    pub cooking: cooking::Cache,
-    pub status: status::Cache,
-    pub tech: tech::Cache,
-    pub ex: ex_skill::Cache,
-    pub collection: collection::Cache,
-    pub world_map: world_map::Cache,
-    pub items: items::Cache,
-    pub equipment: equip::Cache,
+// A query has one signature in both VMs. The controller reads the live
+// transaction. Replay asks a canvas for the same value and has no implicit
+// access to data from its caller. Missing scene data keeps its diagnostic.
+macro_rules! scene_data {
+    ($target:ident) => {
+        // A renderer only supplies the resources available on its canvas.
+        // Each row names the read binding, canvas getter and failure policy.
+        scene_data!(@sources $target self {
+            menu => menu: &Menu, "no menu" => Ok(self.menu);
+            party => party: &resonance_events::party::Party, "no party" => match self.service {
+                Some(ServiceView::Shop(_, p) | ServiceView::Crafting(_, p)) => Ok(p),
+                _ => self.live_party(),
+            };
+            data => data: &MenuData, "no menu data" => {
+                self.party()?;
+                self.text_data()
+            };
+            service_view => service_view: ServiceView<'_>, "no field service" => self.service_view();
+            roster => tech_page: techniques::Page<'_>, "no techniques" => {
+                self.require_tech()?;
+                Ok(self.menu.tech_page_for(self.combat))
+            };
+            strategy => strategy_page: crate::menu::strategy::Page<'_>, "no strategy" => self.strategy_page();
+            unison => unison_page: crate::menu::unison::Page<'_>, "no unison" => self.unison_page();
+        } {
+            font: Option<&resonance_content::font::BitmapFont> => self.catalog.font.as_deref();
+            art: Option<&resonance_content::menu::MenuArt> =>
+                self.library()?.document("ui/menu.jsonc").ok();
+            projection: Projection<'_> => self.service.and_then(ServiceView::vendor_equipment)
+                .or_else(|| equipment::Page::for_menu(self.menu, self.combat).ok())
+                .map(|p| p.stats).unwrap_or_default();
+            battle_items: Option<&[crate::menu::items::ItemRow]> =>
+                match &self.menu.scripts.battle.as_ref()?.view {
+                    crate::battle::command::View::Inventory(list) => Some(&list.rows),
+                    _ => None,
+                };
+        });
+
+        // Queries that need more than a single borrowed canvas value give
+        // their implementation in the controller, then the painter.
+        scene_data!(@queries $target {
+            fn cache(&mut self) -> &mut QueryCache => &mut self.cache, &mut self.cache;
+            fn charge_read(&mut self) -> Reply<()> => Ok(()), self.charge();
+            fn context(&self) -> ui::ContextValues =>
+                self.context_values(), self.context.map(|c| c.values).unwrap_or_default();
+            fn access(&self) -> Option<Page> => self.access, self.context.and_then(|c| c.access);
+            fn library(&self) -> Option<&Library> => self.catalog.library.as_ref(),
+                self.canvas.library().or(self.assets.session).or(self.assets.menus);
+            fn session(&self) -> Reply<&SessionData> =>
+                Ok(&self.read_resources()?.session), self.canvas.session().script();
+            fn text_data(&self) -> Reply<&MenuData> =>
+                Ok(&self.read_resources()?.data), self.data();
+            fn experience(&self) -> &[u32] =>
+                self.session().map_or(&[], |s| s.experience.as_slice()), self.canvas.experience();
+            fn menu_and_cache(&mut self) -> Reply<(&Menu, &mut QueryCache)> =>
+                Ok((self.menu, &mut self.cache)), Ok((self.canvas.menu().script()?, &mut self.cache));
+            fn tech(&mut self) -> Reply<(techniques::Page<'_>, &mut tech::Cache)> =>
+                self.tech_page(), Ok((self.canvas.tech_page().script()?, &mut self.cache.tech));
+            fn equipment(&mut self, require_access: bool) -> Reply<(equipment::Page<'_>, &mut equip::Cache)> =>
+                self.equipment_page(require_access),
+                Ok((self.canvas.equipment(require_access).script()?, &mut self.cache.equipment));
+            fn service(&self, service: Service) -> Reply<&Menu> => {
+                self.require_service(service)?;
+                Ok(self.menu)
+            }, {
+                let menu = self.menu()?;
+                reject!(!menu.has_party() || !menu.supports_service(service, None),
+                    "unavailable menu service");
+                Ok(menu)
+            };
+            fn link(&self, root: bool, index: i32, texts: &mut TextStore) -> Reply => {
+                let main = Page::Main.screen();
+                let parent = if root { main } else { self.key.as_str() };
+                self.catalog.link_info(parent, index, texts, |key| self.menu.link_enabled(key, parent == main))
+            }, self.context.ok_or("no menu entries")?.link(root, index, texts);
+        });
+    };
+    (@sources $role:ident $this:ident {
+        $($name:ident => $getter:ident: $ty:ty, $error:literal => $live:expr;)+
+    } {
+        $($optional:ident: $value:ty => $fallback:expr;)+
+    }) => {
+        $(scene_data!(@method $role fn $name (&$this) -> Reply<$ty> =>
+            $live, $this.canvas.$getter().script(); $getter -> Result<$ty> { anyhow::bail!($error) });)+
+        $(scene_data!(@method $role fn $optional (&$this) -> $value =>
+            $fallback, $this.canvas.$optional(); $optional -> $value { Default::default() });)+
+    };
+    (@queries $role:ident {
+        $(fn $name:ident $args:tt -> $ret:ty => $live:expr, $replay:expr;)+
+    }) => { $(scene_data!(@method $role fn $name $args -> $ret => $live, $replay;);)+ };
+    (@method canvas fn $name:ident $args:tt -> $ret:ty => $live:expr, $replay:expr;
+        $($getter:ident -> $ty:ty $body:block)?) => {
+        $(fn $getter(&self) -> $ty $body)?
+    };
+    (@method access fn $name:ident $args:tt -> $ret:ty => $live:expr, $replay:expr; $($canvas:tt)*) => {
+        fn $name $args -> $ret;
+    };
+    (@method controller fn $name:ident $args:tt -> $ret:ty => $live:expr, $replay:expr; $($canvas:tt)*) => {
+        fn $name $args -> $ret { $live }
+    };
+    (@method painter fn $name:ident $args:tt -> $ret:ty => $live:expr, $replay:expr; $($canvas:tt)*) => {
+        fn $name $args -> $ret { $replay }
+    };
 }
 
 pub(super) trait Read: VmHost {
-    fn context(&self) -> ui::ContextValues;
-    fn link(&self, root: bool, index: i32, texts: &mut TextStore) -> Reply;
-    fn cache(&mut self) -> &mut Cache;
-    fn font(&self) -> Option<&BitmapFont>;
-    fn library(&self) -> Option<&Library>;
-    fn art(&self) -> Option<&resonance_content::menu::MenuArt>;
-    fn experience(&self) -> &[u32] {
-        self.session().map_or(&[], |s| s.experience.as_slice())
-    }
-    fn text_data(&self) -> Result<&MenuData, String> {
-        self.data()
-    }
-    fn session(&self) -> Result<&SessionData, String>;
-    fn projection(&self) -> Projection<'_>;
-    fn roster(&self) -> Result<techniques::Page<'_>, String>;
-    fn equipment(
-        &mut self,
-        require_access: bool,
-    ) -> Result<(equipment::Page<'_>, &mut equip::Cache), String>;
-    fn charge_read(&mut self) -> Result<(), String>;
-    fn menu(&self) -> Result<&Menu, String>;
-    fn party(&self) -> Result<&Party, String>;
-    fn data(&self) -> Result<&MenuData, String>;
-    fn service_view(&self) -> Result<ServiceView<'_>, String>;
-    fn tech(&mut self) -> Result<(techniques::Page<'_>, &mut tech::Cache), String>;
-    fn strategy(&self) -> Result<strategy::Page<'_>, String>;
-    fn unison(&self) -> Result<unison::Page<'_>, String>;
-    fn battle_items(&self) -> Option<&[ItemRow]>;
-    fn access(&self) -> Option<Page>;
-    fn menu_and_cache(&mut self) -> Result<(&Menu, &mut Cache), String>;
+    scene_data!(access);
 
     // A plain child may share its parent's presentation, never its private reads.
-    fn page(&self, page: Page) -> Result<&Menu, String> {
+    fn page(&self, page: Page) -> Reply<&Menu> {
         let menu = self.menu()?;
         (self.access() == Some(page) && menu.page() == page)
             .then_some(menu)
             .ok_or_else(|| "page unavailable".into())
     }
-    fn cached(&mut self, page: Page) -> Result<(&Menu, &mut Cache), String> {
+    fn cached(&mut self, page: Page) -> Reply<(&Menu, &mut QueryCache)> {
         self.page(page)?;
         self.menu_and_cache()
     }
-    fn cached_service(&mut self, service: Service) -> Result<(&Menu, &mut Cache), String> {
+    fn cached_service(&mut self, service: Service) -> Reply<(&Menu, &mut QueryCache)> {
         self.service(service)?;
         self.menu_and_cache()
     }
-    fn service(&self, service: Service) -> Result<&Menu, String>;
 }
 
 impl<'a> ServiceView<'a> {
@@ -104,61 +165,16 @@ impl<'a> ServiceView<'a> {
 }
 
 impl Host<'_> {
-    fn read_resources(&self) -> Result<&Resources, String> {
+    fn read_resources(&self) -> Reply<&Resources> {
         self.menu
             .resources
             .as_deref()
             .ok_or_else(|| "missing menu data".into())
     }
-}
-
-impl Read for Host<'_> {
-    fn link(&self, root: bool, index: i32, texts: &mut TextStore) -> Reply {
-        let parent = if root {
-            Page::Main.screen()
-        } else {
-            self.key.as_str()
-        };
-        self.catalog.link_info(parent, index, texts, |key| {
-            self.menu.link_enabled(key, parent == Page::Main.screen())
-        })
-    }
-    fn context(&self) -> ui::ContextValues {
-        self.context_values()
-    }
-    fn cache(&mut self) -> &mut Cache {
-        &mut self.cache
-    }
-    fn font(&self) -> Option<&BitmapFont> {
-        self.catalog.font.as_deref()
-    }
-    fn library(&self) -> Option<&Library> {
-        self.catalog.library.as_ref()
-    }
-    fn art(&self) -> Option<&resonance_content::menu::MenuArt> {
-        self.library()?.document("ui/menu.jsonc").ok()
-    }
-    fn session(&self) -> Result<&SessionData, String> {
-        Ok(&self.read_resources()?.session)
-    }
-    fn text_data(&self) -> Result<&MenuData, String> {
-        Ok(&self.read_resources()?.data)
-    }
-    fn projection(&self) -> Projection<'_> {
-        self.service
-            .and_then(ServiceView::vendor_equipment)
-            .or_else(|| equipment::Page::for_menu(self.menu, self.combat).ok())
-            .map(|p| p.stats)
-            .unwrap_or_default()
-    }
-    fn roster(&self) -> Result<techniques::Page<'_>, String> {
-        self.require_tech()?;
-        Ok(self.menu.tech_page_for(self.combat))
-    }
-    fn equipment(
+    fn equipment_page(
         &mut self,
         require_access: bool,
-    ) -> Result<(equipment::Page<'_>, &mut equip::Cache), String> {
+    ) -> Reply<(equipment::Page<'_>, &mut equip::Cache)> {
         if let Some(page) = self.service.and_then(ServiceView::vendor_equipment) {
             return Ok((page, &mut self.cache.equipment));
         }
@@ -170,57 +186,8 @@ impl Read for Host<'_> {
         let page = equipment::Page::for_menu(self.menu, self.combat).script()?;
         Ok((page, &mut self.cache.equipment))
     }
-    fn charge_read(&mut self) -> Result<(), String> {
-        Ok(())
-    }
-    fn menu(&self) -> Result<&Menu, String> {
-        Ok(self.menu)
-    }
-    fn party(&self) -> Result<&Party, String> {
-        match self.service {
-            Some(ServiceView::Shop(_, p) | ServiceView::Crafting(_, p)) => Ok(p),
-            _ => self.live_party(),
-        }
-    }
-    fn data(&self) -> Result<&MenuData, String> {
-        self.party()?;
-        self.text_data()
-    }
-    fn service_view(&self) -> Result<ServiceView<'_>, String> {
-        self.service_view()
-    }
-    fn tech(&mut self) -> Result<(techniques::Page<'_>, &mut tech::Cache), String> {
-        self.tech_page()
-    }
-    fn strategy(&self) -> Result<strategy::Page<'_>, String> {
-        self.strategy_page()
-    }
-    fn unison(&self) -> Result<unison::Page<'_>, String> {
-        self.unison_page()
-    }
-    fn battle_items(&self) -> Option<&[ItemRow]> {
-        match &self.menu.scripts.battle.as_ref()?.view {
-            crate::battle::command::View::Inventory(list) => Some(&list.rows),
-            _ => None,
-        }
-    }
-    fn access(&self) -> Option<Page> {
-        self.access
-    }
-    fn service(&self, service: Service) -> Result<&Menu, String> {
-        self.require_service(service)?;
-        Ok(self.menu)
-    }
-    fn menu_and_cache(&mut self) -> Result<(&Menu, &mut Cache), String> {
-        Ok((self.menu, &mut self.cache))
-    }
 }
 
-pub(super) const fn bindings<H: Read>() -> NativeBindings<H> {
-    let api = NativeBindings::new();
-    menu_modules!(api.reads;
-        equip, gameplay, slots, ui, items, status, rename, tech, unison, strategy,
-        customize, ex_skill, cooking, grade_shop, catalogue, collection, manual,
-        world_map, synopsis, service, shop, crafting, casino
-    )
+impl Read for Host<'_> {
+    scene_data!(controller);
 }

@@ -47,7 +47,6 @@ pub struct Screen {
     pub alpha: u8,
     closing: bool,
     repeat: [DirectionRepeat; 2],
-    held: [bool; 2],
 }
 impl Default for Screen {
     fn default() -> Self {
@@ -56,7 +55,6 @@ impl Default for Screen {
             alpha: 255,
             closing: false,
             repeat: Default::default(),
-            held: [false; 2],
         }
     }
 }
@@ -92,12 +90,10 @@ impl Screen {
         self.alpha = self.next_alpha();
         let mut result = Update::default();
         if !self.closing {
-            let held = [input.direction[1] > 0.5, input.direction[1] < -0.5];
-            let directions = std::array::from_fn::<_, 2, _>(|i| {
-                self.repeat[i].step(held[i], held[i] && !self.held[i], phase)
-            });
-            self.held = held;
-            if directions[0] || directions[1] {
+            // A held direction fires on its first sample and resets on release.
+            let up = self.repeat[0].step(input.direction[1] > 0.5, false, phase);
+            let down = self.repeat[1].step(input.direction[1] < -0.5, false, phase);
+            if up || down {
                 self.selected ^= 1;
                 result.cue = Some(Cue::Navigate);
             }

@@ -4,21 +4,10 @@ use resonance_content::menu_data::crafting::Recipe;
 use resonance_events::party::CraftError;
 use service::{Request, number};
 
-menu_enum!(
-    RESULT,
-    "game::crafting::Result",
-    Check {
-        Ready,
-        MissingMaterials,
-        InventoryFull
-    }
-);
+menu_enum! { RESULT = crafting::Result as Check { Ready, MissingMaterials, InventoryFull } }
 
 impl<'a> ServiceView<'a> {
-    fn crafting_recipe(
-        self,
-        row: i32,
-    ) -> Result<(&'a crate::menu::Resources, &'a Recipe, Check), String> {
+    fn crafting_recipe(self, row: i32) -> Reply<(&'a crate::menu::Resources, &'a Recipe, Check)> {
         let Self::Crafting(vendor, party) = self else {
             return Err("not at a crafting vendor".into());
         };
@@ -57,12 +46,13 @@ menu_api! {
     crafting::craft(row) -> RESULT => |h| {
         h.require_writable()?;
         let (_, _, status) = h.service_view()?.crafting_recipe(row)?;
-        if matches!(h.menu.scripts.field_request, Request::Craft(_)) {
-            return Err("multiple crafting requests in one tick".into());
-        }
+        reject!(
+            matches!(h.menu.scripts.field_request, Request::Craft(_)),
+            "multiple crafting requests in one tick"
+        );
         if status == Check::Ready {
             h.menu.scripts.field_request = Request::Craft(row as usize);
         }
-        scalar(status as i32)
+        status as i32
     };
 }

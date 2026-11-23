@@ -2,8 +2,8 @@
 use crate::{
     GameWorld, ResourceLibrary,
     dialogue::{ResolvedMessage, TextToken},
-    native::answer,
-    scheduler::{NativeHost, Spawn},
+    native::{DONE, Reply, answer},
+    scheduler::{ChildStart, NativeHost},
     wait::Wait,
 };
 use symphonia_script::authored::{
@@ -20,13 +20,30 @@ const ACTOR: Type = Type::Handle("game::actors::Actor");
 const CHARACTER: Type = Type::Asset("game::characters::Character");
 const ITEM: Type = Type::Asset("game::items::Item");
 
-// Expose the meaningful cases, excluding query sentinels and packed encodings.
-macro_rules! field_enum {
-    ($name:literal, $kind:ident, $($case:ident),+ $(,)?) => {
+// Only expose meaningful engine cases. Packed encodings, sentinels and
+// payloads have explicit script tags independent of the engine representation.
+macro_rules! field_types {
+    (@type $name:expr, record { $($field:ident: $ty:expr),+ $(,)? }) => {
+        Type::Record {
+            name: $name,
+            fields: &[$(symphonia_script::authored::NativeField { name: stringify!($field), ty: $ty }),+],
+        }
+    };
+    (@type $name:expr, enum { $($case:ident $(($($ty:expr),+))? = $tag:expr),+ $(,)? }) => {
         Type::Enum {
             name: $name,
-            variants: &[$(variant(stringify!($case), symphonia_constants::$kind::$case as i32, &[])),+],
+            variants: &[$(symphonia_script::authored::NativeVariant {
+                name: stringify!($case), tag: $tag, payload: &[$($($ty),+)?],
+            }),+],
         }
+    };
+    (@type $name:expr, $kind:ident { $($case:ident),+ $(,)? }) => {
+        field_types!(@type $name, enum { $($case = symphonia_constants::$kind::$case as i32),+ })
+    };
+    ($($id:ident: $module:ident :: $name:ident = $kind:ident $body:tt)*) => {
+        $(const $id: Type = field_types!(@type
+            concat!("game::", stringify!($module), "::", stringify!($name)), $kind $body
+        );)*
     };
 }
 
@@ -93,14 +110,6 @@ mod portraits;
 mod services;
 mod world;
 
-const fn variant(
-    name: &'static str,
-    tag: i32,
-    payload: &'static [Type],
-) -> symphonia_script::authored::NativeVariant {
-    symphonia_script::authored::NativeVariant { name, tag, payload }
-}
-
 pub fn native_declarations() -> Vec<NativeDeclaration> {
     native_signatures().map(|(decl, _)| decl).collect()
 }
@@ -122,26 +131,7 @@ impl<'a> NativeHost<'a> {
             .ok_or_else(|| "string is missing from the authored module".into())
     }
 
-    fn active_party(&self) -> Result<&crate::party::Party, String> {
-        self.world
-            .party
-            .as_ref()
-            .ok_or_else(|| "party is not initialized".into())
-    }
-
-    fn party_mut(&mut self) -> Result<&mut crate::party::Party, String> {
-        self.world
-            .party
-            .as_mut()
-            .ok_or_else(|| "party is not initialized".into())
-    }
-
-    fn scenario(
-        &mut self,
-        call: NativeCall,
-        args: &[NativeValue],
-        memory: &mut Memory,
-    ) -> Result<NativeResult, String> {
+    fn scenario(&mut self, call: NativeCall, args: &[NativeValue], memory: &mut Memory) -> Reply {
         // Original scenarios can stage a camera for the next field. Typed
         // controls always address the live view and leave that staging intact.
         let entry = match call {
@@ -168,12 +158,7 @@ impl<'a> NativeHost<'a> {
         result
     }
 
-    fn forward(
-        &mut self,
-        call: NativeCall,
-        args: &[NativeValue],
-        memory: &mut Memory,
-    ) -> Result<NativeResult, String> {
+    fn forward(&mut self, call: NativeCall, args: &[NativeValue], memory: &mut Memory) -> Reply {
         let mut values = std::borrow::Cow::Borrowed(args);
         for &index in call.procedure().actors {
             values.to_mut()[index] = self.actor_id(args[index].as_scalar()?)?.into();
@@ -261,10 +246,13 @@ impl Host for NativeHost<'_> {
             .filter(|function| function.is_task)
             .ok_or("spawn target is not a task")?;
         let entry = function.entry;
-        self.queue_spawn(Spawn::Task {
+        self.queue_child(
             entry,
-            arguments: arguments.to_vec(),
-        })
+            ChildStart::Task {
+                program: self.program.clone(),
+                arguments: arguments.to_vec(),
+            },
+        )
     }
 
     fn join_values(&mut self, handle: i32) -> Result<Option<Vec<NativeValue>>, String> {
@@ -273,7 +261,7 @@ impl Host for NativeHost<'_> {
 }
 
 impl NativeHost<'_> {
-    fn notice(&mut self, arguments: &[NativeValue], flags: u16) -> Result<NativeResult, String> {
+    fn notice(&mut self, arguments: &[NativeValue], flags: u16) -> Reply {
         let text = self.message(arguments)?;
         let operation = self.world.show_notice(
             ResolvedMessage {
@@ -317,9 +305,9 @@ impl NativeHost<'_> {
         })
     }
 
-    fn wait_ticks(&mut self, duration: u32) -> Result<NativeResult, String> {
+    fn wait_ticks(&mut self, duration: u32) -> Reply {
         if duration == 0 {
-            return Ok(NativeResult::Continue(None));
+            return DONE;
         }
         let tick = self
             .world

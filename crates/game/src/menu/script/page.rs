@@ -4,20 +4,20 @@
 use super::*;
 
 impl Host<'_> {
-    pub(super) fn require_page(&self, valid: bool) -> Result<(), String> {
-        if valid && self.access == Some(self.menu.page()) {
-            Ok(())
-        } else {
-            Err(format!("page operation unavailable on {}", self.key))
-        }
+    pub(super) fn require_page(&self, valid: bool) -> Reply<()> {
+        reject!(
+            !valid || self.access != Some(self.menu.page()),
+            format!("page operation unavailable on {}", self.key)
+        );
+        Ok(())
     }
 
-    pub(super) fn require_update(&self) -> Result<(), String> {
-        if self.pass == Pass::Update && self.frame.managed {
-            Ok(())
-        } else {
-            Err("page mutation outside an admitted input update".into())
-        }
+    pub(super) fn require_update(&self) -> Reply<()> {
+        reject!(
+            self.pass != Pass::Update || !self.frame.managed,
+            "page mutation outside an admitted input update"
+        );
+        Ok(())
     }
 }
 
@@ -30,27 +30,18 @@ menu_api! {
             Pass::Layout | Pass::Update => {}
             _ => return Err("page::begin must start on the first layout".into()),
         }
-        if h.frame.managed {
-            return Err("page::begin called twice in one pass".into());
-        }
+        reject!(h.frame.managed, "page::begin called twice in one pass");
         // A custom display list can use the same controller and
         // validated game operations without a separate paint task.
         h.frame.managed = true;
-        scalar(h.pass == Pass::Update)
+        h.pass == Pass::Update
     };
     page::paint() => |h| {
-        if h.pass == Pass::Update || h.frame.paint.is_some() {
-            return Err("select paint once in the display pass".into());
-        }
-        let mut paint = h
-            .catalog
-            .paints
-            .get(h.key)
-            .ok_or_else(|| format!("no paint module for {}", h.key))?
-            .clone();
+        reject!(h.pass == Pass::Update || h.frame.paint.is_some(), "select paint once in the display pass");
+        let mut paint = h.catalog.paints.get(h.key).cloned()
+            .ok_or_else(|| format!("no paint module for {}", h.key))?;
         paint.session = h.assets().session.cloned();
         paint.context = Some(ui::PaintContext::capture(h));
         h.frame.paint = Some(paint);
-        Ok(DONE)
     };
 }

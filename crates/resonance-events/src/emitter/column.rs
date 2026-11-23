@@ -1,5 +1,5 @@
 //! Stacked discs release upward one at a time, or expand together.
-use super::{inherit, particle};
+use super::inherit;
 use crate::{
     Actor,
     effect::{BillboardController, Fade, SpriteOrientation},
@@ -13,31 +13,28 @@ pub(crate) enum Phase {
     Done,
 }
 
-#[derive(Debug, Clone, Default)]
-pub(crate) struct Column {
-    pub palette: u16,
-    pub size: f32,
-    pub layers: i32,
-    pub alpha: i32,
-    pub spacing: f32,
-    pub lifetime: u32,
-    pub growth: f32,
-    pub expands: bool,
-    pub single_tick_stack: bool,
-    pub phase: Phase,
+parameters! {
+    Column {
+        0 => palette: u16 => PALETTE_INDEX,
+        1 => size: f32,
+        2 => layers: i32 => COUNT,
+        3 => alpha: i32,
+        5 => spacing: f32,
+        6 => lifetime: u32 => NONNEGATIVE,
+        7 => growth: f32,
+    }
+    state {
+        expands: bool,
+        single_tick_stack: bool,
+        phase: Phase,
+    }
 }
 
 impl Column {
-    pub fn emit(
-        &mut self,
-        center: [f32; 3],
-        actor: &Actor,
-        born: u32,
-        random: &mut u32,
-        out: &mut super::Births,
-    ) {
+    pub fn emit(&mut self, visit: super::Visit<'_>, actor: &Actor) {
+        let super::Visit { src, rng: _, out } = visit;
         const ACCELERATION: f32 = 1.15;
-        crate::world::random(random);
+
         let released = match self.phase {
             Phase::Stacked => None,
             Phase::Releasing(age) => Some(age),
@@ -58,7 +55,7 @@ impl Column {
             } else {
                 2
             };
-            let mut p = particle(center, born, self.palette, lifetime.max(1));
+            let mut p = src.particle(self.palette, lifetime.max(1));
             p.recipe = crate::effect::WORLD_GLOW_SPRITE;
             p.orientation = SpriteOrientation::World;
             p.position[2] += layer as f32 * self.spacing;

@@ -3,17 +3,14 @@
 use super::{
     Background, Callback, EventRuntime, GameWorld, Instance, Program, ResourceLibrary, Wait,
 };
-use crate::native::answer;
+use crate::native::{Reply, answer};
 use anyhow::{Result, ensure};
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::Arc,
 };
-use symphonia_constants::{EventControl, EventKind};
-use symphonia_script::{
-    NativeCall,
-    vm::{NativeResult, NativeValue},
-};
+use symphonia_constants::EventControl;
+use symphonia_script::vm::{NativeResult, NativeValue};
 
 const RETAINED_TASK_LIMIT: usize = 256;
 
@@ -90,7 +87,7 @@ impl Tasks {
         self.released.insert(self.root(handle));
     }
     pub(super) fn control_released(&self, handle: i32) -> bool {
-        self.released.contains(&self.root(handle))
+        self.released.contains(&handle)
     }
     pub(super) fn clear(&mut self) {
         self.children.clear();
@@ -98,17 +95,14 @@ impl Tasks {
     }
 }
 
-pub(crate) enum Spawn {
-    Background {
-        entry: u32,
-        key: u32,
-    },
+// Only actual child tasks keep a handle and parent. A background event
+// addresses a slot and receives its handle at the end of the VM turn.
+pub(crate) enum ChildStart {
     Task {
-        entry: u32,
+        program: Arc<Program>,
         arguments: Vec<NativeValue>,
     },
     Callback {
-        entry: u32,
         key: u32,
         actor: i32,
         completion: crate::Operation,
@@ -116,10 +110,16 @@ pub(crate) enum Spawn {
 }
 
 pub(super) enum Command {
-    Spawn {
+    Child {
         slot: usize,
-        child: Option<i32>,
-        target: Spawn,
+        entry: u32,
+        handle: i32,
+        start: ChildStart,
+    },
+    Background {
+        slot: usize,
+        entry: u32,
+        key: u32,
     },
     Edit {
         handle: i32,
@@ -131,7 +131,7 @@ pub(crate) struct NativeHost<'a> {
     pub(crate) world: &'a mut GameWorld,
     pub(crate) resources: &'a ResourceLibrary,
     pub(crate) resolve_motion: &'a mut dyn FnMut(&mut GameWorld, i32, [f32; 3]),
-    pub(crate) program: &'a Program,
+    pub(crate) program: &'a Arc<Program>,
     pub(crate) scenario: &'a Program,
     pub(crate) handle: i32,
     pub(super) tasks: &'a mut Tasks,
@@ -140,7 +140,7 @@ pub(crate) struct NativeHost<'a> {
     pub(crate) foreground: bool,
     pub(crate) registers: &'a mut symphonia_script::vm::NativeRegisters,
     pub(super) commands: Vec<Command>,
-    pub(super) free_slots: u32,
+    pub(super) vacancies: u32,
     pub(super) wait: Option<Wait>,
 }
 
@@ -153,119 +153,114 @@ impl NativeHost<'_> {
         self.tasks.join(self.handle, handle)
     }
 
-    // Background identifiers address slots (one-based). Authored tasks and
-    // owned scenario callbacks share the same distinct child-handle space.
-    pub(crate) fn queue_spawn(&mut self, target: Spawn) -> Result<i32, String> {
-        let slot = self.free_slots.trailing_zeros();
+    fn reserve_slot(&mut self) -> Result<usize, String> {
+        let slot = self.vacancies.trailing_zeros();
         if slot == u32::BITS {
             return Err("event pool exhausted (32 instances)".into());
         }
-        self.free_slots &= !(1 << slot);
-        let child = if matches!(target, Spawn::Background { .. }) {
-            None
-        } else {
-            let handle = super::allocate_handle(self.next_handle).map_err(|e| e.to_string())?;
-            self.tasks.register(self.handle, handle)?;
-            Some(handle)
-        };
-        self.commands.push(Command::Spawn {
-            slot: slot as usize,
-            child,
-            target,
-        });
-        Ok(child.unwrap_or(slot as i32 + 1))
+        self.vacancies &= self.vacancies - 1;
+        Ok(slot as usize)
     }
 
-    pub(crate) fn background(&mut self, op: NativeCall, a: &[i32]) -> Result<NativeResult, String> {
-        let spawn = if op == NativeCall::SpawnEvent {
-            let key = u32::try_from(a[0]).map_err(|_| "invalid event key")?;
-            // Optional background events return an empty handle when absent.
-            let Some(entry) = self.program.event(EventKind::Spawned.into(), key) else {
-                return answer(0);
-            };
-            Some(Spawn::Background { entry, key })
-        } else {
-            None
-        };
+    pub(crate) fn queue_child(&mut self, entry: u32, start: ChildStart) -> Result<i32, String> {
+        let slot = self.reserve_slot()?;
+        let handle = super::allocate_handle(self.next_handle).map_err(|e| e.to_string())?;
+        self.tasks.register(self.handle, handle)?;
+        self.commands.push(Command::Child {
+            slot,
+            entry,
+            handle,
+            start,
+        });
+        Ok(handle)
+    }
+
+    fn command_capacity(&self) -> Result<(), String> {
         if self.commands.len() >= 32 {
             return Err("event command limit exceeded".into());
         }
-        if let Some(target) = spawn {
-            return answer(self.queue_spawn(target)?);
-        }
-        let control = if op == NativeCall::ControlEvent {
-            Some(EventControl::try_from(a[1] as u8).map_err(|_| "unknown event control command")?)
-        } else {
-            None
-        };
-        self.commands.push(Command::Edit {
-            handle: a[0],
-            control,
-        });
-        Ok(NativeResult::Continue(None))
+        Ok(())
     }
 
-    pub(crate) fn suspend(&mut self, wait: Wait) -> Result<NativeResult, String> {
+    pub(crate) fn queue_background(&mut self, entry: u32, key: u32) -> Reply {
+        self.command_capacity()?;
+        let slot = self.reserve_slot()?;
+        self.commands.push(Command::Background { slot, entry, key });
+        answer(slot as i32 + 1)
+    }
+
+    pub(crate) fn edit_background(&mut self, handle: i32, action: Option<i32>) -> Reply {
+        self.command_capacity()?;
+        let control = action
+            .map(|code| EventControl::try_from(code as u8))
+            .transpose()
+            .map_err(|_| "unknown event control command")?;
+        self.commands.push(Command::Edit { handle, control });
+        crate::native::DONE
+    }
+
+    pub(crate) fn suspend(&mut self, wait: Wait) -> Reply {
         self.wait = Some(wait);
         Ok(NativeResult::Suspend)
     }
 }
 
 impl EventRuntime {
-    pub(super) fn apply_command(&mut self, program: &Arc<Program>, command: Command) -> Result<()> {
-        match command {
+    pub(super) fn apply_command(&mut self, command: Command) -> Result<()> {
+        let (slot, instance) = match command {
             Command::Edit { handle, control } => {
                 let Some(slot) = self.instances.get_mut(handle.wrapping_sub(1) as usize) else {
                     return Ok(());
                 };
-                let Some(bg) = slot.as_mut().and_then(|i| i.background.as_mut()) else {
-                    return Ok(());
-                };
-                match control {
-                    None => *slot = None,
-                    Some(EventControl::Resume) => bg.paused = false,
-                    Some(EventControl::Pause) => bg.paused = true,
-                    Some(EventControl::ReleaseControlGate) => bg.require_control = false,
-                    Some(EventControl::HoldControlGate) => bg.require_control = true,
+                if let Some(bg) = slot.as_mut().and_then(|i| i.background.as_mut()) {
+                    match control {
+                        None => *slot = None,
+                        Some(EventControl::Resume) => bg.paused = false,
+                        Some(EventControl::Pause) => bg.paused = true,
+                        Some(EventControl::ReleaseControlGate) => bg.require_control = false,
+                        Some(EventControl::HoldControlGate) => bg.require_control = true,
+                    }
                 }
+                return Ok(());
             }
-            Command::Spawn {
+            Command::Background { slot, entry, key } => {
+                let handle = super::allocate_handle(&mut self.next_handle)?;
+                let mut event = Instance::new(&self.program, entry, handle, Some(key))?;
+                event.background = Some(Background::default());
+                (slot, event)
+            }
+            Command::Child {
                 slot,
-                child,
-                target,
+                entry,
+                handle,
+                start,
             } => {
-                let handle = match child {
-                    // A parent returning without joining discarded this child.
-                    Some(handle) if !self.tasks.contains(handle) => return Ok(()),
-                    Some(handle) => handle,
-                    None => super::allocate_handle(&mut self.next_handle)?,
-                };
-                ensure!(
-                    self.instances[slot].is_none(),
-                    "reserved event slot is occupied"
-                );
-                self.instances[slot] = Some(match target {
-                    Spawn::Background { entry, key } => {
-                        let mut instance = Instance::new(&self.program, entry, handle, Some(key))?;
-                        instance.background = Some(Background::default());
-                        instance
+                // A parent returning without joining discarded this child.
+                if !self.tasks.contains(handle) {
+                    return Ok(());
+                }
+                let event = match start {
+                    ChildStart::Task { program, arguments } => {
+                        Instance::with_values(&program, entry, handle, None, &arguments)?
                     }
-                    Spawn::Task { entry, arguments } => {
-                        Instance::with_values(program, entry, handle, None, &arguments)?
-                    }
-                    Spawn::Callback {
-                        entry,
+                    ChildStart::Callback {
                         key,
                         actor,
                         completion,
                     } => {
-                        let mut instance = Instance::new(&self.program, entry, handle, Some(key))?;
-                        instance.callback = Some(Callback::Owned(completion, Some(actor)));
-                        instance
+                        let mut event = Instance::new(&self.program, entry, handle, Some(key))?;
+                        event.callback = Some(Callback::Owned(completion, Some(actor)));
+                        event
                     }
-                });
+                };
+                (slot, event)
             }
-        }
+        };
+        ensure!(
+            self.instances[slot].is_none(),
+            "reserved event slot is occupied"
+        );
+        self.instances[slot] = Some(instance);
         Ok(())
     }
 }

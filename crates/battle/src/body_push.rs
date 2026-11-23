@@ -5,6 +5,7 @@ use crate::{ActorId, Battle};
 const MOVING_BODY_CLEARANCE: f32 = 6.;
 
 struct CollisionBody {
+    actor: ActorId,
     points: Vec<([f32; 3], f32)>,
     half_height: f32,
     center: [f32; 3],
@@ -23,11 +24,10 @@ impl Battle {
         placements: &[Option<resonance_content::animation::Matrix>],
     ) {
         let mut bodies: Vec<_> = self
-            .actors
-            .iter()
-            .enumerate()
-            .map(|(index, actor)| {
-                let id = ActorId(index as u8);
+            .actor_ids()
+            .filter_map(|id| {
+                let i = id.index();
+                let actor = &self.actors[i];
                 if !actor.available()
                     || !self.unison.includes_body(id)
                     || self.bypasses_body_collision(id)
@@ -35,11 +35,10 @@ impl Battle {
                     return None;
                 }
                 let entry = self.unison.entry_body(id);
-                let before = entry.map_or(previous_positions[index], |body| body.position);
                 let prepared = self.models.as_ref().and_then(|models| {
                     let placement = match entry {
                         Some(body) => crate::model::world_at(actor, body.position),
-                        None => *placements.get(index)?.as_ref()?,
+                        None => (*placements.get(i)?)?,
                     };
                     models.body_collision_points(id, placement)
                 });
@@ -47,29 +46,23 @@ impl Battle {
                     Some(points) => (points, 0.),
                     None => {
                         let collider = actor.body.collider?;
-                        let center = [
-                            before[0],
-                            before[1] + collider.center_height * actor.body.scale,
-                            before[2],
-                        ];
-                        (
-                            vec![(center, actor.body_radius())],
-                            collider.half_height * actor.body.scale,
-                        )
+                        let root = entry.map_or(previous_positions[i], |body| body.position);
+                        let point = (actor.body.center(root), actor.body_radius());
+                        (vec![point], collider.half_height * actor.body.scale)
                     }
                 };
                 Some(CollisionBody {
+                    actor: id,
                     points,
                     half_height,
-                    center: entry
-                        .map_or(self.actor_start_centers[index], |body| body.previous_center),
-                    step: steps[index],
+                    center: entry.map_or(self.actor_start_centers[i], |body| body.previous_center),
+                    step: steps[i],
                 })
             })
             .collect();
         // Each body marker resolves against the first opposing marker it touches.
         // Corrections affect the remaining marker visits in this same update.
-        for moving in 0..self.actors.len() {
+        for moving in 0..bodies.len() {
             self.push_body(moving, true, &mut bodies, previous_positions);
         }
     }
@@ -78,51 +71,48 @@ impl Battle {
         &mut self,
         moving: usize,
         retry: bool,
-        bodies: &mut [Option<CollisionBody>],
-        previous_positions: &[[f32; 3]],
+        bodies: &mut [CollisionBody],
+        previous: &[[f32; 3]],
     ) {
-        let leader = self.preferred_party_leader();
-        let selected = leader.and_then(|actor| self.target(actor));
-        let Some(body) = &bodies[moving] else {
-            return;
-        };
-        let step = body.step;
+        let id = bodies[moving].actor;
+        let step = bodies[moving].step;
         if step.abs() <= f32::EPSILON {
             return;
         }
-        for other in 0..self.actors.len() {
-            if moving == other || bodies[other].is_none() {
+        let leader = self.preferred_party_leader();
+        let a = &self.actors[id.index()];
+        let priority = leader == Some(id) && a.control != crate::Control::Auto
+            || leader.and_then(|actor| self.target(actor)) == Some(id);
+        for other in 0..bodies.len() {
+            if moving == other {
                 continue;
             }
-            let a = &self.actors[moving];
-            let b = &self.actors[other];
+            let a = &self.actors[id.index()];
+            let b = &self.actors[bodies[other].actor.index()];
             let sa = &a.movement.steering;
             let sb = &b.movement.steering;
+            let allied = a.side == b.side;
             if sb.push_obstacle_disabled
-                || a.side == b.side
+                || allied
                     && ((sa.passes_allied_obstacles && sb.passable_for_allies)
                         || (sb.passes_allied_obstacles && sa.passable_for_allies))
             {
                 continue;
             }
-            let priority = a.side == b.side
-                && ((leader == Some(ActorId(moving as u8)) && a.control != crate::Control::Auto)
-                    || selected == Some(ActorId(moving as u8)));
-            let recipient = if priority { other } else { moving };
-            if self.actors[recipient].movement.steering.push_immovable {
+            let (recipient, opposite) = if allied && priority {
+                (other, moving)
+            } else {
+                (moving, other)
+            };
+            let i = bodies[recipient].actor.index();
+            if self.actors[i].movement.steering.push_immovable {
                 continue;
             }
-            let direction = planar_direction(
-                bodies[moving].as_ref().unwrap().center,
-                bodies[other].as_ref().unwrap().center,
-            );
-            for marker in 0..bodies[moving].as_ref().unwrap().points.len() {
-                let body = bodies[moving].as_ref().unwrap();
-                let Some(depth) = overlap(
-                    body.points[marker],
-                    body.half_height,
-                    bodies[other].as_ref().unwrap(),
-                ) else {
+            let direction = planar_direction(bodies[moving].center, bodies[other].center);
+            for marker in 0..bodies[moving].points.len() {
+                let body = &bodies[moving];
+                let Some(depth) = overlap(body.points[marker], body.half_height, &bodies[other])
+                else {
                     continue;
                 };
                 let mut correction = if step < 0.5 {
@@ -132,28 +122,24 @@ impl Battle {
                 } else {
                     depth as f32
                 };
-                if self.actors[moving].movement.forward < 0. {
+                if (self.actors[id.index()].movement.forward < 0.) != (recipient == moving) {
                     correction = -correction;
                 }
-                if recipient == moving {
-                    correction = -correction;
-                }
-                let displacement = direction.map(|axis| axis * correction);
-                self.actors[recipient].position[0] += displacement[0];
-                self.actors[recipient].position[2] += displacement[1];
                 // Keep separation geometry independent of arena-constrained roots.
-                for (point, _) in &mut bodies[recipient].as_mut().unwrap().points {
-                    point[0] += displacement[0];
-                    point[2] += displacement[1];
+                let translate = |point: &mut [f32; 3]| {
+                    point[0] += direction[0] * correction;
+                    point[2] += direction[1] * correction;
+                };
+                translate(&mut self.actors[i].position);
+                for (point, _) in &mut bodies[recipient].points {
+                    translate(point);
                 }
-                self.constrain_actor(recipient, Some(previous_positions[recipient]));
+                self.constrain_actor(i, Some(previous[i]));
                 if retry
-                    && self.actors[recipient].movement.steering.arena_contact()
-                        != crate::ArenaContact::None
+                    && self.actors[i].movement.steering.arena_contact() != crate::ArenaContact::None
                 {
                     // Give the other body one chance to resolve a blocked separation.
-                    let opposite = if recipient == moving { other } else { moving };
-                    self.push_body(opposite, false, bodies, previous_positions);
+                    self.push_body(opposite, false, bodies, previous);
                 }
             }
         }
@@ -169,8 +155,7 @@ fn overlap(
         let reach = f64::from(radius) + f64::from(other_radius);
         let vertical = ((point[1] - center[1]).abs() - half_height - other.half_height).max(0.);
         // Preserve depth until the movement-clearance branch has been selected.
-        let distance = (f64::from(center[0]) - f64::from(point[0]))
-            .hypot(f64::from(center[2]) - f64::from(point[2]));
+        let distance = crate::distance::planar_gap64(center, point);
         (f64::from(vertical) <= reach && distance <= reach).then_some(reach - distance)
     })
 }

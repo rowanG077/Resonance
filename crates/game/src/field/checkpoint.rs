@@ -49,64 +49,30 @@ impl FieldSession {
     }
 
     pub(super) fn player_menu_checkpoint(&self) -> Result<FieldCheckpoint> {
-        ensure!(
-            !self.events.battle_pending(),
-            "checkpoint unavailable during battle"
-        );
-        ensure!(
-            self.authored_entry.is_none(),
-            "checkpoint unavailable before an authored entry event"
-        );
-        ensure!(
-            self.active_skit.is_none() && self.events.world.skit_request.is_none(),
-            "checkpoint unavailable during skit playback"
-        );
-        ensure!(
-            !self.menu_is_open() && self.events.world.menu_request.is_none(),
-            "checkpoint unavailable while a menu is open"
-        );
+        use resonance_events::dialogue::flags::NON_MODAL;
         let world = &self.events.world;
-        ensure!(
-            world
-                .actors
-                .get(&world.controlled_actor)
-                .is_none_or(|actor| { !self.player_movement.sliding(actor) }),
-            "checkpoint unavailable while sliding"
-        );
-        ensure!(
-            !world.menu_blocked(),
-            "checkpoint unavailable while a field effect owns the menu"
-        );
-        ensure!(
-            world.field_transition.is_none() && world.world_transition.is_none(),
-            "checkpoint unavailable during a field transition"
-        );
-        ensure!(
-            !world.blocked_by_movie(),
-            "checkpoint unavailable during a movie"
-        );
-        ensure!(
-            self.events.player_has_control(),
-            "checkpoint unavailable during a scripted event"
-        );
-        ensure!(
-            !self.events.control_handoff_pending(),
-            "checkpoint unavailable during a control handoff"
-        );
-        ensure!(
-            world.dialogue.values().all(|d| {
-                !d.operation.is_pending()
-                    || d.flags & resonance_events::dialogue::flags::NON_MODAL != 0
-            }) && world.choices.values().all(|c| !c.operation.is_pending()),
-            "checkpoint unavailable during dialogue or a choice"
-        );
-        ensure!(
-            world
-                .fade
-                .as_ref()
-                .is_none_or(|fade| world.tick >= fade.start_tick.saturating_add(fade.duration)),
-            "checkpoint unavailable during a scene fade"
-        );
+        let player = super::player(world);
+        // Evaluate in priority order, reporting the first service that owns control.
+        macro_rules! blocked {
+            ($($condition:expr => $reason:literal;)+) => {
+                $(ensure!(!($condition), concat!("checkpoint unavailable ", $reason));)+
+            }
+        }
+        blocked! {
+            self.events.battle_pending() => "during battle";
+            self.authored_entry.is_some() => "before an authored entry event";
+            self.active_skit.is_some() || world.skit_request.is_some() => "during skit playback";
+            self.menu_is_open() || world.menu_request.is_some() => "while a menu is open";
+            player.is_some_and(|a| self.player_movement.sliding(a)) => "while sliding";
+            world.menu_blocked() => "while a field effect owns the menu";
+            transitioning(world) => "during a field transition";
+            world.blocked_by_movie() => "during a movie";
+            !self.events.player_has_control() => "during a scripted event";
+            self.events.control_handoff_pending() => "during a control handoff";
+            world.dialogue.values().any(|d| d.operation.is_pending() && d.flags & NON_MODAL == 0)
+                || crate::choice::pending_slot(world).is_some() => "during dialogue or a choice";
+            fading(world) => "during a scene fade";
+        }
         self.menu_checkpoint()
     }
 
@@ -114,10 +80,7 @@ impl FieldSession {
     /// The player menu applies its additional restrictions above.
     pub(super) fn menu_checkpoint(&self) -> Result<FieldCheckpoint> {
         let world = &self.events.world;
-        let actor = world
-            .actors
-            .get(&world.controlled_actor)
-            .context("controlled actor is missing")?;
+        let actor = player(world).context("controlled actor is missing")?;
         ensure!(
             actor.visible
                 && actor.position.iter().all(|v| v.is_finite())
@@ -198,10 +161,6 @@ impl FieldCheckpoint {
             "saved field differs from prepared field"
         );
         Ok(FieldEntry {
-            effect_palette: Default::default(),
-            rising_light_destination: None,
-            services: None,
-            attachments: Default::default(),
             allow_incomplete_scripts: self.allow_incomplete_scripts,
             kind: if self.starts_new_game_plus() {
                 super::EntryKind::Arrival
@@ -211,16 +170,11 @@ impl FieldCheckpoint {
             play_time: crate::clock::PlayTime::resume(self.played_ticks),
             persistent: self.progress.into_state(&data)?,
             data: Some(data),
-            menu_data: None,
-            menu_files: Default::default(),
-            menu_scripts: None,
-            skits: None,
-            text: Default::default(),
             available_fields,
             position: self.position,
             heading: self.heading,
-            idle_animation: None,
             camera: self.camera.map(super::CameraEntry::Restore),
+            ..Default::default()
         })
     }
 }

@@ -13,9 +13,21 @@ pub(crate) fn normalize(vector: [f32; 3]) -> [f32; 3] {
     Vec3::from_array(vector).normalize_or_zero().to_array()
 }
 
+pub(crate) fn planar_delta(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [a[0] - b[0], 0., a[2] - b[2]]
+}
+pub(crate) fn planar_gap(a: [f32; 3], b: [f32; 3]) -> f32 {
+    length(planar_delta(a, b))
+}
+
+/// Target selection and capsule reach subtract positions at double precision.
+pub(crate) fn planar_gap64(a: [f32; 3], b: [f32; 3]) -> f64 {
+    (f64::from(a[0]) - f64::from(b[0])).hypot(f64::from(a[2]) - f64::from(b[2]))
+}
+
 /// Preserve the previous facing when two ground positions nearly coincide.
 pub(crate) fn planar_direction(a: [f32; 3], b: [f32; 3], previous: [f32; 3]) -> [f32; 3] {
-    let delta = Vec3::new(a[0] - b[0], 0., a[2] - b[2]);
+    let delta = Vec3::from_array(planar_delta(a, b));
     if delta.length() >= 0.5 {
         delta.normalize_or_zero().to_array()
     } else {

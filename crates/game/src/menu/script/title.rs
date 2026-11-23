@@ -66,19 +66,18 @@ impl TitleController {
             destination: None,
         });
         let step = self.task.advance_action(sample, action)?;
-        let request = self
+        let state = self
             .task
             .0
             .scripts
             .title
             .take()
-            .context("missing title sample")?
-            .destination;
+            .context("missing title sample")?;
         if step.closed {
             self.restart(next)?;
         }
         *session = next;
-        Ok((request, step.cue))
+        Ok((state.destination, step.cue))
     }
 }
 
@@ -88,10 +87,11 @@ const DESTINATION: Type = variants! {
 };
 
 impl Host<'_> {
-    fn title_sample(&mut self) -> Result<&mut State, String> {
-        if self.key.as_str() != SCREEN || !self.root {
-            return Err("only the title selector can read the title sample".into());
-        }
+    fn title_sample(&mut self) -> Reply<&mut State> {
+        reject!(
+            self.key.as_str() != SCREEN || !self.root,
+            "only the title selector can read the title sample"
+        );
         self.menu
             .scripts
             .title
@@ -117,18 +117,13 @@ menu_api! {
     title::launch(destination: DESTINATION) => |h| {
         h.require_writable()?;
         let s = h.title_sample()?;
-        if s.input.is_none() {
-            return Err("cannot launch from the opening title layout".into());
-        }
-        if s.destination.is_some() {
-            return Err("only one title launch is allowed per tick".into());
-        }
+        reject!(s.input.is_none(), "cannot launch from the opening title layout");
+        reject!(s.destination.is_some(), "only one title launch is allowed per tick");
         s.destination = Some(match destination {
             1 => TitleAction::NewGame,
             2 => TitleAction::Load,
             3 => TitleAction::Customize,
             _ => return Err("unknown title destination".into()),
         });
-        Ok(DONE)
     };
 }

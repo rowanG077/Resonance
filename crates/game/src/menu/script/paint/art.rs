@@ -2,7 +2,10 @@
 //! The atlas indices and the text or assets selected by the script stay dynamic.
 use anyhow::{Context, Result, bail, ensure};
 use resonance_content::{input::StandardAction as Button, menu::Sprite};
-use symphonia_script::authored::Type;
+use symphonia_script::authored::{
+    Type,
+    Type::{Bool, F32, I32},
+};
 
 // The VM passes every geometry operand as raw f32 bits. Check the same
 // bounds for every primitive, including fractional and negative positions.
@@ -62,27 +65,18 @@ pub fn half_cells(text: &str) -> i32 {
         .sum()
 }
 
-const ATLAS_REGION: Type = Type::Array {
-    element: &Type::I32,
-    len: 4,
-};
+const ATLAS_REGION: Type = super::super::array(&I32, 4);
+pub(in crate::menu::script) const F32X4: Type = super::super::array(&F32, 4);
 
-pub(super) const TEXTURE: Type = variants!(
+pub(super) const TEXTURE: Type = variants! {
     "game::paint::Texture",
-    Atlas(ATLAS_REGION, Type::I32) = 0,
-    Layer(Type::I32, Type::I32, Type::F32, Type::F32) = 1,
-    Map(Type::I32) = 2,
-    Illustration(Type::I32) = 3,
-    RotatedAtlas(
-        ATLAS_REGION,
-        Type::I32,
-        Type::F32,
-        Type::F32,
-        Type::F32,
-        Type::F32
-    ) = 4,
-    Screenshot(Type::I32) = 5,
-);
+    Atlas(ATLAS_REGION, I32) = 0,
+    Layer(I32, I32, F32, F32) = 1,
+    Map(I32) = 2,
+    Illustration(I32) = 3,
+    RotatedAtlas(ATLAS_REGION, I32, F32, F32, F32, F32) = 4,
+    Screenshot(I32) = 5,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Rotation {
@@ -156,77 +150,86 @@ impl Texture {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Font {
-    Dialogue,
-    Hud,
-}
-pub(in crate::menu::script) const FONT: Type = variants!("game::paint::Font", Font, Dialogue, Hud);
-
-pub fn font(tag: i32) -> Result<Font> {
-    [Font::Dialogue, Font::Hud]
-        .get(tag as usize)
-        .copied()
-        .context("invalid paint Font")
-}
-
-pub(in crate::menu::script) const WINDOW: Type = variants!(
-    "game::paint::WindowStyle",
-    Normal = 0,
-    Popup = 1,
-    Dim = 2,
-    Rgba(Type::I32, Type::I32, Type::I32, Type::I32) = 3,
-    Backing(Type::I32) = 4,
-);
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum WindowStyle {
-    Normal,
-    Popup,
-    Dim,
-    Rgba([u8; 4]),
-    Backing(u8),
-}
-pub(in crate::menu::script) const CURSOR: Type = variants!(
-    "game::paint::Cursor",
-    Animated = 0,
-    Fixed(Type::I32) = 1,
-    Trail(Type::I32) = 2,
-);
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Cursor {
-    Animated,
-    Fixed(u8),
-    Trail(u8),
+// A drawing variant has a script payload, a validated Rust representation
+// and one conversion between them. The VM has checked the packet width.
+macro_rules! drawing {
+    ($(#[$meta:meta])* $kind:ident = $name:ident;
+     $vis:vis fn $decode:ident($tag:ident $(, $arg:ident)*) $invalid:literal; $(let $local:ident = $check:expr;)?
+     $($n:literal $([$($param:expr),+])? => $case:ident
+        $(($($ty:ty),+))? $({$($field:ident: $value:ty),+})?
+        $(if $guard:expr)? => $body:expr;)+) => {
+        pub(in crate::menu::script) const $kind: Type = variants!(
+            concat!("game::paint::", stringify!($name)), $($case $(($($param),+))? = $n),+
+        );
+        $(#[$meta])*
+        pub enum $name {
+            $($case $(($($ty),+))? $({ $($field: $value),+ })?),+
+        }
+        $vis fn $decode($tag: i32, $($arg: i32),*) -> Result<$name> {
+            use $name::*;
+            $(let $local = $check;)?
+            Ok(match $tag {
+                $($n $(if $guard)? => $body,)+
+                _ => bail!($invalid),
+            })
+        }
+    };
 }
 
-pub(in crate::menu::script) const AREA: Type = variants!(
+drawing! {
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    FONT = Font;
+    pub fn font(tag) "invalid paint Font";
+    0 => Dialogue => Dialogue;
+    1 => Hud => Hud;
+}
+
+drawing! {
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    WINDOW = WindowStyle;
+    pub(in crate::menu::script) fn window(tag, r, g, b, a) "invalid window style";
+    0 => Normal => Normal;
+    1 => Popup => Popup;
+    2 => Dim => Dim;
+    3 [I32, I32, I32, I32] => Rgba([u8; 4]) => Rgba(rgba([r, g, b, a])?);
+    4 [I32] => Backing(u8) => Backing(r.try_into().context("invalid backing opacity")?);
+}
+
+pub(in crate::menu::script) fn rgba(channels: [i32; 4]) -> Result<[u8; 4]> {
+    let [r, g, b, a] = channels.map(|v| u8::try_from(v).context("menu color outside 0..255"));
+    Ok([r?, g?, b?, a?])
+}
+
+drawing! {
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    CURSOR = Cursor;
+    pub(in crate::menu::script) fn cursor(tag, opacity) "invalid cursor style";
+    let alpha = u8::try_from(opacity).context("invalid cursor opacity")?;
+    0 => Animated => Animated;
+    1 [I32] => Fixed(u8) => Fixed(alpha);
+    2 [I32] => Trail(u8) => Trail(alpha);
+}
+
+pub(in crate::menu::script) const AREA: Type = variants! {
     "game::paint::Area",
-    Screen = 0,
-    Rect(Type::F32, Type::F32, Type::F32, Type::F32) = 1,
-    Edges(Type::F32, Type::F32, Type::F32, Type::F32) = 2,
-);
-pub(in crate::menu::script) const BRUSH: Type = variants!(
-    "game::paint::Brush",
-    Solid(Type::F32, Type::F32, Type::F32, Type::F32) = 0,
-    Gradient(Type::I32, Type::I32, Type::I32, Type::I32) = 1,
-    Shade(Type::Bool) = 2,
-    Overlay(Type::F32, Type::F32, Type::F32, Type::F32) = 3,
-    Texture(Type::I32, Type::I32, Type::I32) = 4,
-    Bar(Type::I32, Type::I32) = 5,
-    Number(Type::I32, Type::I32) = 6,
-    Selection(Type::I32, Type::I32) = 7,
-);
+    Screen = 0, Rect(F32, F32, F32, F32) = 1, Edges(F32, F32, F32, F32) = 2,
+};
 
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub enum Brush {
-    Solid([f32; 4]),
-    Gradient([[f32; 4]; 4]),
-    Shade(bool),
-    Overlay([f32; 4]),
-    Texture(usize, u32, u32),
-    Bar(usize, u8),
-    Number(usize, u32),
-    Selection(i32, u8),
+drawing! {
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    BRUSH = Brush;
+    fn brush(tag, a, b, c, d) "invalid brush";
+    0 [F32, F32, F32, F32] => Solid([f32; 4]) => Solid(color(a, b, c, d)?);
+    // Authors pass the corners in reading order. Quad vertices wind clockwise.
+    1 [I32, I32, I32, I32] => Gradient([[f32; 4]; 4]) =>
+        Gradient([a, b, d, c].map(|v| v.to_be_bytes().map(|n| f32::from(n) / 255.)));
+    2 [Bool] => Shade(bool) => Shade(a != 0);
+    3 [F32, F32, F32, F32] => Overlay([f32; 4]) => Overlay(color(a, b, c, d)?);
+    4 [I32, I32, I32] => Texture(usize, u32, u32) if c <= b =>
+        Texture(a.try_into()?, b.try_into()?, c.try_into()?);
+    5 [I32, I32] => Bar(usize, u8) => Bar(a.try_into()?, b.try_into()?);
+    6 [I32, I32] => Number(usize, u32) => Number(a.try_into()?, b.try_into()?);
+    7 [I32, I32] => Selection(i32, u8) if (-1..=8).contains(&a) => Selection(a, b.try_into()?);
 }
 
 pub(in crate::menu::script) fn quad(args: &[i32]) -> Result<super::Draw> {
@@ -242,47 +245,34 @@ pub(in crate::menu::script) fn quad(args: &[i32]) -> Result<super::Draw> {
         2 => Some(corners(x, y, w, h)?),
         _ => bail!("invalid drawing area"),
     };
-    let brush = match tag {
-        0 => Brush::Solid(color(a, b, c, d)?),
-        // Authors pass the corners in reading order. Quad vertices wind clockwise.
-        1 => Brush::Gradient([a, b, d, c].map(|v| v.to_be_bytes().map(|n| f32::from(n) / 255.))),
-        2 => Brush::Shade(a != 0),
-        3 => Brush::Overlay(color(a, b, c, d)?),
-        4 if c <= b => Brush::Texture(a.try_into()?, b.try_into()?, c.try_into()?),
-        5 => Brush::Bar(a.try_into()?, b.try_into()?),
-        6 => Brush::Number(a.try_into()?, b.try_into()?),
-        7 if (-1..=8).contains(&a) => Brush::Selection(a, b.try_into()?),
-        _ => bail!("invalid brush"),
-    };
     Ok(super::Draw::Quad {
         bounds,
-        brush,
+        brush: brush(tag, a, b, c, d)?,
         skew: at(skew, 0)?[0],
     })
 }
 
-pub(in crate::menu::script) const SPRITE: Type = Type::Enum {
-    name: "game::paint::Sprite",
-    variants: Sprite::SCRIPT_VARIANTS,
-};
-
-pub fn sprite(tag: i32) -> Result<Sprite> {
-    Sprite::ALL
-        .get(tag as usize)
-        .copied()
-        .context("invalid paint Sprite")
+macro_rules! atlas_enum {
+    ($id:ident, $ty:ident, $decode:ident) => {
+        pub(in crate::menu::script) const $id: Type = Type::Enum {
+            name: concat!("game::paint::", stringify!($ty)),
+            variants: $ty::SCRIPT_VARIANTS,
+        };
+        pub fn $decode(tag: i32) -> Result<$ty> {
+            $ty::ALL
+                .get(tag as usize)
+                .copied()
+                .context(concat!("invalid paint ", stringify!($ty)))
+        }
+    };
 }
+atlas_enum!(SPRITE, Sprite, sprite);
+atlas_enum!(BUTTON, Button, button);
 
-pub(in crate::menu::script) const F32X4: Type = Type::Array {
-    element: &Type::F32,
-    len: 4,
-};
-pub(in crate::menu::script) const SPRITE_STYLE: Type = variants!(
+pub(in crate::menu::script) const SPRITE_STYLE: Type = variants! {
     "game::paint::SpriteStyle",
-    Whole(F32X4) = 0,
-    Region(F32X4, F32X4, F32X4) = 1,
-    Ellipse(F32X4) = 2,
-);
+    Whole(F32X4) = 0, Region(F32X4, F32X4, F32X4) = 1, Ellipse(F32X4) = 2,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum SpriteStyle {
@@ -328,75 +318,24 @@ impl Blit {
     }
 }
 
-pub(in crate::menu::script) const BUTTON: Type = Type::Enum {
-    name: "game::paint::Button",
-    variants: Button::SCRIPT_VARIANTS,
-};
-
-pub fn button(tag: i32) -> Result<Button> {
-    Button::ALL
-        .get(tag as usize)
-        .copied()
-        .context("invalid paint Button")
+drawing! {
+    PORTRAIT = Portrait;
+    pub fn portrait(tag, i, j) "invalid portrait source";
+    0 [I32] => Party(usize) => Party(i.try_into()?);
+    1 [I32, I32] => Saved(i32, usize) => Saved(i, j.try_into()?);
+    2 [I32] => Member(usize) => Member(i.try_into()?);
+    3 [I32] => Doll(usize) => Doll(i.try_into()?);
 }
 
-pub(super) const PORTRAIT: Type = variants!(
-    "game::paint::Portrait",
-    Party(Type::I32) = 0,
-    Saved(Type::I32, Type::I32) = 1,
-    Member(Type::I32) = 2,
-    Doll(Type::I32) = 3,
-);
-
-pub enum Portrait {
-    Party(usize),
-    Saved(i32, usize),
-    Member(usize),
-    Doll(usize),
-}
-
-pub fn portrait(tag: i32, i: i32, j: i32) -> Result<Portrait> {
-    Ok(match tag {
-        0 => Portrait::Party(i.try_into()?),
-        1 => Portrait::Saved(i, j.try_into()?),
-        2 => Portrait::Member(i.try_into()?),
-        3 => Portrait::Doll(i.try_into()?),
-        _ => bail!("invalid portrait source"),
-    })
-}
-
-pub(super) const BINDING_SOURCE: Type = variants!(
-    "game::paint::BindingSource",
-    Action(Type::I32) = 0,
-    Arte(Type::I32, Type::I32, Type::I32) = 1,
-    KeyCapture = 2,
-    ArteCapture = 3
-);
-
-#[derive(Debug, PartialEq, Eq)]
-pub enum BindingSource {
-    Action(Button),
-    Arte {
-        owner: usize,
-        caster: usize,
-        id: u16,
-    },
-    KeyCapture,
-    ArteCapture,
-}
-
-pub fn binding_source(tag: i32, index: i32, caster: i32, id: i32) -> Result<BindingSource> {
-    Ok(match tag {
-        0 => BindingSource::Action(button(index)?),
-        1 => BindingSource::Arte {
-            owner: index.try_into()?,
-            caster: caster.try_into()?,
-            id: id.try_into()?,
-        },
-        2 => BindingSource::KeyCapture,
-        3 => BindingSource::ArteCapture,
-        _ => bail!("invalid binding source"),
-    })
+drawing! {
+    #[derive(Debug, PartialEq, Eq)]
+    BINDING_SOURCE = BindingSource;
+    pub fn binding_source(tag, index, caster, id) "invalid binding source";
+    0 [I32] => Action(Button) => Action(button(index)?);
+    1 [I32, I32, I32] => Arte { owner: usize, caster: usize, id: u16 } =>
+        Arte { owner: index.try_into()?, caster: caster.try_into()?, id: id.try_into()? };
+    2 => KeyCapture => KeyCapture;
+    3 => ArteCapture => ArteCapture;
 }
 
 #[cfg(test)]

@@ -86,19 +86,18 @@ fn menu_library(mut files: BTreeMap<String, Arc<[u8]>>) -> Result<Library> {
 impl Catalog {
     /// Public field services are independent of the controller's asset key.
     pub(super) fn destination(&self, key: &Key) -> Result<Option<Page>> {
-        let access = self
+        let screen = self
             .screens
             .get(key)
-            .with_context(|| format!("unknown menu screen {key}"))?
-            .access;
+            .with_context(|| format!("unknown menu screen {key}"))?;
+        let access = screen.access;
         ensure!(
             access != Service::Scene,
             "page operation unavailable on {key}"
         );
         Ok(Page::EDITORS
             .iter()
-            .find(|(service, _)| *service == access)
-            .map(|(_, page)| *page))
+            .find_map(|&(id, page)| (id == access).then_some(page)))
     }
 
     pub(super) fn automatic_editor(&self, key: &Key) -> bool {
@@ -231,6 +230,12 @@ impl Catalog {
         Ok(catalog)
     }
 
+    pub(super) fn program(&self, key: &Key) -> Result<&Arc<Program>> {
+        self.programs
+            .get(key)
+            .with_context(|| format!("unprepared menu screen {key}"))
+    }
+
     /// Both static linking and dynamic dispatch use the final installed
     /// controller. Check the contract before changing any caller state.
     pub(super) fn controller(
@@ -239,10 +244,7 @@ impl Catalog {
         caller: Caller,
         expected: Option<&ScreenInterface>,
     ) -> Result<&Arc<Program>> {
-        let target = self
-            .programs
-            .get(key)
-            .with_context(|| format!("unprepared menu screen {key}"))?;
+        let target = self.program(key)?;
         let actual = interface(target);
         ensure!(
             expected == actual,
@@ -267,11 +269,7 @@ impl Catalog {
         let Some(module) = program.authored() else {
             return Ok(());
         };
-        for asset in module
-            .assets
-            .iter()
-            .filter(|asset| asset.kind == SCREEN_KIND)
-        {
+        for asset in module.assets.iter().filter(|a| a.kind == SCREEN_KIND) {
             self.controller(
                 &Key::new(&asset.path)?,
                 caller,
@@ -292,7 +290,7 @@ impl Catalog {
     }
 }
 
-fn interface(program: &Program) -> Option<&ScreenInterface> {
+pub(super) fn interface(program: &Program) -> Option<&ScreenInterface> {
     program.authored()?.screen.as_deref()
 }
 
@@ -358,29 +356,20 @@ impl Resources for ScreenResources<'_> {
     }
 
     fn substitution(&mut self, ty: Type) -> Result<()> {
+        use TextReferenceKind::*;
+        use resonance_content::{characters, items};
+        let library = self.library;
         match ty {
             Type::I32 => self.message("0123456789-")?,
             Type::TextReference {
-                kind: TextReferenceKind::Character,
-                ..
+                kind: Character, ..
             } => {
-                for character in self
-                    .library
-                    .catalogue::<resonance_content::characters::Entry>()?
-                    .values()
-                {
+                for character in library.catalogue::<characters::Entry>()?.values() {
                     self.message(&character.name)?;
                 }
             }
-            Type::TextReference {
-                kind: TextReferenceKind::Item,
-                ..
-            } => {
-                for item in self
-                    .library
-                    .catalogue::<resonance_content::items::Entry>()?
-                    .values()
-                {
+            Type::TextReference { kind: Item, .. } => {
+                for item in library.catalogue::<items::Entry>()?.values() {
                     if let Some(name) = item.text["name"].as_str() {
                         self.message(name)?;
                     }

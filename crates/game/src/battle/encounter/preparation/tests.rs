@@ -420,7 +420,7 @@ fn optional_body_art_preserves_placement_casting_items_and_results() -> Result<(
                 }
                 Body => {
                     for actor in &mut inputs.party_actors {
-                        actor.source.body.skeleton.bones[0].parent = Some(0);
+                        Arc::make_mut(&mut actor.source).body.skeleton.bones[0].parent = Some(0);
                     }
                     for source in inputs
                         .enemy_inputs

@@ -1,11 +1,11 @@
-use crate::GameWorld;
-use crate::ResourceLibrary;
+use crate::{GameWorld, ResourceLibrary};
 mod queue;
+use crate::Operation;
 use crate::prediction::Fork;
 use crate::wait::Wait;
 use anyhow::{Context, Result, ensure};
 use queue::Tasks;
-pub(crate) use queue::{NativeHost, Spawn};
+pub(crate) use queue::{ChildStart, NativeHost};
 use std::{ops::Range, sync::Arc};
 use symphonia_constants::{EventKind, GlobalId};
 use symphonia_script::scenario::known_global_address;
@@ -28,7 +28,7 @@ struct Instance {
 
 enum Callback {
     // A queued interaction keeps its actor handle until the first dispatch.
-    Owned(crate::Operation, Option<i32>),
+    Owned(Operation, Option<i32>),
     Trigger,
 }
 
@@ -175,7 +175,7 @@ impl EventRuntime {
 
     /// Authored tasks own their compiled templates until the task completes.
     pub fn authored_task_active(&self) -> bool {
-        self.instances.iter().flatten().any(Instance::is_authored)
+        self.active().any(Instance::is_authored)
     }
 
     /// Native calls resolve messages through their owning scene. Keep the
@@ -288,12 +288,9 @@ impl EventRuntime {
     /// Current party selections use the ordinary resource worker before actor replacement.
     pub fn prepare_costumes(&mut self) -> Result<bool> {
         use resonance_content::field::document::ResourceSelection;
-        let Some(party) = &self.world.party else {
+        let Some(party) = self.world.party.as_ref().filter(|p| !p.members.is_empty()) else {
             return Ok(self.world.resource_requests.is_empty());
         };
-        if party.members.is_empty() {
-            return Ok(self.world.resource_requests.is_empty());
-        }
         let library = self.resources.namespace().map_err(anyhow::Error::msg)?;
         let models = party
             .members
@@ -341,27 +338,19 @@ impl EventRuntime {
         let Some(party) = self.world.party.as_mut() else {
             return Ok(());
         };
-        let current = self
-            .world
-            .actors
-            .get(&self.world.controlled_actor)
-            .and_then(|actor| actor.character.as_ref());
+        let can_lead = |owner| {
+            party
+                .member(owner)
+                .is_some_and(crate::party::Member::can_lead_field)
+        };
+        let current = self.world.actors.get(&self.world.controlled_actor);
         if current
-            .and_then(|owner| party.member(owner))
-            .is_some_and(crate::party::Member::can_lead_field)
+            .and_then(|a| a.character.as_ref())
+            .is_some_and(can_lead)
         {
             return Ok(());
         }
-        if let Some(id) = party
-            .formation
-            .iter()
-            .find(|key| {
-                party
-                    .member(key)
-                    .is_some_and(crate::party::Member::can_lead_field)
-            })
-            .cloned()
-        {
+        if let Some(id) = party.formation.iter().find(|key| can_lead(key)).cloned() {
             party.field_leader = Some(id.clone());
             self.world.select_party_member(&self.resources, &id)?;
         }
@@ -497,12 +486,16 @@ impl EventRuntime {
         }
         Ok(())
     }
+    fn active(&self) -> impl Iterator<Item = &Instance> {
+        self.instances.iter().flatten()
+    }
+
     pub fn active_instances(&self) -> usize {
-        self.instances.iter().filter(|i| i.is_some()).count()
+        self.active().count()
     }
     /// A caller can still start a foreground scene immediately after releasing input.
     pub fn control_handoff_pending(&self) -> bool {
-        self.instances.iter().flatten().any(|i| {
+        self.active().any(|i| {
             matches!(
                 i.wait,
                 Some(Wait::ControlHandoff(_) | Wait::ControlReleased)
@@ -514,9 +507,7 @@ impl EventRuntime {
     }
     /// Read-only wait inventory for bounded replay failures and developer tools.
     pub fn pending_operations(&self) -> Vec<String> {
-        self.instances
-            .iter()
-            .flatten()
+        self.active()
             .filter_map(|instance| {
                 if let Some(handle) = instance.join {
                     return Some(format!(
@@ -542,7 +533,7 @@ impl EventRuntime {
         Ok(())
     }
 
-    fn screen_caller(&mut self, operation: &crate::Operation) -> Option<&mut Instance> {
+    fn screen_caller(&mut self, operation: &Operation) -> Option<&mut Instance> {
         self.instances.iter_mut().flatten().find(|instance| {
             instance.is_authored()
                 && matches!(&instance.wait, Some(Wait::Result(op)) if op.same_token(operation))
@@ -552,22 +543,18 @@ impl EventRuntime {
     /// A failed or abandoned screen has no value for its suspended task.
     /// Retire the whole authored call tree, including any parent awaiting
     /// the task. Leaving a cancelled wait in place would fail the next tick.
-    pub fn cancel_screen(&mut self, operation: &crate::Operation) {
+    pub fn cancel_screen(&mut self, operation: &Operation) {
         if matches!(
             operation.progress().outcome,
             Some(crate::Outcome::Completed(_))
         ) {
             return;
         }
-        let caller = self
-            .instances
-            .iter()
-            .flatten()
-            .find(|instance| match &instance.wait {
-                Some(Wait::Result(op)) => instance.is_authored() && op.same_token(operation),
-                Some(Wait::Menu(op) | Wait::ReturnZero(op)) => op.same_token(operation),
-                _ => false,
-            });
+        let caller = self.active().find(|instance| match &instance.wait {
+            Some(Wait::Result(op)) => instance.is_authored() && op.same_token(operation),
+            Some(Wait::Menu(op) | Wait::ReturnZero(op)) => op.same_token(operation),
+            _ => false,
+        });
         if let Some(caller) = caller {
             if caller.task_owned() {
                 self.cancel_task(self.tasks.root(caller.handle));
@@ -579,7 +566,7 @@ impl EventRuntime {
 
     /// A scalar answer is consumed through the normal service wait on the
     /// next tick. Like a typed reply it must belong to this particular fork.
-    pub fn finish_screen_choice(&mut self, operation: &crate::Operation, value: i32) -> Result<()> {
+    pub fn finish_screen_choice(&mut self, operation: &Operation, value: i32) -> Result<()> {
         self.screen_caller(operation)
             .context("screen caller is no longer waiting")?;
         operation.complete(Some(value)).map_err(anyhow::Error::msg)
@@ -587,11 +574,7 @@ impl EventRuntime {
 
     /// Deliver the typed reply to the suspended VM. Execution resumes on the
     /// next event update, exactly as with a scalar service completion.
-    pub fn finish_screen(
-        &mut self,
-        operation: &crate::Operation,
-        values: &[NativeValue],
-    ) -> Result<()> {
+    pub fn finish_screen(&mut self, operation: &Operation, values: &[NativeValue]) -> Result<()> {
         let caller = self
             .screen_caller(operation)
             .context("screen caller is no longer waiting")?;
@@ -681,9 +664,7 @@ impl EventRuntime {
             && self.world.battle_request.is_none()
             && self.world.screen_request.is_none()
             && !self
-                .instances
-                .iter()
-                .flatten()
+                .active()
                 .any(|instance| matches!(instance.wait, Some(Wait::Battle(_))))
             && self.interaction.is_none()
             && self.world.field_exit.is_none()
@@ -692,7 +673,7 @@ impl EventRuntime {
     /// its operation allows the next field update to resume the caller.
     pub fn battle_pending(&self) -> bool {
         self.world.battle_request.as_ref().is_some_and(|r| r.is_pending())
-            || self.instances.iter().flatten().any(|instance| {
+            || self.active().any(|instance| {
                 matches!(&instance.wait, Some(Wait::Battle(operation)) if operation.is_pending())
             })
     }
@@ -716,24 +697,7 @@ impl EventRuntime {
     }
     pub fn save_progress(&self) -> Result<crate::SavedProgress> {
         ensure!(!self.failed, "cannot save a failed event runtime");
-        let mut party = self
-            .world
-            .party
-            .clone()
-            .context("party has not been initialized")?;
-        let (script_globals, script_assets) =
-            crate::persistent::capture_script_memory(&self.memory, &mut party)?;
-        Ok(crate::SavedProgress {
-            script_globals,
-            script_assets,
-            party,
-            event_flags: self.world.event_flags.clone(),
-            script_state: self.world.script_state.clone(),
-            event_records: self.world.event_records.clone(),
-            random_state: self.world.random_state,
-            gameplay_random: self.world.gameplay_random,
-            tick: self.world.tick,
-        })
+        self.world.save_progress(&self.memory)
     }
     /// Prepare a field entry without retiring the live scene. The caller cancels
     /// it only after the destination accepts this state; field-local bytes reset.
@@ -741,16 +705,7 @@ impl EventRuntime {
         ensure!(!self.failed, "cannot transfer a failed event runtime");
         let mut memory = Memory::default();
         memory.copy_from(&self.memory, Self::PERSISTENT_MEMORY)?;
-        Ok(crate::PersistentState {
-            memory,
-            gameplay_random: self.world.gameplay_random,
-            party: self.world.party.clone(),
-            event_flags: self.world.event_flags.clone(),
-            script_state: self.world.script_state.clone(),
-            event_records: self.world.event_records.clone(),
-            random_state: self.world.random_state,
-            tick: self.world.tick,
-        })
+        Ok(self.world.persistent_state(memory))
     }
     /// Actor interaction entries use registry kind zero. Input selection and
     /// reachability belong to the game layer; the scheduler owns exclusivity
@@ -770,9 +725,7 @@ impl EventRuntime {
         if !self.has_interaction(actor) {
             return Ok(false);
         }
-        let Ok(key) = u32::try_from(actor) else {
-            return Ok(false);
-        };
+        let key = actor as u32; // has_interaction verified the registry key.
         let resources = self.resources.clone();
         // Follow the scenario's actor_exists check even for invisible anchors.
         let present = |id: &i32| self.world.actors.get(id).is_some_and(|a| !a.retiring);
@@ -780,11 +733,7 @@ impl EventRuntime {
             .interactions
             .iter()
             .find(|(binding, _)| binding.actors.iter().copied().find(present) == Some(actor));
-        let station = self
-            .world
-            .actors
-            .get(&actor)
-            .is_some_and(|a| a.ring_station);
+        let station = self.world.actors[&actor].ring_station;
         if interaction.is_some() || station {
             if !self.player_has_control() {
                 return Ok(false);
@@ -815,10 +764,8 @@ impl EventRuntime {
             return Ok(());
         };
         party.step_encounter_modifier(self.world.tick);
-        let Some(data) = &self.resources.session_data else {
-            return Ok(());
-        };
-        let Some(field) = &self.world.current_field else {
+        let (Some(data), Some(field)) = (&self.resources.session_data, &self.world.current_field)
+        else {
             return Ok(());
         };
         if party
@@ -828,12 +775,10 @@ impl EventRuntime {
             .map_err(anyhow::Error::msg)?
             .is_some()
         {
-            self.world.audio_commands.push(crate::AudioCommand::Sound {
-                id: resonance_content::field_audio::ServiceCue::TreasureReward as i16,
-                volume: 127,
-                pan: 64,
-                slot: None,
-            });
+            self.world.service_sound(
+                resonance_content::field_audio::ServiceCue::TreasureReward,
+                127,
+            );
         }
         Ok(())
     }
@@ -880,11 +825,11 @@ impl EventRuntime {
         &mut self,
         hit: crate::ring::Hit,
         secondary: bool,
-    ) -> Result<Option<crate::Operation>> {
+    ) -> Result<Option<Operation>> {
         self.queue_ring_callback_with_control(hit, secondary, false)
     }
 
-    pub(crate) fn queue_radar_end_callback(&mut self) -> Result<Option<crate::Operation>> {
+    pub(crate) fn queue_radar_end_callback(&mut self) -> Result<Option<Operation>> {
         // Radar expiry gets one chance to start its callback. If a foreground
         // event owns the slot, drop the callback instead of retrying it later.
         if self.interaction.is_some()
@@ -901,9 +846,7 @@ impl EventRuntime {
     fn field_control_in_transition(&self) -> bool {
         self.world.transition_pending()
             || self
-                .instances
-                .iter()
-                .flatten()
+                .active()
                 .any(|instance| matches!(instance.wait, Some(Wait::ControlHandoff(_))))
     }
 
@@ -916,7 +859,7 @@ impl EventRuntime {
         hit: crate::ring::Hit,
         secondary: bool,
         take_control: bool,
-    ) -> Result<Option<crate::Operation>> {
+    ) -> Result<Option<Operation>> {
         let key = if secondary {
             crate::ring::SECONDARY_CALLBACK
         } else {
@@ -1017,13 +960,7 @@ impl EventRuntime {
         if !self.world.input_enabled || self.interaction.is_some() || self.battle_pending() {
             return Ok(false);
         }
-        if kind != 0
-            && self
-                .instances
-                .iter()
-                .flatten()
-                .any(Instance::trigger_callback)
-        {
+        if kind != 0 && self.active().any(Instance::trigger_callback) {
             return Ok(false);
         }
         let Some(pc) = self.program.event(kind, key) else {
@@ -1088,15 +1025,11 @@ impl EventRuntime {
 
     /// Whether a queued or suspended event is still executing.
     pub fn is_active(&self, handle: i32) -> bool {
-        self.instances.iter().flatten().any(|i| i.handle == handle)
+        self.active().any(|i| i.handle == handle)
     }
     /// Cancel an authored task and its descendants without retiring the field.
     pub fn cancel_authored(&mut self, handle: i32) -> Result<()> {
-        let active = self.instances.iter().any(|instance| {
-            instance
-                .as_ref()
-                .is_some_and(|instance| instance.handle == handle && instance.is_authored())
-        });
+        let active = self.active().any(|i| i.handle == handle && i.is_authored());
         ensure!(
             active || self.tasks.contains(handle),
             "authored event handle is not active"
@@ -1125,11 +1058,14 @@ impl EventRuntime {
             self.world.mapped_input_foreground = None;
             self.world.mapped_input_disabled = false;
         }
+        self.release_foreground(handle);
+        self.tasks.remove(handle);
+    }
+    fn release_foreground(&mut self, handle: i32) {
         if self.interaction == Some(handle) {
             self.interaction = None;
             self.world.input_enabled = !self.world.mapped_input_disabled;
         }
-        self.tasks.remove(handle);
     }
     fn finish_task(&mut self, handle: i32, result: Vec<NativeValue>) {
         for child in self.tasks.children(handle) {
@@ -1345,6 +1281,7 @@ impl EventRuntime {
             } else {
                 None
             };
+            let dialogue = world.speaking(id);
             let actor = world.actors.get_mut(&id).unwrap();
             // Automatic model lighting clears flashes. Emitters keep their tint
             // for particles created on later updates.
@@ -1363,10 +1300,6 @@ impl EventRuntime {
                     .field_camera
                     .as_ref()
                     .is_some_and(|camera| !camera.enemy_active(actor.position));
-            let dialogue = world.dialogue.values().any(|d| {
-                d.operation.is_pending()
-                    && matches!(d.anchor, crate::dialogue::DialogueAnchor::Actor(speaker) if speaker == id)
-            });
             let ambient = actor.step_autonomy(
                 (world.input_enabled || gripping_block && actor.enemy.is_some())
                     && !offscreen_enemy,
@@ -1390,6 +1323,7 @@ impl EventRuntime {
                 actor.step_motion(battle_space);
             }
             resolve_motion(world, id, previous);
+            let mut state = world.locomotion(id, dialogue, movement_speed, turn);
             let actor = world.actors.get_mut(&id).unwrap();
             if !ambient.movement_paused {
                 actor.finish_authored_motion(previous);
@@ -1414,20 +1348,8 @@ impl EventRuntime {
                 && !ambient.selecting
                 && let Some(model) = self.resources.actor_model(actor)
             {
-                actor.select_automatic_animation(
-                    model,
-                    world.tick,
-                    crate::animation::Locomotion {
-                        movement_speed,
-                        walking: ambient.walking,
-                        turn,
-                        dialogue,
-                        event_controlled: !world.input_enabled && id == world.controlled_actor,
-                        player_controlled: controlled,
-                        stride_scale: world.player_size.model_scale(),
-                        release: None,
-                    },
-                );
+                state.walking = ambient.walking;
+                actor.select_automatic_animation(model, world.tick, state);
             }
             // Field scripts run after actors and the camera. Reveal hidden models
             // on their next update, when a scripted camera cut also takes effect.
@@ -1609,42 +1531,32 @@ impl EventRuntime {
     /// Authored roots request control until released; their callbacks keep the
     /// lease while running, as do pending transfers from any child task.
     fn reconcile_control(&mut self) {
-        let needs_control = |instance: &Instance| {
-            instance.owned_callback()
-                || (instance.is_authored()
-                    && (matches!(instance.wait, Some(Wait::Transfer(_)))
-                        || self.tasks.root(instance.handle) == instance.handle
-                            && !self.tasks.control_released(instance.handle)))
-        };
+        // Keep native ownership and explicit input gates intact. Otherwise keep
+        // the current owner ahead of the first requesting task in slot order.
         if let Some(owner) = self.interaction {
-            let authored = self
-                .instances
-                .iter()
-                .flatten()
-                .any(|i| i.handle == owner && i.task_owned());
-            let requested = self
-                .instances
-                .iter()
-                .flatten()
-                .any(|i| self.tasks.root(i.handle) == owner && needs_control(i));
-            if authored && !requested {
-                self.interaction = None;
-                self.world.input_enabled = true;
-            } else if authored {
-                self.world.input_enabled = false;
+            if !self.active().any(|i| i.handle == owner && i.task_owned()) {
+                return;
+            }
+        } else if !self.world.input_enabled {
+            return;
+        }
+        let mut next = None;
+        for i in self.active() {
+            let root = self.tasks.root(i.handle);
+            let requested = i.owned_callback()
+                || (i.is_authored()
+                    && (matches!(i.wait, Some(Wait::Transfer(_)))
+                        || root == i.handle && !self.tasks.control_released(root)));
+            if requested {
+                if self.interaction == Some(root) {
+                    next = Some(root);
+                    break;
+                }
+                next.get_or_insert(root);
             }
         }
-        if self.interaction.is_none() && self.world.input_enabled {
-            self.interaction = self
-                .instances
-                .iter()
-                .flatten()
-                .find(|i| needs_control(i))
-                .map(|i| self.tasks.root(i.handle));
-            if self.interaction.is_some() {
-                self.world.input_enabled = false;
-            }
-        }
+        self.interaction = next;
+        self.world.input_enabled = next.is_none();
     }
 
     // Resolve foreground ownership after every task has had its turn. A battle
@@ -1690,100 +1602,6 @@ impl EventRuntime {
             break;
         }
         Ok(())
-    }
-
-    /// Deliver a completed service to the caller's ABI. A costume key needs
-    /// the live host to resolve its asset, so only that completion is deferred.
-    fn resume_wait(&mut self, instance: &mut Instance, wait: Wait) -> Result<Option<NativeValue>> {
-        use crate::{Outcome::Completed, dialogue::ChoiceExit};
-        let result = match wait {
-            Wait::ControlHandoff(_) => {
-                self.world.input_enabled = true;
-                None
-            }
-            Wait::CostumeChange {
-                character,
-                previous,
-                selected,
-                ..
-            } => {
-                ensure!(
-                    !instance.is_authored(),
-                    "native costume continuation belongs to a native caller"
-                );
-                self.resources
-                    .costume_model(&selected)
-                    .map_err(anyhow::Error::msg)?;
-                self.world
-                    .change_costume(&self.resources, &character, &previous, selected)?;
-                return Ok(Some(ResourceLibrary::asset(&previous)));
-            }
-            Wait::Result(operation) => {
-                let Some(Completed(value)) = operation.progress().outcome else {
-                    anyhow::bail!("service completed without a result");
-                };
-                value
-            }
-            Wait::ReturnZero(_) => Some(0),
-            Wait::Menu(operation) if !instance.is_authored() => {
-                ensure!(
-                    operation.progress().outcome == Some(Completed(Some(0))),
-                    "menu completed without its zero result"
-                );
-                for address in [0x24, 0x28] {
-                    self.memory.write(address, S32, 0)?;
-                }
-                Some(0)
-            }
-            Wait::Battle(operation) => {
-                let Some(Completed(Some(value))) = operation.progress().outcome else {
-                    anyhow::bail!("battle completed without a result");
-                };
-                crate::battle::Outcome::try_from(value).map_err(anyhow::Error::msg)?;
-                if !instance.is_authored() {
-                    self.memory.write(0x24, S32, value)?;
-                }
-                Some(value)
-            }
-            Wait::Choice { result, window } => {
-                let progress = result.progress();
-                let Some(Completed(Some(value))) = progress.outcome else {
-                    anyhow::bail!("choice completed without a selection");
-                };
-                let reason = ChoiceExit::try_from(progress.position).map_err(anyhow::Error::msg)?;
-                if instance.is_authored() {
-                    self.world
-                        .choices
-                        .retain(|_, c| c.operation.id() != result.id());
-                    if let Wait::Complete(notice) = *window {
-                        self.world
-                            .dialogue
-                            .retain(|_, d| d.operation.id() != notice.id());
-                    }
-                    // Authored choices return a one-based line, or zero when dismissed.
-                    Some(if reason == ChoiceExit::Confirm {
-                        value
-                    } else {
-                        0
-                    })
-                } else {
-                    // Native scripts read the line and exit reason separately.
-                    self.memory.write(
-                        0x24,
-                        S32,
-                        match reason {
-                            ChoiceExit::Confirm => 0,
-                            ChoiceExit::Cancel => 1,
-                            ChoiceExit::Timeout => -1,
-                        },
-                    )?;
-                    Some(value)
-                }
-            }
-            _ => None,
-        };
-        instance.vm.complete(result, &mut self.memory)?;
-        Ok(None)
     }
 
     fn execute(
@@ -1840,55 +1658,47 @@ impl EventRuntime {
                 self.instances[slot] = Some(instance);
                 continue;
             }
-            let mut deferred_costume = None;
-            if let Some(wait) = instance.wait.take() {
-                let battle_completed = matches!(&wait, Wait::Battle(_));
-                deferred_costume = self.resume_wait(&mut instance, wait)?;
-                if battle_completed && !self.world.restore_battle_music {
-                    // Live combat publishes its result before resuming the caller.
-                    // A debug bypass has no scene handoff and resumes immediately.
-                    self.instances[slot] = Some(instance);
-                    continue;
-                }
-            }
             let budget = if instance.is_authored() {
                 AUTHORED_BUDGET
             } else {
                 SCENARIO_BUDGET
             };
-            let (result, wait, commands) = {
-                let mut host = NativeHost {
-                    resolve_motion,
-                    world: &mut self.world,
-                    resources: &self.resources,
-                    program: &instance.program,
-                    scenario: &self.program,
-                    handle: instance.handle,
-                    tasks: &mut self.tasks,
-                    next_handle: &mut self.next_handle,
-                    event_actor: instance.event_actor,
-                    foreground: instance.background.is_none(),
-                    registers: &mut instance.registers,
-                    commands: Vec::new(),
-                    free_slots: self
-                        .instances
-                        .iter()
-                        .enumerate()
-                        .filter(|(index, entry)| *index != slot && entry.is_none())
-                        .fold(0, |slots, (index, _)| slots | 1 << index),
-                    wait: None,
-                };
-                if let Some(previous) = deferred_costume {
-                    instance
-                        .vm
-                        .complete_value(Some(previous), &host, &mut self.memory)?;
-                }
-                let result =
-                    instance
-                        .vm
-                        .run(&mut host, &mut self.memory, update_budget.min(budget));
-                (result, host.wait, host.commands)
+            let mut host = NativeHost {
+                resolve_motion,
+                world: &mut self.world,
+                resources: &self.resources,
+                program: &instance.program,
+                scenario: &self.program,
+                handle: instance.handle,
+                tasks: &mut self.tasks,
+                next_handle: &mut self.next_handle,
+                event_actor: instance.event_actor,
+                foreground: instance.background.is_none(),
+                registers: &mut instance.registers,
+                commands: Vec::new(),
+                vacancies: self
+                    .instances
+                    .iter()
+                    .enumerate()
+                    .filter(|(id, event)| *id != slot && event.is_none())
+                    .fold(0, |slots, (id, _)| slots | 1 << id),
+                wait: None,
             };
+            if let Some(wait) = instance.wait.take() {
+                let live_battle =
+                    matches!(wait, Wait::Battle(_)) && !host.world.restore_battle_music;
+                host.resume(&mut instance.vm, &mut self.memory, wait)?;
+                // Live combat publishes its result before resuming the caller.
+                // A debug bypass has no scene handoff and resumes immediately.
+                if live_battle {
+                    self.instances[slot] = Some(instance);
+                    continue;
+                }
+            }
+            let result = instance
+                .vm
+                .run(&mut host, &mut self.memory, update_budget.min(budget));
+            let (commands, wait) = (host.commands, host.wait);
             let result = result.map_err(|error| {
                 let context = format!(
                     "event {:?}, handle {}, update {}, source {:?}",
@@ -1900,7 +1710,6 @@ impl EventRuntime {
                 self.task_error(&mut instance, anyhow::Error::new(error).context(context))
             })?;
             update_budget -= result.steps;
-            let program = instance.program.clone();
             match result.event {
                 RunEvent::Suspended { opcode } => {
                     let mut wait = wait.with_context(|| {
@@ -1928,14 +1737,11 @@ impl EventRuntime {
                     if let Some(result) = instance.vm.result_values() {
                         self.finish_task(instance.handle, result);
                     }
-                    if self.interaction == Some(instance.handle) {
-                        self.interaction = None;
-                        self.world.input_enabled = !self.world.mapped_input_disabled;
-                    }
+                    self.release_foreground(instance.handle);
                 }
             }
             for command in commands {
-                self.apply_command(&program, command)?;
+                self.apply_command(command)?;
             }
             self.reconcile_control();
             // Original scenarios finish their foreground pass on battle entry.
@@ -1951,5 +1757,130 @@ impl EventRuntime {
             self.start_transfer()?;
         }
         Ok(())
+    }
+}
+
+impl NativeHost<'_> {
+    /// Deliver service results through the same ABI and asset resolver as
+    /// the following VM instruction, including the previous costume key.
+    fn resume(&mut self, vm: &mut Vm, memory: &mut Memory, wait: Wait) -> Result<()> {
+        let authored = self.program.authored().is_some();
+        use crate::{Outcome::Completed, dialogue::ChoiceExit};
+        let result = match wait {
+            Wait::ControlHandoff(_) => {
+                self.world.input_enabled = true;
+                None
+            }
+            Wait::CostumeChange {
+                character,
+                previous,
+                selected,
+                ..
+            } => {
+                ensure!(
+                    !authored,
+                    "native costume continuation belongs to a native caller"
+                );
+                self.resources
+                    .costume_model(&selected)
+                    .map_err(anyhow::Error::msg)?;
+                self.world
+                    .change_costume(self.resources, &character, &previous, selected)?;
+                let value = ResourceLibrary::asset(&previous);
+                vm.complete_value(Some(value), self, memory)?;
+                return Ok(());
+            }
+            Wait::Result(operation) => {
+                let Some(Completed(value)) = operation.progress().outcome else {
+                    anyhow::bail!("service completed without a result");
+                };
+                value
+            }
+            Wait::ReturnZero(_) => Some(0),
+            Wait::Menu(operation) if !authored => {
+                ensure!(
+                    operation.progress().outcome == Some(Completed(Some(0))),
+                    "menu completed without its zero result"
+                );
+                for address in [0x24, 0x28] {
+                    memory.write(address, S32, 0)?;
+                }
+                Some(0)
+            }
+            Wait::Battle(operation) => {
+                let Some(Completed(Some(value))) = operation.progress().outcome else {
+                    anyhow::bail!("battle completed without a result");
+                };
+                crate::battle::Outcome::try_from(value).map_err(anyhow::Error::msg)?;
+                if !authored {
+                    memory.write(0x24, S32, value)?;
+                }
+                Some(value)
+            }
+            Wait::Choice { result, window } => {
+                let progress = result.progress();
+                let Some(Completed(Some(value))) = progress.outcome else {
+                    anyhow::bail!("choice completed without a selection");
+                };
+                let reason = ChoiceExit::try_from(progress.position).map_err(anyhow::Error::msg)?;
+                if authored {
+                    self.world
+                        .choices
+                        .retain(|_, c| c.operation.id() != result.id());
+                    if let Wait::Complete(notice) = *window {
+                        self.world
+                            .dialogue
+                            .retain(|_, d| d.operation.id() != notice.id());
+                    }
+                    // Authored choices return a one-based line, or zero when dismissed.
+                    Some(if reason == ChoiceExit::Confirm {
+                        value
+                    } else {
+                        0
+                    })
+                } else {
+                    // Native scripts read the line and exit reason separately.
+                    memory.write(
+                        0x24,
+                        S32,
+                        match reason {
+                            ChoiceExit::Confirm => 0,
+                            ChoiceExit::Cancel => 1,
+                            ChoiceExit::Timeout => -1,
+                        },
+                    )?;
+                    Some(value)
+                }
+            }
+            _ => None,
+        };
+        vm.complete(result, memory)?;
+        Ok(())
+    }
+}
+
+impl GameWorld {
+    pub(crate) fn speaking(&self, id: i32) -> bool {
+        self.dialogue.values().any(|d| d.operation.is_pending()
+            && matches!(d.anchor, crate::dialogue::DialogueAnchor::Actor(speaker) if speaker == id))
+    }
+
+    pub(crate) fn locomotion(
+        &self,
+        id: i32,
+        dialogue: bool,
+        movement_speed: Option<f32>,
+        turn: f32,
+    ) -> crate::animation::Locomotion {
+        crate::animation::Locomotion {
+            movement_speed,
+            walking: false,
+            turn,
+            dialogue,
+            event_controlled: !self.input_enabled && id == self.controlled_actor,
+            player_controlled: self.input_enabled && id == self.controlled_actor,
+            stride_scale: self.player_size.model_scale(),
+            release: None,
+        }
     }
 }

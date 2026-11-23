@@ -59,22 +59,22 @@ impl State {
 }
 
 impl PreparedBattle {
-    pub fn with_defense_system(mut self, definition: DefenseSystemDefinition) -> Result<Self> {
+    pub fn with_defense_system(mut self, group: DefenseSystemDefinition) -> Result<Self> {
         ensure!(
             self.resources.defense_system.is_none(),
             "duplicate Defense System group"
         );
-        definition.repair_cycle.validate()?;
-        definition.messages.validate()?;
+        group.repair_cycle.validate()?;
+        group.messages.validate()?;
         ensure!(
-            definition.deployment_ticks > 0
-                && (1..=100).contains(&definition.deployment_hp_percent)
-                && definition.deployment_pose.rate.is_finite()
-                && definition.deployment_pose.rate > 0.,
+            group.deployment_ticks > 0
+                && (1..=100).contains(&group.deployment_hp_percent)
+                && group.deployment_pose.rate.is_finite()
+                && group.deployment_pose.rate > 0.,
             "empty Defense System deployment"
         );
         let mut actors = BTreeSet::new();
-        for id in std::iter::once(definition.core).chain(definition.components.iter().copied()) {
+        for id in std::iter::once(group.core).chain(group.components.iter().copied()) {
             ensure!(actors.insert(id), "duplicate Defense System component");
             let actor = self
                 .actors
@@ -85,62 +85,51 @@ impl PreparedBattle {
                 "Defense System component is not an enemy"
             );
         }
+        let finite = |position: [f32; 3], heading: f32| {
+            position.into_iter().all(f32::is_finite) && heading.is_finite()
+        };
         ensure!(
-            definition
-                .core_position
-                .iter()
-                .all(|value| value.is_finite())
-                && definition.core_heading.is_finite(),
+            finite(group.core_position, group.core_heading),
             "invalid Defense System core anchor"
         );
-        let mut arms = BTreeSet::new();
-        for arm in &definition.arms {
+        // Claim each component once. The set cannot contain duplicate roles or orphans.
+        actors.remove(&group.core);
+        for arm in &group.arms {
             ensure!(
-                arms.insert(arm.actor) && definition.components.contains(&arm.actor),
+                actors.remove(&arm.actor),
                 "invalid Defense System arm membership"
             );
             ensure!(
-                arm.anchor.resource == definition.deployment.model,
+                arm.anchor.resource == group.deployment.model,
                 "Defense System arm belongs to another body"
             );
         }
-        let (repair, position) = definition.repair;
+        let (repair, position) = group.repair;
         ensure!(
-            definition.components.contains(&repair)
-                && !arms.contains(&repair)
-                && position.iter().all(|value| value.is_finite())
-                && definition.repair_heading.is_finite(),
+            actors.remove(&repair) && finite(position, group.repair_heading),
             "invalid Defense System repair anchor"
         );
-        let mut orbits = BTreeSet::new();
         ensure!(
-            (1..=2).contains(&definition.orbits.len())
-                && definition.components.len() == 5 + definition.orbits.len()
-                && definition.orbits.iter().all(|&actor| {
-                    orbits.insert(actor)
-                        && definition.components.contains(&actor)
-                        && actor != repair
-                        && !arms.contains(&actor)
-                }),
+            (1..=2).contains(&group.orbits.len())
+                && group.orbits.iter().all(|actor| actors.remove(actor))
+                && actors.is_empty(),
             "invalid Defense System orbit membership"
         );
-        self.actors[definition.core.index()]
-            .movement
-            .turning_disabled = true;
-        for arm in &definition.arms {
-            self.resources.actor_setup[arm.actor.index()].target_excluded = true;
-            let actor = &mut self.actors[arm.actor.index()];
-            actor.heading = definition.core_heading;
-            actor.movement.fixed_height = true;
-            if let Some(recovery) =
-                &mut self.resources.actor_setup[arm.actor.index()].recovery_return
-            {
+        let arms = group.arms.map(|arm| arm.actor);
+        self.actors[group.core.index()].movement.turning_disabled = true;
+        for arm in arms {
+            let setup = &mut self.resources.actor_setup[arm.index()];
+            setup.target_excluded = true;
+            if let Some(recovery) = &mut setup.recovery_return {
                 recovery.disabled = true;
             }
+            let actor = &mut self.actors[arm.index()];
+            actor.heading = group.core_heading;
+            actor.movement.fixed_height = true;
         }
         for (actor, target) in self.actors.iter().zip(&mut self.targets) {
             if actor.side == Side::Party && arms.contains(target) {
-                *target = definition.core;
+                *target = group.core;
             }
         }
         if let Some(leader) = self
@@ -148,8 +137,8 @@ impl PreparedBattle {
             .iter()
             .position(|actor| actor.side == Side::Party)
         {
-            self.targets[leader] = definition.core;
-            let target = self.actors[definition.core.index()].position;
+            self.targets[leader] = group.core;
+            let target = self.actors[group.core.index()].position;
             let actor = &mut self.actors[leader];
             let direction = crate::distance::normalize(std::array::from_fn(|axis| {
                 target[axis] - actor.position[axis]
@@ -158,14 +147,14 @@ impl PreparedBattle {
             crate::control::face(actor, direction, 0.);
         }
         // The party takes its bearing from the formation before the machinery is installed.
-        let core = &mut self.actors[definition.core.index()];
-        core.position = definition.core_position;
-        core.heading = definition.core_heading;
+        let core = &mut self.actors[group.core.index()];
+        core.position = group.core_position;
+        core.heading = group.core_heading;
         let repair_actor = &mut self.actors[repair.index()];
         repair_actor.position = position;
-        repair_actor.heading = definition.repair_heading;
+        repair_actor.heading = group.repair_heading;
         crate::steering::return_position::initialize(&mut self.actors);
-        self.resources.defense_system = Some(definition);
+        self.resources.defense_system = Some(group);
         Ok(self)
     }
 }
@@ -196,10 +185,7 @@ impl Battle {
         }
         if !self.actors[definition.core.index()].available() {
             for actor in definition.components.clone() {
-                self.release_capture_links(actor);
-                self.cancel_pending_item(actor);
-                self.clear_technique_command(actor);
-                self.interrupt_actor(actor, cues);
+                self.cancel_actor_tasks(actor, cues);
                 let component = &mut self.actors[actor.index()];
                 component.hp = 0;
                 component.availability = crate::ActorAvailability::Dead;
@@ -240,42 +226,44 @@ impl Battle {
                 self.defense_system.deployment_age = Some(0);
             }
         }
-        if in_combat {
-            self.advance_defense_repairs(cues);
-        }
-    }
-
-    fn advance_defense_repairs(&mut self, cues: &mut Vec<Cue>) {
-        let definition = self.prepared.defense_system.as_ref().unwrap();
         let repair = definition.repair.0;
         // The repair actor owns these clocks, independently of core hit stop.
-        if self.actors[repair.index()].time_stop != 0 {
+        if !in_combat || self.actors[repair.index()].time_stop != 0 {
             return;
         }
         let cycle = definition.repair_cycle;
         let state = &mut self.defense_system;
-        let mut revivals = [None; 2];
-        if self.actors[repair.index()].availability == crate::ActorAvailability::Dead {
-            state.self_age = state.self_age.saturating_add(1);
-            if state.self_age >= u32::from(cycle.self_ticks).saturating_add(state.repeat_delay) {
-                revivals[0] = Some((repair, cycle.self_percent, true));
-                state.repeat_delay = state
-                    .repeat_delay
-                    .saturating_add(u32::from(cycle.repeat_ticks));
-                state.self_age = 0;
+        let dead =
+            |id: ActorId| self.actors[id.index()].availability == crate::ActorAvailability::Dead;
+        let due = |age: &mut u32, ticks| {
+            *age = age.saturating_add(1);
+            if *age < ticks {
+                return false;
             }
+            *age = 0;
+            true
+        };
+        let automatic = dead(repair);
+        let mut revivals = [None; 2];
+        let percent = if automatic {
+            let delay = u32::from(cycle.self_ticks).saturating_add(state.repeat_delay);
+            if !due(&mut state.self_age, delay) {
+                return;
+            }
+            revivals[0] = Some(repair);
+            state.repeat_delay = state
+                .repeat_delay
+                .saturating_add(u32::from(cycle.repeat_ticks));
+            cycle.self_percent
         } else {
-            for (index, &orbit) in definition.orbits.iter().enumerate() {
-                if self.actors[orbit.index()].availability == crate::ActorAvailability::Dead {
-                    state.orbit_ages[index] = state.orbit_ages[index].saturating_add(1);
-                    if state.orbit_ages[index] >= u32::from(cycle.orbit_ticks) {
-                        revivals[index] = Some((orbit, cycle.orbit_percent, false));
-                        state.orbit_ages[index] = 0;
-                    }
+            for (i, &orbit) in definition.orbits.iter().enumerate() {
+                if dead(orbit) && due(&mut state.orbit_ages[i], u32::from(cycle.orbit_ticks)) {
+                    revivals[i] = Some(orbit);
                 }
             }
-        }
-        for (actor, percent, automatic) in revivals.into_iter().flatten() {
+            cycle.orbit_percent
+        };
+        for actor in revivals.into_iter().flatten() {
             let definition = self.prepared.defense_system.as_ref().unwrap();
             let sound = Cue::Sound {
                 actor,

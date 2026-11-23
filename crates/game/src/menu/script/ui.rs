@@ -27,39 +27,53 @@ impl Slots {
     }
 }
 
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
-pub struct UiState {
-    pub(super) instance: Slots,
-    visit: Slots,
-    session: Slots,
-    encounter: Slots,
+// Keep lookup priority and each public seeding operation tied to the
+// compiler's scope. Persistent values are always owned by the checkpoint.
+macro_rules! scopes {
+    ($($scope:ident => $field:ident, $set:ident;)+) => {
+        #[derive(Debug, Default, Clone, PartialEq, Eq)]
+        pub struct UiState { $(pub(super) $field: Slots,)+ }
+
+        impl UiState {
+            pub(super) fn read(&self, slot: &State) -> Option<i32> {
+                match slot.scope {
+                    $(StateScope::$scope => self.$field.read(slot),)+
+                    StateScope::Persistent => unreachable!("persistent state belongs to the save"),
+                }
+            }
+
+            fn write(&mut self, slot: &State, value: i32) -> Reply<()> {
+                match slot.scope {
+                    $(StateScope::$scope => self.$field.write(&slot.name, value),)+
+                    StateScope::Persistent => return Err("expected shared menu state".into()),
+                }
+                Ok(())
+            }
+
+            fn all(&self) -> impl Iterator<Item = &Slots> {
+                [$(&self.$field),+].into_iter()
+            }
+
+            // Test fixtures can seed individual scopes before starting a VM.
+            $(pub fn $set(&mut self, name: &str, value: i32) { self.$field.write(name, value); })+
+        }
+    };
+}
+
+scopes! {
+    Instance => instance, set_instance;
+    Visit => visit, set;
+    Session => session, retain;
+    Encounter => encounter, set_encounter;
 }
 
 impl UiState {
-    fn slots(&self, scope: StateScope) -> &Slots {
-        match scope {
-            StateScope::Instance => &self.instance,
-            StateScope::Visit => &self.visit,
-            StateScope::Session => &self.session,
-            StateScope::Encounter => &self.encounter,
-            StateScope::Persistent => unreachable!("persistent state belongs to the save"),
-        }
-    }
-
-    pub(super) fn read(&self, slot: &State) -> Option<i32> {
-        self.slots(slot.scope).read(slot)
-    }
-
-    fn all(&self) -> [&Slots; 4] {
-        [&self.instance, &self.visit, &self.session, &self.encounter]
-    }
     pub fn is_empty(&self) -> bool {
-        self.all().iter().all(|slots| slots.0.is_empty())
+        self.all().all(|slots| slots.0.is_empty())
     }
     /// Fully qualified slots for diagnostics, replay and test automation.
     pub fn snapshot(&self) -> BTreeMap<&str, i32> {
         self.all()
-            .into_iter()
             .flat_map(|slots| slots.0.iter())
             .map(|(name, &value)| (name.as_ref(), value))
             .collect()
@@ -68,26 +82,10 @@ impl UiState {
         self.instance.0.get(name).copied()
     }
     pub fn value(&self, name: &str) -> Option<i32> {
-        self.all()
-            .into_iter()
-            .find_map(|slots| slots.0.get(name).copied())
+        self.all().find_map(|slots| slots.0.get(name).copied())
     }
     pub fn get(&self, name: &str, fallback: i32) -> i32 {
         self.value(name).unwrap_or(fallback)
-    }
-
-    // Test fixtures can seed individual scopes before starting a VM.
-    pub fn set_instance(&mut self, name: &str, value: i32) {
-        self.instance.write(name, value);
-    }
-    pub fn set(&mut self, name: &str, value: i32) {
-        self.visit.write(name, value);
-    }
-    pub fn retain(&mut self, name: &str, value: i32) {
-        self.session.write(name, value);
-    }
-    pub fn set_encounter(&mut self, name: &str, value: i32) {
-        self.encounter.write(name, value);
     }
 
     pub(crate) fn retained_for_battle(&self) -> Self {
@@ -118,32 +116,24 @@ impl Host<'_> {
         self.menu.in_battle() || self.menu.scripts.battle.is_some()
     }
 
-    pub(super) fn store_slot(&mut self, slot: &State, value: i32) -> Result<(), String> {
-        let name = &slot.name;
-        if slot.scope == StateScope::Instance {
-            self.locals.write(name, value);
-            return Ok(());
-        }
-        if slot.scope == StateScope::Encounter && !self.battle_menu() {
-            return Err("encounter state requires an active battle menu".into());
-        }
-        let state = &mut self.menu.ui;
-        if state.read(slot).is_none() {
+    pub(super) fn store_slot(&mut self, slot: &State, value: i32) -> Reply<()> {
+        reject!(
+            slot.scope == StateScope::Encounter && !self.battle_menu(),
+            "encounter state requires an active battle menu"
+        );
+        let state = &mut self.frame.ui;
+        if slot.scope != StateScope::Instance && state.read(slot).is_none() {
             let retained = state.session.0.len() + state.encounter.0.len();
-            if state.visit.0.len() + retained >= 1024 {
-                return Err("too many menu values".into());
-            }
-            if slot.scope != StateScope::Visit && retained >= 128 {
-                return Err("too many remembered menu values".into());
-            }
+            reject!(
+                state.visit.0.len() + retained >= 1024,
+                "too many menu values"
+            );
+            reject!(
+                slot.scope != StateScope::Visit && retained >= 128,
+                "too many remembered menu values"
+            );
         }
-        match slot.scope {
-            StateScope::Visit => state.set(name, value),
-            StateScope::Session => state.retain(name, value),
-            StateScope::Encounter => state.set_encounter(name, value),
-            _ => return Err("expected shared menu state".into()),
-        }
-        Ok(())
+        state.write(slot, value)
     }
 }
 
@@ -189,13 +179,10 @@ pub(super) struct PaintContext {
 
 impl Catalog {
     pub(super) fn links(&self, parent: &str) -> &[Key] {
-        self.entries
-            .get(parent)
-            .map(Vec::as_slice)
-            .unwrap_or_default()
+        self.entries.get(parent).map_or(&[], Vec::as_slice)
     }
 
-    pub(super) fn link_key(&self, parent: &str, index: i32) -> Result<&Key, String> {
+    pub(super) fn link_key(&self, parent: &str, index: i32) -> Reply<&Key> {
         self.links(parent)
             .get(index as usize)
             .ok_or_else(|| "invalid menu entry".into())
@@ -263,7 +250,7 @@ impl PaintContext {
 }
 
 menu_reads! {
-    ui::context() -> CONTEXT => |h| { values(h.context()) };
+    ui::context() -> CONTEXT => |h| { h.context() };
     ui::link(index) -> controls::LINK => |h, t| { h.link(false, index, t) };
     ui::root_link(index) -> controls::LINK => |h, t| { h.link(true, index, t) };
 }
@@ -272,7 +259,6 @@ menu_api! {
     ui::dismiss() => |h| {
         h.require_writable()?;
         h.menu.notice = None;
-        Ok(DONE)
     };
     ui::capabilities() => |h| {} -> Capabilities {
         equip: Bool = h.service_available(Service::Equip),
@@ -282,26 +268,20 @@ menu_api! {
     };
     ui::select_character(position: usize) => |h| {
         h.require_page(true)?;
-        if position >= h.live_party()?.formation.len() {
-            return Err("unknown party member".into());
-        }
+        reject!(position >= h.live_party()?.formation.len(), "unknown party member");
         h.menu.character = position;
-        Ok(DONE)
     };
     page::motion(foreground, background, settled: Bool) => |h| {
         h.frame.foreground = foreground.try_into().map_err(|_| "invalid foreground fade")?;
         h.frame.background = background.try_into().map_err(|_| "invalid background fade")?;
         h.frame.animating = !settled;
-        Ok(DONE)
     };
     page::default_keymap(enabled: Bool) => |h| {
         h.frame.default_keymap = enabled;
-        Ok(DONE)
     };
     page::defer_repeat() => |h| {
         h.require_update()?;
         h.menu.scripts.defer_repeat = true;
-        Ok(DONE)
     };
     page::leave() => |h| {
         h.require_plain_screen()?;
@@ -316,6 +296,5 @@ menu_api! {
         } else {
             h.navigate(Transition::Leave)?;
         }
-        Ok(DONE)
     };
 }

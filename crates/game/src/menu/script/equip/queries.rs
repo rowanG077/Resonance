@@ -2,7 +2,7 @@
 //! Each borrows the party for one call. A controller write invalidates the
 //! cache, while a painter's sample stays immutable for its whole pass.
 use super::*;
-use std::collections::{BTreeMap, btree_map::Entry};
+use std::collections::BTreeMap;
 
 const TARGET: Type = variants!("game::equip::Target", Current = 0, Formation(I32) = 1);
 const PROJECTION: Type = variants!(
@@ -15,22 +15,6 @@ const PROJECTION: Type = variants!(
 pub(in crate::menu::script) struct Cache {
     items: BTreeMap<(usize, usize, bool), Vec<u16>>,
     slots: Option<usize>,
-}
-
-impl Cache {
-    fn items(
-        &mut self,
-        page: &equipment::Page<'_>,
-        slot: usize,
-        by_parameter: bool,
-    ) -> anyhow::Result<&[u16]> {
-        Ok(
-            match self.items.entry((page.character, slot, by_parameter)) {
-                Entry::Occupied(entry) => entry.into_mut(),
-                Entry::Vacant(entry) => entry.insert(page.items(slot, by_parameter)?),
-            },
-        )
-    }
 }
 
 menu_reads! {
@@ -60,7 +44,8 @@ menu_reads! {
     equip::item(position: usize, slot: usize, by_parameter: Bool, row: usize) => |h| {
         let (mut p, cache) = h.equipment(true)?;
         p.character = position;
-        let items = cache.items(&p, slot, by_parameter).script()?;
+        let key = (position, slot, by_parameter);
+        let items = cached(&mut cache.items, key, || p.items(slot, by_parameter).script())?;
         // Row zero always reports the length, even when there are no candidates.
         if items.is_empty() && row == 0 {
             return values(Candidate::default());
@@ -85,9 +70,10 @@ menu_reads! {
         let item = operation(p.data, projection[2], projection[3])?;
         if let Some(key) = item {
             let who = &p.member().script()?.character;
-            if !p.session.items.get(key).is_some_and(|rule| rule.fits_slot(who, slot)) {
-                return Err(format!("{key} cannot be equipped by {who} in slot {slot}"));
-            }
+            reject!(
+                !p.session.items.get(key).is_some_and(|rule| rule.fits_slot(who, slot)),
+                format!("{key} cannot be equipped by {who} in slot {slot}")
+            );
         }
         gameplay::stats(p.preview_item(slot, item).script()?)
     };

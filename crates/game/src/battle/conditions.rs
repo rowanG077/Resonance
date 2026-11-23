@@ -41,31 +41,33 @@ impl GearEffects {
     }
 
     fn contribute(&mut self, properties: &EquipmentProperties) {
-        let ailment = |value: EquipmentAilment, immunity| match value {
-            EquipmentAilment::Poison => POISON,
-            EquipmentAilment::Stun => Stun.into(),
-            EquipmentAilment::Paralysis => Paralysis.into(),
-            EquipmentAilment::Weak => Weak.into(),
-            EquipmentAilment::Petrify => Petrified.into(),
-            EquipmentAilment::Curse => Curse.into(),
-            EquipmentAilment::Heavy => Heavy.into(),
-            EquipmentAilment::PhysicalAilments if immunity => PHYSICAL_AILMENTS,
-            EquipmentAilment::PhysicalAilments => PhysicalAffliction.into(),
+        use EquipmentAilment as Gear;
+        let ailments = |entries: &BTreeSet<Gear>, physical| {
+            entries.iter().fold(ConditionSet::EMPTY, |set, value| {
+                set.union(match value {
+                    Gear::Poison => POISON,
+                    Gear::Stun => Stun.into(),
+                    Gear::Paralysis => Paralysis.into(),
+                    Gear::Weak => Weak.into(),
+                    Gear::Petrify => Petrified.into(),
+                    Gear::Curse => Curse.into(),
+                    Gear::Heavy => Heavy.into(),
+                    Gear::PhysicalAilments => physical,
+                })
+            })
         };
-        for &value in &properties.immunities {
-            self.layers.immunity = self.layers.immunity.union(ailment(value, true));
-        }
-        for &value in &properties.ailments {
-            self.layers.equipment_overlay =
-                self.layers.equipment_overlay.union(ailment(value, false));
-        }
+        let layers = &mut self.layers;
+        let blocked = ailments(&properties.immunities, PHYSICAL_AILMENTS);
+        let imposed = ailments(&properties.ailments, PhysicalAffliction.into());
+        layers.immunity = layers.immunity.union(blocked);
+        layers.equipment_overlay = layers.equipment_overlay.union(imposed);
         if properties.short_stun {
-            self.layers.immunity = self.layers.immunity.union(ShortStun.into());
+            layers.immunity = layers.immunity.union(ShortStun.into());
         }
         if properties.defense_halved {
-            self.layers.equipment_overlay =
-                self.layers.equipment_overlay.union(DefenseHalved.into());
+            layers.equipment_overlay = layers.equipment_overlay.union(DefenseHalved.into());
         }
+        let intrinsic = &mut layers.intrinsic;
         for (enabled, condition) in [
             (properties.ailment_resistance, AilmentResistance),
             (properties.faster_casting, CastingSpeed),
@@ -75,22 +77,17 @@ impl GearEffects {
             (properties.tp_regeneration != 0, RegenerateTp),
         ] {
             if enabled {
-                self.layers.intrinsic = self.layers.intrinsic.union(condition.into());
+                *intrinsic = intrinsic.union(condition.into());
             }
         }
-        self.layers.intrinsic = self.layers.intrinsic.union(match properties.tp_discount {
+        *intrinsic = intrinsic.union(match properties.tp_discount {
             TpDiscount::None => ConditionSet::EMPTY,
             TpDiscount::Third => TpThird.into(),
             TpDiscount::Half => TpHalf.into(),
         });
-        self.regeneration.hp_percent = self
-            .regeneration
-            .hp_percent
-            .saturating_add(properties.hp_regeneration);
-        self.regeneration.tp_percent = self
-            .regeneration
-            .tp_percent
-            .saturating_add(properties.tp_regeneration);
+        let regen = &mut self.regeneration;
+        regen.hp_percent = regen.hp_percent.saturating_add(properties.hp_regeneration);
+        regen.tp_percent = regen.tp_percent.saturating_add(properties.tp_regeneration);
         self.movement_bonus += i32::from(properties.movement_bonus);
         self.experience_percent = self.experience_percent.max(properties.experience_percent);
         self.physical_damage_boost |= properties.physical_damage_boost;

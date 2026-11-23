@@ -1,7 +1,6 @@
 //! Recognition, transition primitives and explicit terminal ownership. The game
 //! authors the result timeline; recognition never destroys the live battle.
 use crate::conditions::{Condition, ConditionSet};
-use crate::state::ActorTask;
 use crate::{ActorId, Battle, BattleFrame, BattleOutcome, BattleResult, Cue, Side};
 use anyhow::{Context, Result, ensure};
 use resonance_content::battle_action::EventHpHold;
@@ -56,8 +55,8 @@ pub struct TransitionFrame {
 #[derive(Clone)]
 struct Transition {
     frame: TransitionFrame,
-    kind: TransitionKind,
-    speed: u8,
+    /// Signed alpha increment. The wipe advances on the same clock as fade-out.
+    step: i16,
 }
 
 #[derive(Default, Clone)]
@@ -83,11 +82,12 @@ impl Battle {
     }
 
     fn side_unavailable(&self, side: Side) -> bool {
-        self.actors.iter().any(|actor| actor.side == side)
-            && !self
-                .actors
-                .iter()
-                .any(|actor| actor.side == side && actor.available())
+        let mut team = self
+            .actors
+            .iter()
+            .filter(|actor| actor.side == side)
+            .peekable();
+        team.peek().is_some() && team.all(|actor| !actor.available())
     }
 
     pub(crate) fn recheck_pending_victory(&mut self) {
@@ -136,11 +136,10 @@ impl Battle {
             }
             self.terminal.victory_pending = false;
         }
-        if self.phase() == crate::BattlePhase::Entry {
-            return None;
-        }
-        if self.ended || self.terminal.result.is_some() {
-            return self.terminal.result;
+        match self.phase() {
+            BattlePhase::Entry => return None,
+            BattlePhase::Combat => {}
+            _ => return self.terminal.result,
         }
         // A released spell slot alone does not postpone recognition.
         if self.target_selector_active() || self.unison.active() {
@@ -158,75 +157,58 @@ impl Battle {
             lethal_scene || (party_unavailable && self.terminal.defeat_deferred);
         if !self.terminal.defeat_deferred
             && self.terminal.departure.is_none()
-            && self.phase() == BattlePhase::Combat
             && !self.clock.paused()
             && !self.is_paused()
-            && self
-                .actors
-                .iter()
-                .zip(&self.prepared.actor_setup)
-                .any(|(actor, setup)| {
-                    actor.side == Side::Enemy
-                        && actor.available()
-                        && setup.enemy_decision.as_ref().is_some_and(|decision| {
-                            matches!(decision.behavior.as_ref(),
-                                Some(crate::EnemyBehavior::Retreat { hp_percent, after_ticks })
-                                if actor.hp_percent() <= i16::from(*hp_percent)
-                                    || self.ledger.elapsed_ticks >= *after_ticks)
-                        })
-                })
+            && self.actor_ids().any(|id| {
+                let actor = &self.actors[id.index()];
+                let policy = self.prepared.actor_setup[id.index()]
+                    .enemy_decision
+                    .as_ref();
+                actor.side == Side::Enemy
+                    && actor.available()
+                    && matches!(policy.and_then(|row| row.behavior.as_ref()),
+                        Some(crate::EnemyBehavior::Retreat { hp_percent, after_ticks })
+                        if actor.hp_percent() <= i16::from(*hp_percent)
+                            || self.ledger.elapsed_ticks >= *after_ticks)
+            })
         {
             self.terminal.departure = Some(DepartureReason::EnemyRetreat);
         }
-        let result = if matches!(
-            self.terminal.departure,
-            Some(DepartureReason::ForcedEscape | DepartureReason::EnemyRetreat)
-        ) {
-            Some(BattleResult::Escaped)
-        } else if lethal_scene {
-            return None;
-        } else if party_unavailable {
-            Some(BattleResult::Defeat)
-        } else if self.side_unavailable(Side::Enemy) {
-            Some(BattleResult::Victory)
-        } else if self.terminal.departure == Some(DepartureReason::Escape) {
-            Some(BattleResult::Escaped)
-        } else {
-            None
+        use BattleResult::*;
+        let result = match self.terminal.departure {
+            Some(DepartureReason::ForcedEscape | DepartureReason::EnemyRetreat) => Escaped,
+            _ if lethal_scene => return None,
+            _ if party_unavailable => Defeat,
+            _ if self.side_unavailable(Side::Enemy) => Victory,
+            Some(DepartureReason::Escape) => Escaped,
+            None => return None,
         };
-        if matches!(result, Some(BattleResult::Defeat | BattleResult::Escaped))
-            && self.enemy_presentation.delays_departure(&self.actors)
-        {
+        let delayed = self.enemy_presentation.delays_departure(&self.actors);
+        if delayed && result != Victory {
             return None;
         }
-        self.terminal.result = result;
-        if self.terminal.result.is_some() {
-            self.enemy_conversations
-                .finish(&mut self.actors, &mut self.pending_cues);
-            // Idle actors stop when combat ends; AI no longer owns their movement.
-            for (actor, runtime) in self.actors.iter_mut().zip(&self.runtime) {
-                if actor.available()
-                    && matches!(runtime.task(), ActorTask::None)
-                    && !actor.guard.active
-                    && actor.guard.recovery == 0
-                {
-                    actor.movement.forward = 0.;
-                    actor.movement.locomotion = crate::Locomotion::Idle;
+        self.terminal.result = Some(result);
+        self.enemy_conversations
+            .finish(&mut self.actors, &mut self.pending_cues);
+        // Idle actors stop when combat ends; AI no longer owns their movement.
+        for id in self.actor_ids() {
+            if self.actor_command_ready(id) {
+                let movement = &mut self.actors[id.index()].movement;
+                movement.forward = 0.;
+                movement.locomotion = crate::Locomotion::Idle;
+            }
+        }
+        match result {
+            Escaped => self.enter_escape(),
+            Victory => {
+                self.terminal.victory_pending = delayed;
+                if self.victory_animation_finished() {
+                    self.terminal.victory_feedback = Some(self.enemy_presentation.victory());
                 }
             }
+            Defeat => {}
         }
-        if self.terminal.result == Some(BattleResult::Escaped) {
-            self.enter_escape();
-        }
-        if self.terminal.result == Some(BattleResult::Victory) {
-            self.terminal.victory_pending = self.enemy_presentation.delays_departure(&self.actors);
-            if self.victory_animation_finished() {
-                self.terminal.victory_feedback = Some(self.enemy_presentation.victory());
-            }
-        }
-        self.terminal
-            .result
-            .filter(|_| !self.terminal.victory_pending)
+        (!self.terminal.victory_pending).then_some(result)
     }
 
     /// Each survivor finishes its own action and returns to idle before celebrating.
@@ -281,19 +263,16 @@ impl Battle {
 
     /// Some enemies retain a complete defeat performance before the victory wash.
     pub fn victory_animation_finished(&self) -> bool {
-        self.prepared
-            .actor_setup
-            .iter()
-            .enumerate()
-            .filter(|(index, setup)| {
-                setup.wait_for_defeat_animation && self.actors[*index].side == Side::Enemy
-            })
-            .all(|(index, _)| {
-                self.models
+        self.actor_ids().all(|actor| {
+            let index = actor.index();
+            self.actors[index].side != Side::Enemy
+                || !self.prepared.actor_setup[index].wait_for_defeat_animation
+                || self
+                    .models
                     .as_ref()
-                    .and_then(|models| models.main_motion_observation(ActorId(index as u8)))
+                    .and_then(|models| models.main_motion_observation(actor))
                     .is_none_or(|motion| motion.finished)
-            })
+        })
     }
 
     /// The white cover pauses for the final enemy's performance. Results take
@@ -321,21 +300,14 @@ impl Battle {
         let mut cues = Vec::new();
         if self.terminal.result == Some(BattleResult::Victory) {
             self.grant_finisher_techniques(&mut cues)?;
-            for index in 0..self.actors.len() {
-                if matches!(
-                    self.runtime[index].task(),
-                    ActorTask::Action { .. } | ActorTask::Item(_)
-                ) {
-                    self.interrupt_actor(ActorId(index as u8), &mut cues);
+            for id in self.actor_ids() {
+                if self.runtime[id.index()].task().handle().is_some() {
+                    self.interrupt_actor(id, &mut cues);
                 }
             }
         }
-        for (action, _) in std::mem::take(&mut self.volleys) {
-            cues.push(Cue::Interrupted { action });
-        }
         self.action_scenes.clear();
-        self.projectiles.clear();
-        self.retire_weapon_flights();
+        self.retire_releases(Some(&mut cues));
         cues.push(Cue::CombatRetired);
         self.terminal.retired = true;
         self.terminal.ordinary_camera_finished = true;
@@ -470,16 +442,9 @@ impl Battle {
             actor.elements.enchantment = None;
         }
         actor.overlimit = overlimit;
-        actor.availability = if actor.availability == crate::ActorAvailability::Absent {
-            crate::ActorAvailability::Absent
-        } else if hp == 0 {
-            crate::ActorAvailability::Dead
-        } else if petrified {
-            crate::ActorAvailability::Petrified
-        } else {
-            crate::ActorAvailability::Active
-        };
-
+        if actor.availability != crate::ActorAvailability::Absent {
+            actor.restore_availability(petrified);
+        }
         Ok(())
     }
 
@@ -566,18 +531,13 @@ impl Battle {
             offsets: Arc::new(std::array::from_fn(|_| self.random.next_u16() % 640)),
             progress: 0,
         });
+        let (alpha, step) = match kind {
+            TransitionKind::FadeIn => (255, -i16::from(speed)),
+            TransitionKind::FadeOut | TransitionKind::WipeOut => (0, i16::from(speed)),
+        };
         self.terminal.transition = Some(Transition {
-            frame: TransitionFrame {
-                color,
-                alpha: if kind == TransitionKind::FadeIn {
-                    255
-                } else {
-                    0
-                },
-                wipe,
-            },
-            kind,
-            speed,
+            frame: TransitionFrame { color, alpha, wipe },
+            step,
         });
         Ok(())
     }
@@ -589,21 +549,14 @@ impl Battle {
             .transition
             .as_mut()
             .context("no battle transition")?;
-        match transition.kind {
-            TransitionKind::FadeIn => {
-                let complete = transition.frame.alpha == 0;
-                transition.frame.alpha = transition.frame.alpha.saturating_sub(transition.speed);
-                Ok(complete)
-            }
-            TransitionKind::FadeOut | TransitionKind::WipeOut => {
-                let complete = transition.frame.alpha == 255;
-                transition.frame.alpha = transition.frame.alpha.saturating_add(transition.speed);
-                if let Some(wipe) = &mut transition.frame.wipe {
-                    wipe.progress = wipe.progress.saturating_add(16);
-                }
-                Ok(complete)
-            }
+        let frame = &mut transition.frame;
+        let old = frame.alpha;
+        frame.alpha = (i16::from(old) + transition.step).clamp(0, 255) as u8;
+        if let Some(wipe) = &mut frame.wipe {
+            wipe.progress = wipe.progress.saturating_add(16);
         }
+        // The owner continues one visit after the first fully covered frame.
+        Ok(old == frame.alpha)
     }
 
     pub fn transition(&self) -> Option<&TransitionFrame> {
@@ -646,11 +599,9 @@ impl Battle {
         self.terminal.completion = None;
         self.items.pending = None;
         self.pending_cues.clear();
-        self.volleys.clear();
-        self.projectiles.clear();
-        self.retire_weapon_flights();
+        self.retire_releases(None);
         for index in 0..self.runtime.len() {
-            self.set_task(index, ActorTask::None);
+            self.set_task(index, crate::state::ActorTask::None);
         }
         self.timed_hold = None;
         self.ended = true;

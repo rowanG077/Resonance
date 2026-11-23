@@ -1,6 +1,7 @@
 //! Player travel and mount lifetime, independent of scene and audio ownership.
 use super::{Position, Rules, collision};
 use anyhow::{Result, ensure};
+use collision::Mode;
 pub use resonance_content::overworld::{Mount, TravelState as State};
 use resonance_content::overworld::{MovementParameters, TerrainSurface};
 use std::{
@@ -20,6 +21,22 @@ pub fn is_airborne(mount: Mount) -> bool {
 }
 
 const ENEMY_RADII: [f32; 2] = [700., 1000.];
+
+pub(super) fn ground_mode(mount: Mount) -> Mode {
+    if mount == Mount::Ship {
+        Mode::Ship
+    } else {
+        Mode::Ground
+    }
+}
+
+pub(super) fn stick_divisor(mount: Mount, p: &MovementParameters) -> f32 {
+    if uses_long_range(mount) {
+        p.mounted_stick_divisor
+    } else {
+        p.foot_stick_divisor
+    }
+}
 
 #[derive(Debug, Default, Clone, Copy, PartialEq)]
 pub struct Input {
@@ -82,6 +99,19 @@ pub struct Context<'a> {
     pub landing_clear: bool,
 }
 
+impl Context<'_> {
+    fn can_fly(&self) -> bool {
+        self.rheairds_owned
+            && self
+                .event_flags
+                .contains(&StoryFlag::RheairdsAvailable.raw())
+    }
+
+    fn can_ride(&self, state: &State, rules: &Rules) -> bool {
+        rules.noishe_available(state.world, state.position, self.event_flags)
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ShipAction {
     Embark,
@@ -108,23 +138,13 @@ pub enum Cue {
     Finished(Mount),
 }
 
-#[derive(Debug, Clone)]
+// The target is always state.mount. Only a Noishe animation has a completion token.
+#[derive(Debug, Clone, Copy)]
 enum Phase {
-    Noishe,
+    Noishe(Option<u64>),
     Flight,
-    Ship {
-        destination: Position,
-        anchorage: Position,
-        ticks: u8,
-    },
-}
-#[derive(Debug, Clone)]
-struct Transition {
-    from: Mount,
-    phase: Phase,
-    animation: Option<u64>,
-    zoom_done: bool,
-    phase_done: bool,
+    /// Sea endpoint and animation frame. A disembarking rider is already on land.
+    Ship(Position, u8),
 }
 
 /// All clocks advance on the ordinary simulation cadence. Menus/battle suspend
@@ -133,7 +153,7 @@ struct Transition {
 pub struct Travel {
     state: State,
     parameters: Arc<MovementParameters>,
-    transition: Option<Transition>,
+    transition: Option<(Mount, Phase)>,
     next_animation: u64,
     camera_distance: f32,
     enemy_radius: f32,
@@ -141,7 +161,6 @@ pub struct Travel {
     recentering: bool,
     shoulders_locked: bool,
     map_opacity: [u8; 2],
-    stick_divisor: f32,
     speed: f32,
     vehicle_speed: f32,
     turn: f32,
@@ -149,21 +168,24 @@ pub struct Travel {
     surface: Option<TerrainSurface>,
     slope: [f32; 3],
 }
+// Read-only motion values stay on the controller; rendering never owns
+// another copy that must be synchronized after a collision or mount change.
+macro_rules! readings {
+    ($($(#[$doc:meta])* $field:ident: $ty:ty,)+) => {
+        $($(#[$doc])* pub fn $field(&self) -> $ty { self.$field })+
+    };
+}
 impl Travel {
     pub fn new(state: State, parameters: Arc<MovementParameters>) -> Result<Self> {
         parameters.validate()?;
         state.validate_shape()?;
+        let range = usize::from(uses_long_range(state.mount));
         let camera_distance = parameters
             .camera_distances
-            .for_view(state.alternate_perspective)[usize::from(uses_long_range(state.mount))];
-        let stick_divisor = if uses_long_range(state.mount) {
-            parameters.mounted_stick_divisor
-        } else {
-            parameters.foot_stick_divisor
-        };
+            .for_view(state.alternate_perspective)[range];
         Ok(Self {
             map_opacity: state.map_display.opacity(),
-            enemy_radius: ENEMY_RADII[usize::from(uses_long_range(state.mount))],
+            enemy_radius: ENEMY_RADII[range],
             state,
             parameters,
             transition: None,
@@ -172,7 +194,6 @@ impl Travel {
             camera_turn_input: 0.,
             recentering: false,
             shoulders_locked: false,
-            stick_divisor,
             speed: 0.,
             vehicle_speed: 0.,
             turn: 0.,
@@ -184,20 +205,22 @@ impl Travel {
     pub fn state(&self) -> &State {
         &self.state
     }
-    /// Current camera steering in controller units, shared with the compass.
-    pub fn camera_turn_input(&self) -> f32 {
-        self.camera_turn_input
+    readings! {
+        /// Current camera steering in controller units, shared with the compass.
+        camera_turn_input: f32,
+        camera_distance: f32,
+        speed: f32,
+        pitch: f32,
+        surface: Option<TerrainSurface>,
+        slope: [f32; 3],
+        map_opacity: [u8; 2],
     }
     pub(super) fn clear_flight_obstacle(&mut self, floor: f32) -> Result<()> {
-        self.state.position =
-            self.state
-                .position
-                .translated([0., 0., floor - self.state.position.map()[2]])?;
+        let state = &mut self.state;
+        let delta = floor - state.position.map()[2];
+        state.position = state.position.translated([0., 0., delta])?;
         if self.transition.is_none() {
-            self.state.altitude = self
-                .state
-                .altitude
-                .max(floor + self.parameters.flight_clearance);
+            state.altitude = state.altitude.max(floor + self.parameters.flight_clearance);
         }
         Ok(())
     }
@@ -215,17 +238,8 @@ impl Travel {
     pub fn player_has_control(&self) -> bool {
         self.transition.is_none()
     }
-    pub fn speed(&self) -> f32 {
-        self.speed
-    }
     pub fn bank(&self) -> f32 {
         self.turn
-    }
-    pub fn pitch(&self) -> f32 {
-        self.pitch
-    }
-    pub fn surface(&self) -> Option<TerrainSurface> {
-        self.surface
     }
 
     pub fn ship_action(
@@ -240,28 +254,18 @@ impl Travel {
         {
             return None;
         }
-        match self.state.mount {
-            Mount::Ship => rules
-                .disembark_destination(self.state.position)
-                .map(|destination| (ShipAction::Disembark, destination)),
-            Mount::Foot | Mount::Noishe
-                if !(context.rheairds_owned
-                    && context
-                        .event_flags
-                        .contains(&StoryFlag::RheairdsAvailable.raw())) =>
-            {
-                rules
-                    .embark_destination(self.state.position, self.surface)
-                    .map(|destination| (ShipAction::Embark, destination))
-            }
-            _ => None,
-        }
-    }
-    pub fn slope(&self) -> [f32; 3] {
-        self.slope
-    }
-    pub fn camera_distance(&self) -> f32 {
-        self.camera_distance
+        let position = self.state.position;
+        Some(match self.state.mount {
+            Mount::Ship => (
+                ShipAction::Disembark,
+                rules.disembark_destination(position)?,
+            ),
+            Mount::Foot | Mount::Noishe if !context.can_fly() => (
+                ShipAction::Embark,
+                rules.embark_destination(position, self.surface)?,
+            ),
+            _ => return None,
+        })
     }
     /// World symbols fade across the last 255 units of the visible radius,
     /// independently of their 1,400-unit simulation lifetime.
@@ -279,37 +283,23 @@ impl Travel {
     pub fn within_ground_shadow_range(&self, position: Position) -> bool {
         self.state.position.distance_to(position) < self.enemy_radius - f32::from(u8::MAX)
     }
-    pub fn map_opacity(&self) -> [u8; 2] {
-        self.map_opacity
-    }
     pub fn displayed_mount(&self) -> Mount {
-        match (&self.transition, self.state.mount) {
+        match (self.state.mount, self.transition) {
             // A short dismount clip can finish before the camera reaches foot distance.
-            (Some(t), Mount::Foot) if t.from == Mount::Noishe && t.animation.is_none() => {
-                Mount::Foot
-            }
-            (Some(t), Mount::Foot) => t.from,
+            (Mount::Foot, Some((_, Phase::Noishe(None)))) => Mount::Foot,
+            (Mount::Foot, Some((from, _))) => from,
             _ => self.state.mount,
         }
     }
     /// Boarding grows the ship at the sea endpoint while the player waits on
     /// land. Disembarking leaves it there to shrink after the player returns.
     pub fn ship_pose(&self) -> Option<(Position, f32)> {
-        if let Some(Transition {
-            phase: Phase::Ship {
-                anchorage, ticks, ..
-            },
-            ..
-        }) = &self.transition
-        {
-            let scale = if self.state.mount == Mount::Ship {
-                f32::from(*ticks) / 30.
-            } else {
-                f32::from(30 - *ticks) / 30.
-            };
-            Some((*anchorage, 0.6 * scale))
+        let aboard = self.state.mount == Mount::Ship;
+        if let Some((_, Phase::Ship(anchorage, ticks))) = self.transition {
+            let frame = if aboard { ticks } else { 30 - ticks };
+            Some((anchorage, 0.6 * (f32::from(frame) / 30.)))
         } else {
-            (self.state.mount == Mount::Ship).then_some((self.state.position, 0.6))
+            aboard.then_some((self.state.position, 0.6))
         }
     }
     pub fn speed_fraction(&self) -> f32 {
@@ -318,8 +308,9 @@ impl Travel {
             Mount::Ship => self.parameters.ship_speed_multiplier,
             _ => 1.,
         };
-        (self.speed / (multiplier * self.parameters.stick_maximum / self.stick_divisor))
-            .clamp(0., 1.)
+        let maximum = multiplier * self.parameters.stick_maximum
+            / stick_divisor(self.state.mount, &self.parameters);
+        (self.speed / maximum).clamp(0., 1.)
     }
     pub fn checkpoint(&self) -> Result<State> {
         ensure!(
@@ -329,10 +320,10 @@ impl Travel {
         Ok(self.state.clone())
     }
     pub fn finish_animation(&mut self, token: u64) -> bool {
-        if let Some(transition) = &mut self.transition
-            && transition.animation == Some(token)
+        if let Some((_, Phase::Noishe(animation))) = &mut self.transition
+            && *animation == Some(token)
         {
-            transition.animation = None;
+            *animation = None;
             return true;
         }
         false
@@ -347,8 +338,9 @@ impl Travel {
         rules: &Rules,
     ) -> Result<Vec<Cue>> {
         input.validate()?;
+        let query = terrain.query(self.state.position, self.parameters.collision.radius)?;
         let mut candidate = self.clone();
-        let cues = candidate.advance(input, context, terrain, rules)?;
+        let cues = candidate.advance(input, context, &query, rules)?;
         *self = candidate;
         Ok(cues)
     }
@@ -357,16 +349,11 @@ impl Travel {
         &mut self,
         input: Input,
         context: &Context<'_>,
-        terrain: &collision::Terrain,
+        query: &collision::Query<'_>,
         rules: &Rules,
     ) -> Result<Vec<Cue>> {
         let mut cues = Vec::new();
-        let query = terrain.query(self.state.position, self.parameters.collision.radius)?;
-        let mode = if self.state.mount == Mount::Ship {
-            collision::Mode::Ship
-        } else {
-            collision::Mode::Ground
-        };
+        let mode = ground_mode(self.state.mount);
         self.surface = query.surface(mode).map(|s| s.kind);
         let mut forced_dismount = false;
         if self.transition.is_none() {
@@ -376,22 +363,24 @@ impl Travel {
             if input.cycle_map {
                 self.state.map_display = self.state.map_display.next();
             }
-            let from = self.state.mount;
-            self.actions(input, context, rules, &query, &mut cues)?;
+            if input.vehicle {
+                self.vehicle_action(context, rules, query, &mut cues)?;
+            }
+            if input.toggle_noishe && self.transition.is_none() {
+                match self.state.mount {
+                    Mount::Noishe => self.begin(Mount::Foot, Phase::Noishe(None), &mut cues)?,
+                    Mount::Foot if context.can_ride(&self.state, rules) => {
+                        self.begin(Mount::Noishe, Phase::Noishe(None), &mut cues)?;
+                    }
+                    Mount::Foot => cues.push(Cue::Denied),
+                    _ => {}
+                }
+            }
             // Check before movement so crossing into a locked region starts
             // dismounting on the following update.
-            forced_dismount = self.state.mount == Mount::Noishe
-                && self.transition.is_none()
-                && !rules.noishe_available(
-                    self.state.world,
-                    self.state.position,
-                    context.event_flags,
-                );
-            if is_airborne(from) && !is_airborne(self.state.mount) {
-                // Descent ends on terrain, not the elevated flight floor.
-                let floor = query.motion(0., self.state.heading, mode)?;
-                self.state.position = self.state.position.translated([0., 0., floor.delta[2]])?;
-            }
+            forced_dismount = self.transition.is_none()
+                && self.state.mount == Mount::Noishe
+                && !context.can_ride(&self.state, rules);
         }
         if self.transition.is_some() {
             self.step_mount_transition(&mut cues);
@@ -399,17 +388,10 @@ impl Travel {
         }
         self.update_visibility(uses_long_range(self.state.mount) && !forced_dismount);
 
-        let p = &self.parameters;
-        let distances = p
-            .camera_distances
-            .for_view(self.state.alternate_perspective);
         if !forced_dismount {
-            self.camera_distance = approach(
-                self.camera_distance,
-                distances[usize::from(uses_long_range(self.state.mount))],
-                (distances[1] - distances[0]) / p.zoom_transition_ticks,
-            );
+            self.zoom();
         }
+        let p = &self.parameters;
         // A two-shoulder press starts a turn that finishes even on release.
         // Ignore a remaining shoulder until both buttons have been released.
         self.recentering |= input.recenter_camera;
@@ -417,7 +399,8 @@ impl Travel {
             input.recenter_camera || (self.shoulders_locked && input.rotate_camera != 0.);
         let camera_input = if matches!(self.state.mount, Mount::Foot | Mount::Noishe) {
             let [x, y] = input.stick;
-            self.speed = (x.hypot(y).min(1.) * p.stick_maximum) / self.stick_divisor;
+            self.speed =
+                (x.hypot(y).min(1.) * p.stick_maximum) / stick_divisor(self.state.mount, p);
             if input.walk && self.state.mount == Mount::Foot {
                 self.speed = self.speed.min(resonance_events::stride::MAXIMUM_WALK_SPEED);
             }
@@ -440,8 +423,8 @@ impl Travel {
         if is_airborne(self.state.mount) {
             // Flight retains the ground query for landing, but ignores horizontal
             // ground rejection. Height is displayed from the separate altitude.
-            delta[0] = self.speed * collision::sine(self.state.heading);
-            delta[1] = -self.speed * collision::cosine(self.state.heading);
+            let [x, z] = collision::radial(self.speed, self.state.heading);
+            delta = [x, -z, delta[2]];
             self.surface = motion.surface;
         } else if let Some(surface) = motion.surface {
             self.surface = Some(surface);
@@ -465,98 +448,53 @@ impl Travel {
         if forced_dismount {
             // Apply this update's selected Noishe motion once, then stop and
             // use the ordinary dismount animation and zoom.
-            self.begin(Mount::Foot, Phase::Noishe, &mut cues)?;
+            self.begin(Mount::Foot, Phase::Noishe(None), &mut cues)?;
             self.advance_transition(&mut cues);
         }
         Ok(cues)
     }
 
-    fn actions(
+    fn vehicle_action(
         &mut self,
-        input: Input,
         context: &Context<'_>,
         rules: &Rules,
         query: &collision::Query<'_>,
         cues: &mut Vec<Cue>,
     ) -> Result<()> {
-        if input.vehicle {
-            match self.state.mount {
-                Mount::Rheairds => {
-                    if context.landing_clear
-                        && rules.can_land(self.state.world, self.surface)
-                        && query.has_clearance(collision::Mode::Ground)
-                    {
-                        self.begin(Mount::Foot, Phase::Flight, cues)?;
-                    } else {
-                        cues.push(Cue::Denied);
-                    }
-                }
-                Mount::Ship => {
-                    if let Some((_, destination)) = self.ship_action(context, rules) {
-                        // The player returns to land immediately; the ship then
-                        // scales away over thirty updates.
-                        let anchorage = self.state.position;
+        let state = &self.state;
+        let (target, phase) = match state.mount {
+            Mount::Rheairds
+                if context.landing_clear
+                    && rules.can_land(state.world, self.surface)
+                    && query.has_clearance(Mode::Ground) =>
+            {
+                // Descent ends on terrain, not the elevated flight floor.
+                let floor = query.motion(0., state.heading, Mode::Ground)?;
+                self.state.position = state.position.translated([0., 0., floor.delta[2]])?;
+                (Mount::Foot, Phase::Flight)
+            }
+            Mount::Foot | Mount::Noishe if context.can_fly() => {
+                self.state.altitude = state.position.map()[2];
+                (Mount::Rheairds, Phase::Flight)
+            }
+            _ => {
+                let Some((action, destination)) = self.ship_action(context, rules) else {
+                    cues.push(Cue::Denied);
+                    return Ok(());
+                };
+                match action {
+                    ShipAction::Embark => (Mount::Ship, Phase::Ship(destination, 0)),
+                    ShipAction::Disembark => {
+                        // Return to land immediately; the ship shrinks at its anchorage.
+                        let anchorage = state.position;
                         self.state.position = destination;
                         self.state.altitude = destination.map()[2];
-                        self.begin(
-                            Mount::Foot,
-                            Phase::Ship {
-                                destination,
-                                anchorage,
-                                ticks: 0,
-                            },
-                            cues,
-                        )?;
-                    } else {
-                        cues.push(Cue::Denied);
-                    }
-                }
-                Mount::Foot | Mount::Noishe => {
-                    if context.rheairds_owned
-                        && context
-                            .event_flags
-                            .contains(&StoryFlag::RheairdsAvailable.raw())
-                    {
-                        self.state.altitude = self.state.position.map()[2];
-                        self.begin(Mount::Rheairds, Phase::Flight, cues)?;
-                    } else if let Some((_, destination)) = self.ship_action(context, rules) {
-                        self.begin(
-                            Mount::Ship,
-                            Phase::Ship {
-                                destination,
-                                anchorage: destination,
-                                ticks: 0,
-                            },
-                            cues,
-                        )?;
-                    } else {
-                        cues.push(Cue::Denied);
+                        (Mount::Foot, Phase::Ship(anchorage, 0))
                     }
                 }
             }
-        }
-        if input.toggle_noishe
-            && self.transition.is_none()
-            && matches!(self.state.mount, Mount::Foot | Mount::Noishe)
-        {
-            let mounting = self.state.mount == Mount::Foot;
-            if !mounting
-                || rules.noishe_available(
-                    self.state.world,
-                    self.state.position,
-                    context.event_flags,
-                )
-            {
-                self.begin(
-                    if mounting { Mount::Noishe } else { Mount::Foot },
-                    Phase::Noishe,
-                    cues,
-                )?;
-            } else {
-                cues.push(Cue::Denied);
-            }
-        }
-        Ok(())
+        };
+        self.begin(target, phase, cues)
     }
 
     pub(super) fn dismount_at_field(
@@ -566,14 +504,14 @@ impl Travel {
         cues: &mut Vec<Cue>,
     ) -> Result<bool> {
         let phase = match self.state.mount {
-            Mount::Noishe => Phase::Noishe,
+            Mount::Noishe => Phase::Noishe(None),
             Mount::Rheairds if landing_requested => {
                 let position = self.state.position;
                 let query = terrain.query(position, self.parameters.collision.radius)?;
                 // Field entry can interrupt descent above a slope or a flight obstacle.
                 // Keep the foot return pose on the surface directly below the rider.
                 let height = query
-                    .surface(collision::Mode::Ground)
+                    .surface(Mode::Ground)
                     .map_or_else(|| query.flight_floor(), |surface| surface.height);
                 let [x, z, _] = position.map();
                 self.state.position = Position::from_map([x, z, height])?;
@@ -585,9 +523,8 @@ impl Travel {
         Ok(true)
     }
 
-    fn begin(&mut self, target: Mount, phase: Phase, cues: &mut Vec<Cue>) -> Result<()> {
-        let from = self.state.mount;
-        let animation = if matches!(phase, Phase::Noishe) {
+    fn begin(&mut self, target: Mount, mut phase: Phase, cues: &mut Vec<Cue>) -> Result<()> {
+        if let Phase::Noishe(animation) = &mut phase {
             let token = self.next_animation;
             self.next_animation = token
                 .checked_add(1)
@@ -596,24 +533,26 @@ impl Travel {
                 token,
                 mounting: target == Mount::Noishe,
             });
-            Some(token)
-        } else {
-            None
-        };
+            *animation = Some(token);
+        }
+        let from = std::mem::replace(&mut self.state.mount, target);
         cues.push(Cue::Started { from, to: target });
-        self.state.mount = target;
-        self.speed = 0.;
-        self.vehicle_speed = 0.;
+        self.transition = Some((from, phase));
+        self.stop();
         self.turn = 0.;
         self.pitch = 0.;
-        self.transition = Some(Transition {
-            from,
-            phase,
-            animation,
-            zoom_done: uses_long_range(from) == uses_long_range(target),
-            phase_done: false,
-        });
         Ok(())
+    }
+
+    fn zoom(&mut self) -> bool {
+        let p = &self.parameters;
+        let distances = p
+            .camera_distances
+            .for_view(self.state.alternate_perspective);
+        let goal = distances[usize::from(uses_long_range(self.state.mount))];
+        let step = (distances[1] - distances[0]) / p.zoom_transition_ticks;
+        self.camera_distance = approach(self.camera_distance, goal, step);
+        self.camera_distance == goal
     }
 
     fn update_visibility(&mut self, long_range: bool) {
@@ -644,89 +583,70 @@ impl Travel {
     }
 
     fn advance_transition(&mut self, cues: &mut Vec<Cue>) {
-        let p = &self.parameters;
-        let transition = self.transition.as_mut().expect("active transition");
-        if !transition.zoom_done {
-            let distances = p
-                .camera_distances
-                .for_view(self.state.alternate_perspective);
-            let goal = distances[usize::from(uses_long_range(self.state.mount))];
-            self.camera_distance = approach(
-                self.camera_distance,
-                goal,
-                (distances[1] - distances[0]) / p.zoom_transition_ticks,
-            );
-            transition.zoom_done = self.camera_distance == goal;
-        }
-        match &mut transition.phase {
-            Phase::Noishe => {
-                transition.phase_done = transition.animation.is_none();
-            }
-            Phase::Flight => {
-                let ground = self.state.position.map()[2];
-                let height = self.state.altitude - ground;
-                if self.state.mount == Mount::Rheairds {
-                    let step = (p.lift_step * (PI * height / p.flight_clearance).sin())
-                        .max(p.minimum_lift_step);
-                    self.state.altitude =
-                        (self.state.altitude + step).min(ground + p.flight_clearance);
-                    transition.phase_done = self.state.altitude == ground + p.flight_clearance;
-                } else {
-                    let step = if height < p.descent_easing_height {
-                        (p.lift_step * (FRAC_PI_2 * height / p.flight_clearance).sin())
-                            .max(p.minimum_lift_step)
-                    } else {
-                        p.lift_step
-                    };
-                    self.state.altitude = (self.state.altitude - step).max(ground);
-                    transition.phase_done = self.state.altitude == ground;
-                }
-            }
-            Phase::Ship {
-                destination, ticks, ..
-            } => {
+        let (from, mut phase) = self.transition.take().expect("active transition");
+        let zoomed = uses_long_range(from) == uses_long_range(self.state.mount) || self.zoom();
+        let done = match &mut phase {
+            Phase::Noishe(animation) => animation.is_none(),
+            Phase::Flight => self.lift(),
+            Phase::Ship(anchorage, ticks) => {
                 *ticks = (*ticks + 1).min(30);
-                if *ticks == 30 {
-                    self.state.position = *destination;
-                    self.state.altitude = destination.map()[2];
-                    transition.phase_done = true;
+                if *ticks == 30 && self.state.mount == Mount::Ship {
+                    self.state.position = *anchorage;
+                    self.state.altitude = anchorage.map()[2];
                 }
+                *ticks == 30
             }
-        }
-        if transition.zoom_done && transition.animation.is_none() {
-            self.stick_divisor = if uses_long_range(self.state.mount) {
-                p.mounted_stick_divisor
-            } else {
-                p.foot_stick_divisor
-            };
-        }
-        if transition.zoom_done && transition.phase_done && transition.animation.is_none() {
-            self.transition = None;
+        };
+        if done && zoomed {
             cues.push(Cue::Finished(self.state.mount));
+        } else {
+            self.transition = Some((from, phase));
+        }
+    }
+
+    fn lift(&mut self) -> bool {
+        let p = &self.parameters;
+        let ground = self.state.position.map()[2];
+        let height = self.state.altitude - ground;
+        let eased = |angle: f32| {
+            (p.lift_step * (angle * height / p.flight_clearance).sin()).max(p.minimum_lift_step)
+        };
+        if is_airborne(self.state.mount) {
+            let top = ground + p.flight_clearance;
+            self.state.altitude = (self.state.altitude + eased(PI)).min(top);
+            self.state.altitude == top
+        } else {
+            let step = if height < p.descent_easing_height {
+                eased(FRAC_PI_2)
+            } else {
+                p.lift_step
+            };
+            self.state.altitude = (self.state.altitude - step).max(ground);
+            self.state.altitude == ground
         }
     }
 
     fn vehicle_motion(&mut self, input: Input) {
         let p = &self.parameters;
         let flying = self.state.mount == Mount::Rheairds;
-        let multiplier = if flying {
-            p.flight_speed_multiplier
+        let (multiplier, drag, ticks, turn_step) = if flying {
+            (
+                p.flight_speed_multiplier,
+                self.turn / p.flight_bank_divisor,
+                p.flight_acceleration_ticks,
+                p.flight_turn_step,
+            )
         } else {
-            p.ship_speed_multiplier
+            (
+                p.ship_speed_multiplier,
+                self.turn * p.altitude_per_pitch,
+                p.ship_acceleration_ticks,
+                p.ship_turn_step,
+            )
         };
-        let straight_maximum = multiplier * (p.stick_maximum / self.stick_divisor);
-        let maximum = straight_maximum
-            - if flying {
-                (self.turn / p.flight_bank_divisor).abs()
-            } else {
-                (self.turn * p.altitude_per_pitch).abs()
-            };
-        let acceleration = maximum
-            / if flying {
-                p.flight_acceleration_ticks
-            } else {
-                p.ship_acceleration_ticks
-            };
+        let straight_maximum = multiplier * (p.stick_maximum / stick_divisor(self.state.mount, p));
+        let maximum = straight_maximum - drag.abs();
+        let acceleration = maximum / ticks;
         self.vehicle_speed = if input.throttle {
             (self.vehicle_speed + acceleration).min(maximum)
         } else {
@@ -738,43 +658,37 @@ impl Travel {
         } else {
             input.stick[0]
         };
-        self.turn = approach(
-            self.turn,
-            if steering == 0. {
+        let axis = |value: f32, limit| {
+            if value == 0. {
                 0.
             } else {
-                steering.signum() * p.turn_limit
-            },
-            if flying {
-                p.flight_turn_step
-            } else {
-                p.ship_turn_step
-            },
-        );
+                value.signum() * limit
+            }
+        };
+        self.turn = approach(self.turn, axis(steering, p.turn_limit), turn_step);
         if flying {
-            let desired_pitch = if input.stick[1] == 0. {
-                0.
-            } else {
-                input.stick[1].signum() * p.pitch_limit
-            };
-            self.pitch = approach(self.pitch, desired_pitch, p.pitch_step);
+            let goal = axis(input.stick[1], p.pitch_limit);
+            self.pitch = approach(self.pitch, goal, p.pitch_step);
             self.state.altitude -= self.pitch.trunc() * p.altitude_per_pitch;
-            self.state.altitude = self
-                .state
-                .altitude
-                .min(p.maximum_altitude)
-                .max(self.state.position.map()[2] + p.flight_clearance);
+            let floor = self.state.position.map()[2] + p.flight_clearance;
+            self.state.altitude = self.state.altitude.min(p.maximum_altitude).max(floor);
         }
+        // Ships use only the fore/aft axis. Preserve their exact cardinal
+        // headings instead of deriving them from rounded controller angles.
         let [x, y] = input.secondary;
-        if flying && (x != 0. || y != 0.) {
-            self.state.heading = (x.atan2(-y) - self.state.camera_yaw).rem_euclid(TAU);
-            self.speed = (x.hypot(y) * p.stick_maximum / p.direct_vehicle_stick_divisor)
-                .min(straight_maximum);
-        } else if !flying && y != 0. {
-            self.state.heading =
-                ((if y > 0. { PI } else { 0. }) - self.state.camera_yaw).rem_euclid(TAU);
-            self.speed =
-                (y.abs() * p.stick_maximum / p.direct_vehicle_stick_divisor).min(straight_maximum);
+        let x = if flying { x } else { 0. };
+        if x != 0. || y != 0. {
+            let heading = if flying {
+                x.atan2(-y)
+            } else if y > 0. {
+                PI
+            } else {
+                0.
+            };
+            self.state.heading = (heading - self.state.camera_yaw).rem_euclid(TAU);
+            let magnitude = if flying { x.hypot(y) } else { y.abs() };
+            let direct = magnitude * p.stick_maximum / p.direct_vehicle_stick_divisor;
+            self.speed = direct.min(straight_maximum);
         }
         // Controller polling writes direct movement first. The inertial update
         // then replaces its speed while propulsion is still nonzero.

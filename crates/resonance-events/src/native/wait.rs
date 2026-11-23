@@ -1,13 +1,8 @@
-use super::{Memory, NativeCall, NativeHost, NativeResult, NativeValue, Wait, require};
+use super::{DONE, NativeHost, NativeValue, Reply, Wait, require};
 use symphonia_constants::WaitCondition;
 
 impl NativeHost<'_> {
-    pub(super) fn yield_values(
-        &mut self,
-        _: NativeCall,
-        args: &[NativeValue],
-        _: &mut Memory,
-    ) -> Result<NativeResult, String> {
+    pub(super) fn yield_values(&mut self, args: &[NativeValue]) -> Reply {
         let code = args[0].as_scalar()?;
         let command = u8::try_from(code)
             .ok()
@@ -29,17 +24,13 @@ impl NativeHost<'_> {
         }
     }
 
-    pub(crate) fn yield_command(
-        &mut self,
-        command: WaitCondition,
-        operand: &NativeValue,
-    ) -> Result<NativeResult, String> {
+    pub(crate) fn yield_command(&mut self, command: WaitCondition, operand: &NativeValue) -> Reply {
         use WaitCondition::*;
         let skit = self.world.skit.is_some();
         let condition = match (command, operand) {
             (Resource, _) if skit => {
                 self.portrait_resource(operand)?;
-                return Ok(NativeResult::Continue(None));
+                return DONE;
             }
             (MediaLoaded, _) if skit => {
                 let (original, sound) = self.resources.resolve_skit_voice(operand)?;
@@ -59,15 +50,9 @@ impl NativeHost<'_> {
                 }
             }
             (ActorMotion | ActorExit | ActorAnimation | ActorHeading, _) => {
-                let raw = match operand {
-                    NativeValue::Scalar(id) => *id,
-                    NativeValue::Asset(_) => {
-                        let owner = self.character(operand)?;
-                        self.world
-                            .party_actor(&owner)?
-                            .ok_or("wait character has no live party actor")?
-                    }
-                };
+                let raw = self
+                    .literal_actor(operand)?
+                    .ok_or("wait character has no live party actor")?;
                 let actor = if !skit && raw == crate::CONTROLLED_ACTOR {
                     self.world.controlled_actor
                 } else {
@@ -100,7 +85,7 @@ impl NativeHost<'_> {
                         self.world.loaded_resources.contains_key(&value),
                         "wait refers to an unloaded resource",
                     )?;
-                    return Ok(NativeResult::Continue(None));
+                    return DONE;
                 }
                 DialogueClosed | DialogueReady => {
                     let slot = if value >= i32::from(super::DIALOGUE_SLOTS) {
@@ -169,7 +154,7 @@ impl NativeHost<'_> {
         // Field services observe readiness immediately. Skits first observe it
         // on the next update; both resume one update after that observation.
         if !skit && wait.poll(self.world)? {
-            return Ok(NativeResult::Continue(None));
+            return DONE;
         }
         self.suspend(wait)
     }

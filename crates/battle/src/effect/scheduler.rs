@@ -1,4 +1,5 @@
 use super::*;
+use crate::particle::Particle;
 use resonance_content::battle_effect::*;
 
 #[derive(Debug, Clone, Default)]
@@ -349,7 +350,10 @@ impl Active {
         effects: &mut Effects,
         frame: &BattleFrame,
         cues: &mut Vec<Cue>,
+        initialize: Option<&EffectRequest>,
     ) -> Result<bool> {
+        let anchor = initialize
+            .and_then(|request| Some((request.follow?.particle_position(frame)?, request.origin)));
         let events = self.definition.events.clone();
         while let Some(event) = events.get(self.next) {
             // Muted cues are omitted without extending the emitter's lifetime.
@@ -368,11 +372,9 @@ impl Active {
             self.next += 1;
             match &event.operation {
                 EffectOperation::Unsupported { reason } => anyhow::bail!("{reason}"),
-                EffectOperation::Notice { text } => cues.push(Cue::EffectNotice {
-                    actor: self.request.owner,
-                    text: text.clone(),
-                    duration: 90,
-                }),
+                EffectOperation::Notice { text } => {
+                    cues.push(Cue::effect_notice(self.request.owner, text, 90))
+                }
                 EffectOperation::Shake {
                     duration,
                     amplitude,
@@ -389,12 +391,12 @@ impl Active {
                 EffectOperation::Sound { id, priority } => {
                     if let Some(sound) = effects.banks[&self.request.appearance.resource].sound(*id)
                     {
-                        cues.push(Cue::Sound {
-                            actor: self.request.owner,
+                        cues.push(Cue::sound(
+                            self.request.owner,
                             sound,
-                            position: self.request.origin,
-                            priority: *priority,
-                        });
+                            self.request.origin,
+                            *priority,
+                        ));
                     }
                 }
                 EffectOperation::SetMotion { spawn, motion } => {
@@ -410,7 +412,24 @@ impl Active {
                     palette,
                     birth,
                 } => {
-                    self.spawn(effects, frame, *particle, *blend, *palette, birth)?;
+                    let birth = self.spawn(effects, frame, *particle, *blend, *palette, birth)?;
+                    let handle = birth.map(|mut particle| {
+                        // Only initialized followers adopt the live pose immediately.
+                        // Dormant model orientation keeps the emission point.
+                        if let Some((origin, launch)) = anchor
+                            && particle.follow == self.request.follow
+                        {
+                            particle.frame.origin = origin;
+                            particle.orientation_origin =
+                                if particle.model.is_some() && !particle.follow_orientation {
+                                    launch
+                                } else {
+                                    origin
+                                };
+                        }
+                        particle.publish(effects)
+                    });
+                    self.spawned.push(handle);
                 }
             }
         }
@@ -425,7 +444,7 @@ impl Active {
         blend: Option<u8>,
         palette: Option<u8>,
         birth: &ParticleBirth,
-    ) -> Result<()> {
+    ) -> Result<Option<Particle>> {
         let definition = &self.definition.particles[&particle];
         let bone_anchor = |bone| match self.request.follow {
             Some(EffectFollow::Weapon {
@@ -472,88 +491,81 @@ impl Active {
                 .model(self.request.owner, binding.slot)
                 .is_none()
         {
-            self.spawned.push(None);
-            return Ok(());
+            return Ok(None);
         }
-        let handle = effects.spawn_particle(
-            self.request.appearance.resource,
-            definition.clone(),
-            self.request.owner,
-            self.request.target,
+        let request = EffectRequest {
             origin,
-            self.request.heading,
-        )?;
-        self.spawned.push(Some(handle));
+            ..self.request
+        };
+        let mut particle = effects.prepare_particle(definition.clone(), &request)?;
         #[cfg(feature = "test-support")]
         if let Some(recorded) = recorded
             && let Some(ordinal) = recorded.model_ordinal
         {
-            effects.recorded_births.identities.insert(handle, ordinal);
+            effects
+                .recorded_births
+                .identities
+                .insert(particle.frame.id, ordinal);
         }
-        let result = (|| {
-            let particle = effects.particles.get_mut(&handle).unwrap();
-            if particle.frame.owner_bone.is_some()
-                && let Some(bone) = birth.attachment_bone
-            {
-                particle.frame.owner_bone = Some(bone);
+        if let Some(bone) = &mut particle.frame.owner_bone {
+            *bone = birth.attachment_bone.unwrap_or(*bone);
+        }
+        let state = &mut particle.frame.state;
+        state.blend = blend.or(state.blend);
+        state.palettes[0] = palette.unwrap_or(state.palettes[0]);
+        particle.follow = bone_follow.or(self
+            .request
+            .follow
+            .filter(|_| definition.data.follow_origin));
+        let mut samples = BirthSamples {
+            random: &mut effects.random,
+            shared: &self.samples,
+        };
+        samples.apply(&mut particle, birth);
+        let model = particle.model.is_some() || birth.model.is_some();
+        if particle.follow_orientation
+            && let Some(direction) = self.direction
+            && (model || direction[0] != 0. || direction[2] != 0.)
+            && crate::distance::length(direction) > 0.1
+        {
+            let angles = &mut particle.frame.state.angles;
+            [angles[0], angles[1]] = crate::particle::follow_angles(direction, model);
+        }
+        if let Some(choice) = birth.model {
+            let slot = samples.sample(choice) as u8;
+            let binding = definition.model.context("particle has no model binding")?;
+            let bank = &effects.banks[&particle.frame.resource];
+            let model = |slot| bank.model(particle.frame.owner, slot);
+            let mut selected = model(slot).context("unprepared particle model")?.clone();
+            if let Some(animation) = birth.animation {
+                selected.play(animation)?;
+            } else if let Some(clip) = binding.animation {
+                selected.play_repeating_from(
+                    model(binding.slot).context("unprepared particle source model")?,
+                    clip,
+                    binding.repeat,
+                )?;
             }
-            if blend.is_some() {
-                particle.frame.state.blend = blend;
-            }
-            if let Some(palette) = palette {
-                particle.frame.state.palettes[0] = palette;
-            }
-            if bone_follow.is_some() {
-                particle.follow = bone_follow;
-            } else if definition.data.follow_origin {
-                particle.follow = self.request.follow;
-            }
-            let mut samples = BirthSamples {
-                random: &mut effects.random,
-                shared: &self.samples,
+            particle.model = Some(selected);
+        }
+        if let Some(parent) = birth.model_parent {
+            let Some(handle) = self.spawned[parent.spawn] else {
+                return Ok(None);
             };
-            samples.apply(particle, birth);
-            let model = particle.model.is_some() || birth.model.is_some();
-            if definition.data.follow_orientation
-                && let Some(direction) = self.direction
-                && (model || direction[0] != 0. || direction[2] != 0.)
-                && crate::distance::length(direction) > 0.1
-            {
-                let [pitch, yaw] = if model {
-                    crate::particle::model_follow_angles(direction)
-                } else {
-                    let [x, y, z] = crate::distance::normalize(direction);
-                    [
-                        -y.clamp(-1., 1.).asin().to_degrees(),
-                        x.atan2(z).to_degrees(),
-                    ]
-                };
-                particle.frame.state.angles[0] = pitch;
-                particle.frame.state.angles[1] = yaw;
-            }
-            if let Some(choice) = birth.model {
-                let slot = samples.sample(choice) as u8;
-                effects.set_particle_model(handle, slot, birth.animation)?;
-            }
-            if let Some(parent) = birth.model_parent {
-                let parent_handle = self.spawned[parent.spawn];
-                let Some(parent_handle) = parent_handle else {
-                    effects.particles.remove(&handle);
-                    *self.spawned.last_mut().unwrap() = None;
-                    return Ok(());
-                };
-                effects.attach_particle_model(handle, parent_handle, parent.joint)?;
-            }
-            effects.apply_effect_appearance(handle, self.request.scale, self.request.tint)
-        })();
-        if result.is_err() {
-            effects.particles.remove(&handle);
+            particle.attach(effects, handle, parent.joint)?;
         }
-        result
+        let state = &mut particle.frame.state;
+        crate::particle::apply_scale(state, self.request.scale)?;
+        let tint = self.request.tint;
+        if tint.enabled && particle.element_tint {
+            state.palettes[0] = tint.palette;
+            state.colors[1][..3].copy_from_slice(&tint.rgb.map(i16::from));
+        }
+        Ok(Some(particle))
     }
 }
 
-fn apply_motion(particle: &mut crate::particle::Particle, motion: &MotionChange) -> Result<()> {
+fn apply_motion(particle: &mut Particle, motion: &MotionChange) -> Result<()> {
     let heading = particle.frame.heading;
     let state = &mut particle.frame.state;
     assign(&mut state.offset, &motion.offset);
@@ -736,7 +748,7 @@ impl BirthSamples<'_> {
     }
 
     // Consume every range in authored order, including unshared random draws.
-    fn apply(&mut self, particle: &mut crate::particle::Particle, birth: &ParticleBirth) {
+    fn apply(&mut self, particle: &mut Particle, birth: &ParticleBirth) {
         let state = &mut particle.frame.state;
         if let Some(spread) = birth.offset_spread {
             state.offset = self.polar(spread);
@@ -765,15 +777,12 @@ impl BirthSamples<'_> {
             let duration = self.sample(range).round() as u32;
             state.brighten_until = (duration != 0).then_some(duration);
         }
-        if birth.lifetime.is_some() || birth.fade_from.is_some() {
-            let data = &mut std::sync::Arc::make_mut(&mut particle.definition).data;
-            if let Some(range) = birth.lifetime {
-                let duration = self.sample(range).round() as u32;
-                data.lifetime = (duration != 0).then_some(duration);
-            }
-            if let Some(range) = birth.fade_from {
-                data.fade_from = u32::from(byte(self.sample(range)));
-            }
+        if let Some(range) = birth.lifetime {
+            let duration = self.sample(range).round() as u32;
+            particle.lifetime = (duration != 0).then_some(duration);
+        }
+        if let Some(range) = birth.fade_from {
+            particle.fade_from = u32::from(byte(self.sample(range)));
         }
         if let Some(range) = birth.geometry_count {
             state.geometry_count = byte(self.sample(range));
@@ -788,9 +797,12 @@ impl BirthSamples<'_> {
             state.effect_group = Some(group);
         }
         for sum in &birth.sums {
-            let mut terms = sum.terms.iter();
-            let first = self.sample(*terms.next().unwrap());
-            let value = terms.fold(first, |value, term| value + self.sample(*term));
+            let value = sum
+                .terms
+                .iter()
+                .map(|&term| self.sample(term))
+                .reduce(|a, b| a + b)
+                .expect("validated sum");
             match sum.field {
                 BirthField::Offset(axis) => state.offset[usize::from(axis)] = value,
                 BirthField::Velocity(axis) => state.velocity[usize::from(axis)] = value,

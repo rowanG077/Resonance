@@ -45,62 +45,13 @@ pub type Input = Option<MenuAction>;
 
 pub use script::controls::MenuAction;
 
-impl MenuAction {
-    fn controls(self) -> &'static [StandardAction] {
-        use resonance_events::input::Button;
-        match self {
-            Self::PreviousPosition => &[StandardAction::CameraLeft],
-            Self::NextPosition => &[StandardAction::CameraRight],
-            Self::PageUp => &[StandardAction::CameraUp],
-            Self::PageDown => &[StandardAction::CameraDown],
-            _ => Button::ACTIONS
-                .into_iter()
-                .find(|(button, _)| Some(*button) == self.button())
-                .map_or(&[], |(_, actions)| actions),
-        }
-    }
-
-    fn pressed(self, input: FieldInput) -> bool {
-        match self {
-            Self::PreviousPosition => input.position_pressed[0],
-            Self::NextPosition => input.position_pressed[1],
-            Self::PageUp => input.scroll_pressed[0],
-            Self::PageDown => input.scroll_pressed[1],
-            _ => self.button().is_some_and(|button| input.pressed(button)),
-        }
-    }
-
-    fn held(self, input: FieldInput) -> bool {
-        self.button()
-            .is_some_and(|button| input.held_buttons.contains(button))
-            || match self {
-                Self::Up => input.direction[1] > 0.5,
-                Self::Down => input.direction[1] < -0.5,
-                Self::Left => input.direction[0] < -0.5,
-                Self::Right => input.direction[0] > 0.5,
-                Self::PreviousPosition => input.preview_direction[0] < -0.5,
-                Self::NextPosition => input.preview_direction[0] > 0.5,
-                Self::PageUp => input.scroll_direction > 0,
-                Self::PageDown => input.scroll_direction < 0,
-                _ => false,
-            }
-    }
-}
-
 fn resolve_input(input: FieldInput, directions: [bool; 6]) -> Input {
-    use MenuAction::*;
-    // Button edges take priority over held navigation; cancel wins simultaneous presses.
+    // Button edges take priority over held navigation. Cancel wins simultaneous presses.
     MenuAction::EDGES
         .iter()
         .copied()
         .find(|a| a.pressed(input))
-        .or_else(|| {
-            let [left, right, up, down, page_up, page_down] = directions;
-            [PageUp, PageDown, Up, Down, Left, Right]
-                .into_iter()
-                .zip([page_up, page_down, up, down, left, right])
-                .find_map(|(action, active)| active.then_some(action))
-        })
+        .or_else(|| MenuAction::repeated(directions))
 }
 
 /// A browser can request and draw one screenshot for every slot on a page.
@@ -429,15 +380,12 @@ impl Menu {
         resonance_events::GameplayRandom,
     )> {
         std::mem::take(&mut self.party_changed).then(|| {
-            let progress = &self.checkpoint.as_ref().unwrap().progress();
+            let progress = self.progress().unwrap();
             (progress.party.clone(), progress.gameplay_random)
         })
     }
     pub(crate) fn field_leader_changed(&self) -> bool {
-        self.checkpoint
-            .as_ref()
-            .and_then(|c| c.progress().party.field_leader.clone())
-            != self.initial_field_leader
+        self.progress().and_then(|p| p.party.field_leader.clone()) != self.initial_field_leader
     }
     pub(crate) fn set_play_time(&mut self, time: crate::clock::PlayTime) {
         self.play_time = time;
@@ -463,6 +411,12 @@ impl Menu {
         }
     }
 
+    fn accept_formation(&mut self, check: anyhow::Result<()>) -> bool {
+        check
+            .inspect_err(|error| self.notice = Some(error.to_string()))
+            .is_ok()
+    }
+
     /// Validate the requested operation before the caller starts its slide.
     /// The script stack owns entry and return, including custom asset keys.
     fn prepare_destination(&mut self, page: Page) -> bool {
@@ -475,11 +429,8 @@ impl Menu {
         match page {
             Page::Tech | Page::Equip | Page::Status | Page::ExSkills => {
                 let party = self.party();
-                let Some(member) = party
-                    .formation
-                    .get(self.character)
-                    .and_then(|id| party.member(id))
-                else {
+                let id = party.formation.get(self.character);
+                let Some(member) = id.and_then(|id| party.member(id)) else {
                     return false;
                 };
                 if matches!(page, Page::Tech | Page::Equip) && member.knocked_out() {
@@ -487,7 +438,7 @@ impl Menu {
                 }
                 page != Page::Tech || self.open_techniques()
             }
-            Page::Unison => self.open_unison() == Some(ServiceCue::Confirm),
+            Page::Unison => self.accept_formation(unison::validate_formation(self.party())),
             Page::Cooking | Page::Synopsis | Page::Strategy | Page::Items => true,
             _ => false,
         }

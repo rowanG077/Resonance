@@ -4,9 +4,9 @@ use anyhow::{Context, Result, ensure};
 use resonance_content::field::document::Interaction;
 use resonance_events::EventRuntime;
 use std::{collections::BTreeMap, sync::Arc};
-use symphonia_script::Program;
 use symphonia_script::authored::AssetReference;
 use symphonia_script::authored::{MessagePart, Type, ValueLayout};
+use symphonia_script::{Program, vm::NativeValue};
 pub use symphonia_script_compiler::{ScriptKind, script_kind};
 use symphonia_script_compiler::{SourceResolver, compile};
 mod field;
@@ -18,7 +18,7 @@ pub struct Entry<'a> {
     pub module: &'a str,
     /// Unqualified function name in the entry module.
     pub task: &'a str,
-    pub arguments: &'a [symphonia_script::vm::NativeValue],
+    pub arguments: &'a [NativeValue],
 }
 
 /// The scene owner resolves every static asset and message before activation.
@@ -34,7 +34,7 @@ pub trait Resources {
 pub struct PreparedEvent {
     program: Arc<Program>,
     task: String,
-    arguments: Vec<symphonia_script::vm::NativeValue>,
+    arguments: Vec<NativeValue>,
 }
 
 impl PreparedEvent {
@@ -69,7 +69,7 @@ impl PreparedEvent {
     pub fn start_with_arguments(
         &self,
         events: &mut EventRuntime,
-        arguments: &[symphonia_script::vm::NativeValue],
+        arguments: &[NativeValue],
     ) -> Result<i32> {
         events.start_authored(self.program.clone(), &self.task, arguments)
     }
@@ -95,17 +95,13 @@ pub fn prepare_skit(
     resources: &mut impl Resources,
 ) -> Result<Arc<Program>> {
     use std::fmt::Write;
-    struct Sources<'a> {
-        module: &'a str,
-        source: &'a str,
-        scripts: &'a BTreeMap<String, String>,
-    }
+    struct Sources<'a>(&'a str, &'a str, &'a BTreeMap<String, String>);
     impl SourceResolver for Sources<'_> {
         fn source(&self, name: &str) -> Option<&str> {
-            if name == self.module {
-                Some(self.source)
+            if name == self.0 {
+                Some(self.1)
             } else {
-                self.scripts.source(name)
+                self.2.source(name)
             }
         }
     }
@@ -114,12 +110,7 @@ pub fn prepare_skit(
     for byte in path.bytes() {
         write!(module, "_{byte:02x}")?;
     }
-    let sources = Sources {
-        module: &module,
-        source,
-        scripts,
-    };
-    prepare_program(&module, &sources, resources)
+    prepare_program(&module, &Sources(&module, source, scripts), resources)
 }
 
 pub(crate) fn compile_field(module: &str, sources: &impl SourceResolver) -> Result<Arc<Program>> {
@@ -162,6 +153,24 @@ pub fn prepare_resources(program: &Program, resources: &mut impl Resources) -> R
         }
     }
     Ok(())
+}
+
+/// Both field and world dispatch link many tasks to one prepared module.
+/// The owning scene still validates each individual entry point.
+pub(crate) fn task_module<'a>(
+    modules: &'a mut BTreeMap<String, Arc<Program>>,
+    task: &str,
+    kind: &str,
+    load: impl FnOnce(&str) -> Result<Arc<Program>>,
+) -> Result<&'a Arc<Program>> {
+    use std::collections::btree_map::Entry::*;
+    let (module, _) = task
+        .rsplit_once("::")
+        .with_context(|| format!("missing {kind} task module"))?;
+    Ok(match modules.entry(module.into()) {
+        Occupied(e) => e.into_mut(),
+        Vacant(e) => e.insert(load(module)?),
+    })
 }
 
 /// Field tasks prepared together with the scene's cooked resources.
@@ -238,20 +247,13 @@ impl FieldServices {
         mut load: impl FnMut(&str) -> Result<Arc<Program>>,
     ) -> Result<Vec<(Interaction, Arc<Program>)>> {
         let mut modules = BTreeMap::new();
-        let mut interactions = Vec::with_capacity(bindings.len());
-        for binding in bindings {
-            use std::collections::btree_map::Entry::{Occupied, Vacant};
-            let (module, _) = binding
-                .task
-                .rsplit_once("::")
-                .context("missing interaction task module")?;
-            let program = match modules.entry(module) {
-                Occupied(entry) => entry.into_mut(),
-                Vacant(entry) => entry.insert(load(module)?),
-            };
-            check_service(program, &binding.task, Some(ACTOR))?;
-            interactions.push((binding.clone(), program.clone()));
-        }
-        Ok(interactions)
+        bindings
+            .iter()
+            .map(|binding| {
+                let program = task_module(&mut modules, &binding.task, "interaction", &mut load)?;
+                check_service(program, &binding.task, Some(ACTOR))?;
+                Ok((binding.clone(), program.clone()))
+            })
+            .collect()
     }
 }

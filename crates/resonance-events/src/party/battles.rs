@@ -1,5 +1,5 @@
 //! Persistent battle records. Transient actors and result tasks never enter saves.
-use super::{CharacterKey, Party};
+use super::{CharacterKey, Party, party_record, recovery};
 use crate::battle::HuntingSymbol;
 use anyhow::{Context, Result, ensure};
 use resonance_content::{
@@ -62,76 +62,55 @@ impl SpeciesHistory {
     }
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct BattleStatistics {
-    #[serde(skip)]
-    pub species_history: SpeciesHistory,
-    /// No previous formation until the first encounter starts.
-    pub previous_formation: Option<resonance_content::battle_rules::FormationKey>,
-    pub battle_gel_used: bool,
-    /// Whether Lloyd entered battle or changed weapons with a non-Wooden Blade.
-    pub lloyd_non_wooden_blade_used: bool,
-    pub ordinary_escape_used: bool,
-    /// Ordinary escapes led by Sheena.
-    #[serde(deserialize_with = "super::recovery::number")]
-    pub sheena_escapes: u8,
-    #[serde(deserialize_with = "super::recovery::number")]
-    pub total: u16,
-    /// Victories at Hard or Mania difficulty.
-    #[serde(deserialize_with = "super::recovery::number")]
-    pub hard_victories: u16,
-    /// Last field model or encounter group hunted with Presea in slot one.
-    pub hunting_symbol: Option<HuntingSymbol>,
-    #[serde(deserialize_with = "super::recovery::number")]
-    pub hunting_streak: u8,
-    #[serde(deserialize_with = "super::recovery::number")]
-    pub escaped: u32,
-    /// Duration of the most recently completed battle, not a cumulative clock.
-    #[serde(deserialize_with = "super::recovery::number")]
-    pub combat_ticks: u32,
-    /// Zero before a battle.
-    #[serde(deserialize_with = "super::recovery::number")]
-    pub formation_count: u32,
-    /// Signed hundredths, with a cap only on the positive total.
-    #[serde(deserialize_with = "super::recovery::number")]
-    pub grade: i32,
-    #[serde(deserialize_with = "super::recovery::number")]
-    pub maximum_combo: u16,
-    #[serde(deserialize_with = "super::recovery::number")]
-    pub maximum_combo_damage: u32,
-    /// One entry per character, independent of current formation order.
-    #[serde(deserialize_with = "super::recovery::counts")]
-    pub participation: BTreeMap<CharacterKey, u16>,
-    #[serde(deserialize_with = "super::recovery::counts")]
-    pub kills: BTreeMap<CharacterKey, u16>,
-    #[serde(deserialize_with = "super::recovery::counts")]
-    pub deaths: BTreeMap<CharacterKey, u8>,
-    /// New Game Plus can retain lifetime deaths while resetting title eligibility.
-    pub death_this_run: bool,
-    #[serde(deserialize_with = "super::recovery::counts")]
-    pub items: BTreeMap<CharacterKey, u8>,
-    /// Accepted victory voice groups, recorded at confirmation.
-    pub victory_groups: u64,
+party_record! {
+    #[derive(PartialEq, Eq)]
+    BattleStatistics() {
+        #[serde(skip)]
+        pub species_history: SpeciesHistory,
+        /// No previous formation until the first encounter starts.
+        pub previous_formation: Option<resonance_content::battle_rules::FormationKey>,
+        pub battle_gel_used: bool,
+        /// Whether Lloyd entered battle or changed weapons with a non-Wooden Blade.
+        pub lloyd_non_wooden_blade_used: bool,
+        pub ordinary_escape_used: bool,
+        /// Ordinary escapes led by Sheena.
+        pub sheena_escapes: u8 => "recovery::number",
+        pub total: u16 => "recovery::number" <= MAX_BATTLES,
+        /// Victories at Hard or Mania difficulty.
+        pub hard_victories: u16 => "recovery::number" <= MAX_BATTLES,
+        /// Last field model or encounter group hunted with Presea in slot one.
+        pub hunting_symbol: Option<HuntingSymbol>,
+        pub hunting_streak: u8 => "recovery::number",
+        pub escaped: u32 => "recovery::number" <= MAX_ESCAPES,
+        /// Duration of the most recently completed battle, not a cumulative clock.
+        pub combat_ticks: u32 => "recovery::number" <= MAX_COMBAT_TICKS,
+        /// Zero before a battle.
+        pub formation_count: u32 => "recovery::number",
+        /// Signed hundredths, with a cap only on the positive total.
+        pub grade: i32 => "recovery::number" <= MAX_GRADE,
+        pub maximum_combo: u16 => "recovery::number",
+        pub maximum_combo_damage: u32 => "recovery::number",
+        /// One entry per character, independent of current formation order.
+        pub participation: BTreeMap<CharacterKey, u16> => "recovery::counts" <= MAX_BATTLES,
+        pub kills: BTreeMap<CharacterKey, u16> => "recovery::counts" <= MAX_KILLS,
+        pub deaths: BTreeMap<CharacterKey, u8> => "recovery::counts" <= MAX_DEATHS_AND_ITEMS,
+        /// New Game Plus can retain lifetime deaths while resetting title eligibility.
+        pub death_this_run: bool,
+        pub items: BTreeMap<CharacterKey, u8> => "recovery::counts" <= MAX_DEATHS_AND_ITEMS,
+        /// Accepted victory voice groups, recorded at confirmation.
+        pub victory_groups: u64,
+    }
+}
+impl Default for BattleStatistics {
+    fn default() -> Self {
+        Self::initial()
+    }
 }
 
 impl BattleStatistics {
     pub(super) fn recover(&mut self) {
-        self.total = self.total.min(MAX_BATTLES);
-        self.hard_victories = self.hard_victories.min(MAX_BATTLES);
-        self.escaped = self.escaped.min(MAX_ESCAPES);
-        self.combat_ticks = self.combat_ticks.min(MAX_COMBAT_TICKS);
-        self.grade = self.grade.min(MAX_GRADE);
+        self.cap_amounts();
         self.hunting_streak = self.hunting_streak.min(self.hunting_limit());
-        for count in self.participation.values_mut() {
-            *count = (*count).min(MAX_BATTLES);
-        }
-        for count in self.kills.values_mut() {
-            *count = (*count).min(MAX_KILLS);
-        }
-        for count in self.deaths.values_mut().chain(self.items.values_mut()) {
-            *count = (*count).min(MAX_DEATHS_AND_ITEMS);
-        }
     }
 
     /// Apply one actor's ledger to its persistent character. An unused counter stays absent.
@@ -179,16 +158,7 @@ impl BattleStatistics {
 
     pub(super) fn validate(&self) -> Result<()> {
         ensure!(
-            self.total <= MAX_BATTLES
-                && self.hard_victories <= MAX_BATTLES
-                && self.escaped <= MAX_ESCAPES
-                && self.combat_ticks <= MAX_COMBAT_TICKS
-                && self.grade <= MAX_GRADE
-                && self.hunting_streak <= self.hunting_limit()
-                && self.participation.values().all(|&n| n <= MAX_BATTLES)
-                && self.kills.values().all(|&n| n <= MAX_KILLS)
-                && self.deaths.values().all(|&n| n <= MAX_DEATHS_AND_ITEMS)
-                && self.items.values().all(|&n| n <= MAX_DEATHS_AND_ITEMS),
+            self.amounts_valid() && self.hunting_streak <= self.hunting_limit(),
             "invalid saved battle statistics"
         );
         Ok(())
@@ -303,11 +273,7 @@ impl Party {
                 .entry(member.character.clone())
                 .or_default();
             *count = count.saturating_add(1).min(MAX_BATTLES);
-            if let Some(d) = &mut member.doll_progress {
-                d.balance = balance;
-            } else {
-                member.technique_balance = balance;
-            }
+            *member.active_balance_mut() = balance;
         }
         self.cooking.full = false;
         Ok(())

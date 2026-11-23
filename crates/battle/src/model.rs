@@ -11,26 +11,46 @@ use resonance_content::animation::pose;
 use resonance_content::battle_action::valid_animation_rate;
 mod secondary;
 mod weapon;
-use crate::{Actor, ActorId, MeleeAnchor, ResourceId};
+use crate::{
+    Activity, Actor, ActorAvailability, ActorId, MeleeAnchor, ResourceId,
+    action::{finite, nonnegative},
+};
 use anyhow::{Context, Result, ensure};
-use resonance_content::animation::{Matrix, Motion, Skeleton, Track};
+use resonance_content::animation::{Matrix, Motion, Skeleton};
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::Arc,
 };
+use weapon::Tracks;
 pub use weapon::{
     WeaponAttachment, WeaponDefinition, WeaponFrame, WeaponLayerDefinition, WeaponPlayback,
     WeaponSlot, WeaponTextureAnimation, WeaponTextureFrame,
 };
 
+#[derive(Clone, Copy, Debug)]
+struct DrawMovement {
+    /// Draw root and secondary-motion origin, in that order.
+    origins: [[f32; 3]; 2],
+    end: [f32; 3],
+}
+
+fn bone_center(world: Matrix, bone: Matrix) -> [f32; 3] {
+    let [x, y, z, _] = bone[3];
+    resonance_content::animation::transform_point(world, [x, y, z])
+}
+
 impl Models {
+    fn get(&self, actor: ActorId) -> Option<&Model> {
+        self.models.get(actor.index())?.as_ref()
+    }
+
+    fn get_mut(&mut self, actor: ActorId) -> Option<&mut Model> {
+        self.models.get_mut(actor.index())?.as_mut()
+    }
+
     pub(crate) fn motion_duration(&self, actor: ActorId, clip: u16) -> Option<f32> {
-        let model = self.models.get(actor.index())?.as_ref()?;
-        model
-            .definition
-            .motion(model.resolve_clip(clip)?)
-            .ok()
-            .map(|motion| motion.duration_frames)
+        let model = self.get(actor)?;
+        model.duration(model.definition.binding(clip)).ok()
     }
 
     pub(crate) fn release_hosted_body(
@@ -39,9 +59,7 @@ impl Models {
         hurt: [Option<MotionBinding>; 2],
     ) -> Result<()> {
         let model = self
-            .models
-            .get_mut(actor.index())
-            .and_then(Option::as_mut)
+            .get_mut(actor)
             .context("released participant has no model")?;
         for binding in hurt.into_iter().flatten() {
             model.duration(binding)?;
@@ -64,16 +82,15 @@ impl Models {
         for (slot, actor) in self.models.iter_mut().zip(actors) {
             if let Some(model) = slot {
                 let shake = actor.reaction.hit_shake_offset();
-                let with_shake =
-                    |position: [f32; 3]| std::array::from_fn(|axis| position[axis] + shake[axis]);
-                let (start, contact_mark) = match model.next_draw_origin.take() {
-                    Some((mark, true)) => (actor.position, Some(with_shake(mark))),
-                    Some((mark, false)) => (mark, None),
-                    None => (actor.position, None),
+                let origins = match model.next_draw_origin.take() {
+                    Some((mark, true)) => [actor.position, mark],
+                    Some((mark, false)) => [mark; 2],
+                    None => [actor.position; 2],
                 };
-                model.secondary_origin = contact_mark;
-                let origin = with_shake(start);
-                model.draw_movement = Some((origin, actor.position));
+                model.draw_movement = Some(DrawMovement {
+                    origins: origins.map(|root| std::array::from_fn(|i| root[i] + shake[i])),
+                    end: actor.position,
+                });
                 for weapon in &mut model.weapons {
                     weapon.normal_draw_hidden = actor
                         .hidden_normal_weapons
@@ -85,15 +102,15 @@ impl Models {
 
     /// Offset from the simulation root to the displayed root, unless the actor relocated.
     pub(crate) fn draw_root_offset(&self, id: ActorId, position: [f32; 3]) -> Option<[f32; 3]> {
-        let (origin, end) = self.models.get(id.index())?.as_ref()?.draw_movement?;
-        (end == position).then(|| std::array::from_fn(|axis| origin[axis] - end[axis]))
+        let draw = self.get(id)?.draw_movement?;
+        (draw.end == position).then(|| std::array::from_fn(|i| draw.origins[0][i] - draw.end[i]))
     }
 
     /// Remember the completed simulation position so scene relocations apply immediately.
     pub(crate) fn finish_draw_movement(&mut self, actors: &[Actor]) {
         for (slot, actor) in self.models.iter_mut().zip(actors) {
-            if let Some((_, end)) = slot.as_mut().and_then(|model| model.draw_movement.as_mut()) {
-                *end = actor.position;
+            if let Some(draw) = slot.as_mut().and_then(|model| model.draw_movement.as_mut()) {
+                draw.end = actor.position;
             }
         }
     }
@@ -103,7 +120,6 @@ impl Models {
         self.draw_update = None;
         for model in self.models.iter_mut().flatten() {
             model.draw_movement = None;
-            model.secondary_origin = None;
             model.next_draw_origin = None;
         }
     }
@@ -121,9 +137,9 @@ impl Models {
         actor: ActorId,
         placement: Matrix,
     ) -> Option<Vec<([f32; 3], f32)>> {
-        let model = self.models.get(actor.index())?.as_ref()?;
+        let model = self.get(actor)?;
         (!model.definition.body_spheres.is_empty())
-            .then(|| model.body_points_at(placement).collect())
+            .then(|| model.body_points_at(placement, false).collect())
     }
 
     pub(crate) fn body_gap(
@@ -133,24 +149,7 @@ impl Models {
         second_id: ActorId,
         second: &Actor,
     ) -> Option<f32> {
-        let first_model = self.models.get(first_id.index())?.as_ref()?;
-        let second_model = self.models.get(second_id.index())?.as_ref()?;
-        if first_model.definition.body_spheres.is_empty()
-            || second_model.definition.body_spheres.is_empty()
-        {
-            return None;
-        }
-        let mut gap = f32::INFINITY;
-        for (first_center, first_radius) in first_model.body_points(first) {
-            for (second_center, second_radius) in second_model.body_points(second) {
-                gap = gap.min(
-                    (first_center[0] - second_center[0]).hypot(first_center[2] - second_center[2])
-                        - first_radius
-                        - second_radius,
-                );
-            }
-        }
-        Some(if gap < 0. { 0.01 } else { gap })
+        self.gap((first_id, first), (second_id, second), false)
     }
 
     fn approach_gap(
@@ -160,26 +159,30 @@ impl Models {
         second_id: ActorId,
         second: &Actor,
     ) -> Option<f32> {
-        if !self.approach_geometry_active {
-            return self.body_gap(first_id, first, second_id, second);
-        }
-        let first_model = self.models.get(first_id.index())?.as_ref()?;
-        let second_model = self.models.get(second_id.index())?.as_ref()?;
-        if first_model.definition.body_spheres.is_empty()
-            || second_model.definition.body_spheres.is_empty()
-        {
-            return None;
-        }
+        self.gap(
+            (first_id, first),
+            (second_id, second),
+            self.approach_geometry_active,
+        )
+    }
+
+    fn gap(
+        &self,
+        first: (ActorId, &Actor),
+        second: (ActorId, &Actor),
+        projected: bool,
+    ) -> Option<f32> {
+        let points = |(id, actor)| {
+            let model = self.get(id)?;
+            let placement = model.world_override.unwrap_or_else(|| world(actor));
+            (!model.definition.body_spheres.is_empty())
+                .then(|| model.body_points_at(placement, projected))
+        };
+        let (first, second) = (points(first)?, points(second)?);
         let mut gap = f32::INFINITY;
-        for (&a, sphere) in self.approach_centers[first_id.index()]
-            .iter()
-            .zip(&first_model.definition.body_spheres)
-        {
-            for (&b, other) in self.approach_centers[second_id.index()]
-                .iter()
-                .zip(&second_model.definition.body_spheres)
-            {
-                gap = gap.min((a[0] - b[0]).hypot(a[2] - b[2]) - sphere.radius - other.radius);
+        for (a, radius) in first {
+            for (b, other) in second.clone() {
+                gap = gap.min((a[0] - b[0]).hypot(a[2] - b[2]) - radius - other);
             }
         }
         Some(if gap < 0. { 0.01 } else { gap })
@@ -187,10 +190,7 @@ impl Models {
 
     /// Prepared artwork can be shared by a scene event without borrowing combat playback.
     pub fn definition(&self, actor: ActorId) -> Option<&Arc<ModelDefinition>> {
-        self.models
-            .get(actor.index())?
-            .as_ref()
-            .map(|model| &model.definition)
+        Some(&self.get(actor)?.definition)
     }
 
     pub(crate) fn reception_points(
@@ -199,17 +199,14 @@ impl Models {
         actor: &Actor,
         placement: Option<Matrix>,
     ) -> Option<impl Iterator<Item = crate::geometry::HurtPoint> + '_> {
-        let model = self.models.get(id.index())?.as_ref()?;
+        let model = self.get(id)?;
         let spheres = model.definition.reception_spheres.as_ref()?;
         let world = placement.unwrap_or_else(|| world(actor));
         let scale = actor.body.scale;
         Some(spheres.iter().map(move |sphere| {
             let bone = model.shown.bones[usize::from(sphere.bone)];
             crate::geometry::HurtPoint {
-                center: resonance_content::animation::transform_point(
-                    world,
-                    [bone[3][0], bone[3][1], bone[3][2]],
-                ),
+                center: bone_center(world, bone),
                 radius: sphere.radius / scale,
             }
         }))
@@ -221,46 +218,30 @@ impl Models {
         slot: WeaponSlot,
         placement: Option<Matrix>,
     ) -> Option<[f32; 3]> {
-        let model = self.models.get(actor.index())?.as_ref()?;
-        let attachment = model
-            .weapons
-            .iter()
-            .find(|weapon| weapon.slot() == Some(slot))
-            .map(|weapon| weapon.definition.attachment)
-            .or_else(|| {
-                model
-                    .definition
-                    .weapon_fallbacks
-                    .get(&slot.0)
-                    .copied()
-                    .map(Some)
-            })?;
-        let local = attachment.map_or([0.; 3], |bone| {
-            let [x, y, z, _] = model.shown.bones[usize::from(bone)][3];
-            [x, y, z]
-        });
-        Some(resonance_content::animation::transform_point(
-            placement.unwrap_or(model.shown.world),
-            local,
-        ))
+        let model = self.get(actor)?;
+        let attachment = match model.weapon(Some(slot)) {
+            Some(weapon) => weapon.definition.attachment,
+            None => Some(*model.definition.weapon_fallbacks.get(&slot.0)?),
+        };
+        let world = placement.unwrap_or(model.shown.world);
+        Some(match attachment {
+            Some(bone) => bone_center(world, model.shown.bones[usize::from(bone)]),
+            None => resonance_content::animation::transform_point(world, [0.; 3]),
+        })
     }
 
-    pub(crate) fn anchor(&self, actor: ActorId, anchor: crate::MeleeAnchor) -> Result<[f32; 3]> {
+    pub(crate) fn anchor(&self, actor: ActorId, anchor: MeleeAnchor) -> Result<[f32; 3]> {
         self.anchor_at(actor, anchor, None)
     }
 
     /// Draw at this update's start position with the current pose, scale and heading.
     /// Contacts and projectiles continue to use their simulation placements.
     pub(crate) fn draw_anchor(&self, actor: ActorId, anchor: MeleeAnchor) -> Result<[f32; 3]> {
-        let model = self
-            .models
-            .get(actor.index())
-            .and_then(Option::as_ref)
-            .context("missing effect model")?;
+        let model = self.get(actor).context("missing effect model")?;
         let mut world = model.shown.world;
         if model.world_override.is_none() {
-            if let Some((origin, _)) = model.draw_movement {
-                world[3][..3].copy_from_slice(&origin);
+            if let Some(draw) = model.draw_movement {
+                world[3][..3].copy_from_slice(&draw.origins[0]);
             }
             world[3][1] += model.shown.floor_lift(world);
         }
@@ -272,7 +253,7 @@ impl Models {
         actor: ActorId,
         anchor: MeleeAnchor,
     ) -> Option<&[MeleeAnchor]> {
-        let model = self.models.get(actor.index())?.as_ref()?;
+        let model = self.get(actor)?;
         model
             .replacement_markers
             .as_ref()?
@@ -283,14 +264,10 @@ impl Models {
     pub(crate) fn anchor_at(
         &self,
         actor: ActorId,
-        anchor: crate::MeleeAnchor,
+        anchor: MeleeAnchor,
         body_placement: Option<Matrix>,
     ) -> Result<[f32; 3]> {
-        let model = self
-            .models
-            .get(actor.index())
-            .and_then(Option::as_ref)
-            .context("missing melee model")?;
+        let model = self.get(actor).context("missing melee model")?;
         let (world, bones, bone) = if anchor.resource == model.definition.resource {
             (
                 body_placement.unwrap_or(model.shown.world),
@@ -325,11 +302,7 @@ impl Models {
                     .iter()
                     .find(|weapon| weapon.primary_resource() == anchor.resource)
                     .context("missing melee weapon")?;
-                let Some(weapon) = model
-                    .weapons
-                    .iter()
-                    .find(|weapon| weapon.slot() == original.slot)
-                else {
+                let Some(weapon) = model.weapon(original.slot) else {
                     return original
                         .slot
                         .and_then(|slot| self.weapon_hand(actor, slot, body_placement))
@@ -367,18 +340,7 @@ impl Models {
     /// This can differ from ModelFrame's retained drawing pose. Missing models
     /// have no observation; reading never binds an idle or consumes randomness.
     pub fn main_motion_observation(&self, actor: ActorId) -> Option<MainMotionObservation> {
-        let model = self.models.get(actor.index())?.as_ref()?;
-        let clock = &model.animation.clock;
-        Some(MainMotionObservation {
-            clip: model.clip,
-            frame: clock.frame,
-            end: clock.end,
-            loop_start: clock.loop_start,
-            rate: clock.rate,
-            repeat: clock.repeat,
-            stopped: clock.stopped,
-            finished: clock.finished,
-        })
+        self.get(actor).map(MainMotionObservation::observe)
     }
 
     /// Read active subtree tracks without advancing or sampling them.
@@ -387,9 +349,7 @@ impl Models {
         &self,
         actor: ActorId,
     ) -> impl Iterator<Item = (u16, u16, f32)> + '_ {
-        self.models
-            .get(actor.index())
-            .and_then(Option::as_ref)
+        self.get(actor)
             .into_iter()
             .flat_map(|model| model.parts.iter())
             .map(|part| (part.bones[0], part.clip, part.animation.clock.frame))
@@ -397,55 +357,49 @@ impl Models {
 
     #[cfg(test)]
     pub(crate) fn motion_blending(&self, actor: ActorId) -> bool {
-        self.models
-            .get(actor.index())
-            .and_then(Option::as_ref)
+        self.get(actor)
             .is_some_and(|model| model.animation.clock.blending())
     }
 
     /// Locomotion clocks use readiness after this update's pose visit.
     pub(crate) fn motion_ready_this_update(&self, actor: ActorId) -> bool {
-        self.models
-            .get(actor.index())
-            .and_then(Option::as_ref)
-            .is_none_or(|model| {
-                let clock = &model.animation.clock;
-                clock.blend_age.saturating_add(1) >= clock.blend
-            })
+        self.get(actor).is_none_or(|model| {
+            let clock = &model.animation.clock;
+            clock.blend_age.saturating_add(1) >= clock.blend
+        })
     }
 
     pub(crate) fn down_pose_ready(&self, actor: ActorId) -> bool {
-        self.models
-            .get(actor.index())
-            .and_then(Option::as_ref)
-            .is_none_or(|model| {
-                model.definition.reactions.down == Some(model.clip)
-                    && !model.animation.clock.blending()
-            })
+        self.get(actor).is_none_or(|model| {
+            model.definition.reactions.down == Some(model.clip) && !model.animation.clock.blending()
+        })
     }
 
     pub(crate) fn waiting_for_idle_pose(&self, actor: ActorId) -> bool {
-        self.models
-            .get(actor.index())
-            .and_then(Option::as_ref)
-            .is_some_and(|model| {
-                model.definition.idle_motions[0]
-                    .is_some_and(|idle| idle != model.clip && !model.motion_disabled(idle))
-            })
+        self.get(actor).is_some_and(|model| {
+            model.definition.idle_motions[0]
+                .is_some_and(|idle| idle != model.clip && !model.motion_disabled(idle))
+        })
     }
 }
 
-/// A read-only copy of the live selected main track, separate from ModelFrame.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct MainMotionObservation {
-    pub clip: u16,
-    pub frame: f32,
-    pub end: f32,
-    pub loop_start: f32,
-    pub rate: f32,
-    pub repeat: bool,
-    pub stopped: bool,
-    pub finished: bool,
+state_record! {
+    /// A read-only copy of the live selected main track, separate from ModelFrame.
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    pub struct MainMotionObservation {
+        fn observe(model: &Model) -> Self {
+            let clock = &model.animation.clock;
+        }
+
+        pub clip: u16 = model.clip,
+        pub frame: f32 = clock.frame,
+        pub end: f32 = clock.end,
+        pub loop_start: f32 = clock.loop_start,
+        pub rate: f32 = clock.rate,
+        pub repeat: bool = clock.repeat,
+        pub stopped: bool = clock.stopped,
+        pub finished: bool = clock.finished,
+    }
 }
 
 /// A body's authored gain and the motion slots that select its chain.
@@ -510,44 +464,56 @@ pub struct BodySphere {
     pub radius: f32,
 }
 
-/// Common actor poses resolved by scene playback.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct ReactionMotions {
-    /// Start a replacement full-body blend from the currently sampled pose.
-    pub blend_from_current_pose: bool,
-    pub walk: Option<u16>,
-    pub run: Option<u16>,
-    pub jump: Option<u16>,
-    pub backstep: Option<u16>,
-    pub taunt: Option<u16>,
-    pub returning: Option<u16>,
-    pub stopping: Option<u16>,
-    pub chant: Option<u16>,
-    pub chant_once: bool,
-    pub chant_rate: f32,
-    pub chant_loop_start: f32,
-    pub cast: Option<u16>,
-    pub cast_recovery: Option<u16>,
-    pub hurt: [Option<u16>; 2],
-    pub guard: [Option<u16>; 2],
-    pub stunned: Option<u16>,
-    pub rising: Option<u16>,
-    /// Simulation updates held while blending into a rising hit reaction.
-    pub rising_blend: u8,
-    pub falling: Option<u16>,
-    /// Simulation updates held while blending into a falling hit reaction.
-    pub falling_blend: u8,
-    pub stagger_down: Option<u16>,
-    pub stagger_get_up: Option<u16>,
-    pub down: Option<u16>,
-    pub get_up: Option<u16>,
-    pub defeated: Option<u16>,
-    pub breakfall: Option<u16>,
-    pub airborne: Option<u16>,
-    pub landing: Option<u16>,
+// All optional reaction slots participate in binding validation, including
+// the alternate hit and guard slots.
+macro_rules! reaction_slots {
+    ($($slot:ident),* $(,)?) => {
+        /// Common actor poses resolved by scene playback.
+        #[derive(Debug, Clone, Copy, Default)]
+        pub struct ReactionMotions {
+            /// Start a replacement full-body blend from the currently sampled pose.
+            pub blend_from_current_pose: bool,
+            $(pub $slot: Option<u16>,)*
+            pub hurt: [Option<u16>; 2],
+            pub guard: [Option<u16>; 2],
+            pub chant_once: bool,
+            pub chant_rate: f32,
+            pub chant_loop_start: f32,
+            /// Simulation updates held while blending into a rising hit reaction.
+            pub rising_blend: u8,
+            /// Simulation updates held while blending into a falling hit reaction.
+            pub falling_blend: u8,
+        }
+        impl ReactionMotions {
+            fn slots(self) -> impl Iterator<Item = Option<u16>> {
+                [$(self.$slot,)*].into_iter().chain(self.hurt).chain(self.guard)
+            }
+        }
+    }
+}
+
+reaction_slots! {
+    walk, run, jump, backstep, taunt, returning, stopping,
+    chant, cast, cast_recovery, stunned, rising, falling,
+    stagger_down, stagger_get_up, down, get_up, defeated, breakfall, airborne, landing,
 }
 
 impl ModelDefinition {
+    fn binding(&self, clip: u16) -> MotionBinding {
+        MotionBinding {
+            model: self.resource,
+            clip,
+        }
+    }
+
+    pub(crate) fn body_anchor(&self, bone: u16) -> MeleeAnchor {
+        MeleeAnchor {
+            group: None,
+            resource: self.resource,
+            bone,
+        }
+    }
+
     pub fn prepare_pose_attractions(
         source: &resonance_content::secondary_motion::Definition,
     ) -> Vec<PoseAttraction> {
@@ -603,10 +569,7 @@ impl ModelDefinition {
             Clock::new(play, end, pose.blend)?;
         }
         Ok(crate::AttackPose {
-            motion: MotionBinding {
-                model: self.resource,
-                clip: pose.clip,
-            },
+            motion: self.binding(pose.clip),
             start: pose.start,
             end: pose.end,
             repeat: pose.repeat,
@@ -626,7 +589,7 @@ impl ModelDefinition {
     pub fn contact_anchors(
         &self,
         attachments: &resonance_content::battle_action::ContactAttachments,
-    ) -> Result<Vec<crate::MeleeAnchor>> {
+    ) -> Result<Vec<MeleeAnchor>> {
         self.contact_anchors_with_weapons(attachments, &self.weapons, |group| {
             anyhow::bail!("missing melee attachment group {group}")
         })
@@ -638,7 +601,7 @@ impl ModelDefinition {
         attachments: &resonance_content::battle_action::ContactAttachments,
         weapons: &[Arc<WeaponDefinition>],
         missing_group: impl Fn(u8) -> Result<()>,
-    ) -> Result<Vec<crate::MeleeAnchor>> {
+    ) -> Result<Vec<MeleeAnchor>> {
         use resonance_content::battle_action::ContactAttachments;
         let groups = match attachments {
             ContactAttachments::BodyJoint(name) => {
@@ -648,22 +611,14 @@ impl ModelDefinition {
                     .iter()
                     .position(|bone| &bone.name == name)
                     .with_context(|| format!("missing melee body joint {name}"))?;
-                return Ok(vec![crate::MeleeAnchor {
-                    group: None,
-                    resource: self.resource,
-                    bone: bone.try_into()?,
-                }]);
+                return Ok(vec![self.body_anchor(bone.try_into()?)]);
             }
             ContactAttachments::BodyBone(bone) => {
                 ensure!(
                     usize::from(*bone) < self.skeleton.bones.len(),
                     "missing melee body bone {bone}"
                 );
-                return Ok(vec![crate::MeleeAnchor {
-                    group: None,
-                    resource: self.resource,
-                    bone: *bone,
-                }]);
+                return Ok(vec![self.body_anchor(*bone)]);
             }
             ContactAttachments::Groups(groups) => groups,
             ContactAttachments::BodyCenter {} => {
@@ -683,7 +638,7 @@ impl ModelDefinition {
     }
 
     /// Find the body's and carried weapons' markers for one contact group.
-    pub fn contact_group_anchors(&self, group: u8) -> Vec<crate::MeleeAnchor> {
+    pub fn contact_group_anchors(&self, group: u8) -> Vec<MeleeAnchor> {
         self.contact_groups(self.weapons.iter().map(Arc::as_ref))
             .remove(&group)
             .unwrap_or_default()
@@ -743,15 +698,13 @@ impl ModelDefinition {
                 .chain(self.reception_spheres.iter().flatten())
                 .all(|sphere| {
                     usize::from(sphere.bone) < self.skeleton.bones.len()
-                        && sphere.radius.is_finite()
-                        && sphere.radius >= 0.
+                        && nonnegative(sphere.radius)
                 }),
             "invalid battle body sphere"
         );
         for &(bone, point) in self.sole_points.as_deref().unwrap_or_default() {
             ensure!(
-                usize::from(bone) < self.skeleton.bones.len()
-                    && point.into_iter().all(f32::is_finite),
+                usize::from(bone) < self.skeleton.bones.len() && finite(point),
                 "invalid sole point"
             );
         }
@@ -772,32 +725,7 @@ impl ModelDefinition {
         );
         ensure!(
             self.reactions
-                .hurt
-                .into_iter()
-                .chain(self.reactions.guard)
-                .chain([
-                    self.reactions.walk,
-                    self.reactions.run,
-                    self.reactions.jump,
-                    self.reactions.backstep,
-                    self.reactions.taunt,
-                    self.reactions.stunned,
-                    self.reactions.rising,
-                    self.reactions.falling,
-                    self.reactions.stagger_down,
-                    self.reactions.stagger_get_up,
-                    self.reactions.down,
-                    self.reactions.get_up,
-                    self.reactions.defeated,
-                    self.reactions.returning,
-                    self.reactions.stopping,
-                    self.reactions.chant,
-                    self.reactions.cast,
-                    self.reactions.cast_recovery,
-                    self.reactions.breakfall,
-                    self.reactions.airborne,
-                    self.reactions.landing,
-                ])
+                .slots()
                 .chain(self.idle_motions)
                 .flatten()
                 .all(|clip| self.motions.contains_key(&clip)),
@@ -966,6 +894,15 @@ pub struct Playback {
 }
 
 impl Playback {
+    fn from_pose(clip: u16, pose: Pose) -> Self {
+        Self {
+            clip,
+            frame: pose.frame,
+            rate: pose.rate,
+            repeat: pose.repeat,
+        }
+    }
+
     /// A positive clip of at most two minutes at 30 Hz lets the clock advance
     /// at every supported playback rate.
     pub fn valid_duration(frames: f32) -> bool {
@@ -1028,36 +965,40 @@ pub enum GroundedHost {
     Lift { host: ActorId, source: ActorId },
 }
 
-#[derive(Debug, Clone, PartialEq)]
-pub struct ModelFrame {
-    pub actor: ActorId,
-    pub visible: bool,
-    /// Defeat fades stop writing depth; authored body opacity does not.
-    pub depth_write: bool,
-    pub tint: [u8; 4],
-    pub material: ModelMaterial,
-    /// Expression atlas frame indices for prepared profile channels.
-    pub texture_layers: [u8; 4],
-    /// Elapsed body presentation updates, independent of the current skeletal clip.
-    pub texture_tick: u64,
-    /// Model light position; None uses the prepared stage light.
-    pub light: Option<[f32; 3]>,
-    pub shadow: Option<ActorShadowFrame>,
-    pub resource: ResourceId,
-    pub clip: u16,
-    pub frame: f32,
-    pub blend_weight: f32,
-    pub root_translation: [f32; 3],
-    pub world: Matrix,
-    /// Placement sampled by following particles before the completed body is drawn.
-    pub particle_world: Matrix,
-    pub bones: Arc<resonance_content::animation::pose::Palette>,
-    /// Prepared points shared with the renderer for interpolated poses.
-    pub sole_points: Option<Arc<[SolePoint]>>,
-    /// Vertical correction to remove before interpolating the draw position.
-    pub sole_lift: f32,
-    /// A carried actor follows the grounded host until release.
-    pub grounded_host: Option<GroundedHost>,
+state_record! {
+    #[derive(Debug, Clone, PartialEq)]
+    pub struct ModelFrame {
+        fn initial(actor: ActorId, definition: &ModelDefinition, placement: Matrix) -> Self {}
+
+        pub actor: ActorId = actor,
+        pub visible: bool = true,
+        /// Defeat fades stop writing depth; authored body opacity does not.
+        pub depth_write: bool = true,
+        pub tint: [u8; 4] = definition.tint,
+        pub material: ModelMaterial,
+        /// Expression atlas frame indices for prepared profile channels.
+        pub texture_layers: [u8; 4],
+        /// Elapsed body presentation updates, independent of the current skeletal clip.
+        pub texture_tick: u64,
+        /// Model light position; None uses the prepared stage light.
+        pub light: Option<[f32; 3]>,
+        pub shadow: Option<ActorShadowFrame>,
+        pub resource: ResourceId = definition.resource,
+        pub clip: u16 = definition.initial.clip,
+        pub frame: f32 = definition.initial.frame,
+        pub blend_weight: f32 = 1.,
+        pub root_translation: [f32; 3],
+        pub world: Matrix = placement,
+        /// Placement sampled by following particles before the completed body is drawn.
+        pub particle_world: Matrix = placement,
+        pub bones: Arc<resonance_content::animation::pose::Palette>,
+        /// Prepared points shared with the renderer for interpolated poses.
+        pub sole_points: Option<Arc<[SolePoint]>> = definition.sole_points.clone(),
+        /// Vertical correction to remove before interpolating the draw position.
+        pub sole_lift: f32,
+        /// A carried actor follows the grounded host until release.
+        pub grounded_host: Option<GroundedHost>,
+    }
 }
 
 impl crate::BattleFrame {
@@ -1127,44 +1068,54 @@ impl ModelFrame {
     }
 }
 
-#[derive(Debug, Clone)]
-struct Clock {
-    frame: f32,
-    end: f32,
-    loop_start: f32,
-    rate: f32,
-    repeat: bool,
-    stopped: bool,
-    finished: bool,
-    blend: u8,
-    blend_age: u8,
-    advance_during_blend: bool,
+state_record! {
+    #[derive(Debug, Clone)]
+    struct Clock {
+        fn new(play: Playback, end: f32, blend: u8) -> Result<Self> {
+            ensure!(
+                Playback::valid_duration(end)
+                    && (0. ..=end).contains(&play.frame)
+                    && valid_animation_rate(play.rate),
+                "invalid battle animation interval or rate"
+            );
+        }
+
+        frame: f32 = play.frame,
+        end: f32 = end,
+        loop_start: f32 = play.frame,
+        rate: f32 = play.rate,
+        repeat: bool = play.repeat,
+        stopped: bool,
+        finished: bool,
+        blend: u8 = blend,
+        blend_age: u8,
+        advance_during_blend: bool,
+    }
 }
 
 impl Clock {
-    fn new(play: Playback, end: f32, blend: u8) -> Result<Self> {
-        ensure!(
-            Playback::valid_duration(end)
-                && (0. ..=end).contains(&play.frame)
-                && valid_animation_rate(play.rate),
-            "invalid battle animation interval or rate"
-        );
-        Ok(Self {
-            frame: play.frame,
-            end,
-            loop_start: play.frame,
-            rate: play.rate,
-            repeat: play.repeat,
-            stopped: false,
-            finished: false,
-            blend,
-            blend_age: 0,
-            advance_during_blend: false,
-        })
+    fn playback(&self, clip: u16) -> Playback {
+        Playback {
+            clip,
+            frame: self.frame,
+            rate: self.rate,
+            repeat: self.repeat,
+        }
     }
 
     fn blending(&self) -> bool {
         self.blend > 1 && self.blend_age < self.blend
+    }
+
+    /// Projection and actual playback must agree on replacements and holds.
+    /// A one-update blend explicitly replaces the current sample. Longer
+    /// blends retain the outgoing sample until their first advancing visit.
+    fn sample_step(&mut self, pending: bool, advance: bool) -> Option<(f32, bool)> {
+        if pending {
+            return (self.blend == 1).then_some((1., false));
+        }
+        let blending = self.blending();
+        advance.then(|| (self.step(), blending))
     }
 
     fn step(&mut self) -> f32 {
@@ -1205,49 +1156,60 @@ enum SampledClips {
     ByChain(Vec<u16>),
 }
 
-/// A model's animation clock and retained local pose, independent of its owner.
-#[derive(Debug, Clone)]
-struct AnimatedPose {
-    clock: Clock,
-    /// Mapped body layers that sample alongside the main pose.
-    linked_body: bool,
-    /// Joints whose simulation uses the rest pose when a clip omits its track.
-    secondary_bones: Arc<[bool]>,
-    /// An omitted body chain track displays its rest target but keeps its last authored blend source.
-    resume_secondary: Vec<bool>,
+/// Blend history belongs to a joint, including across partial pose handoffs.
+#[derive(Debug, Clone, Copy)]
+struct BlendSource {
     /// Last unblended local pose unless the body opts into a new baseline.
-    blend_from: Vec<pose::BonePose>,
-    local: Vec<pose::BonePose>,
-    pending_sample: bool,
-    /// Motion whose curves last supplied these local transforms.
-    sampled_clips: SampledClips,
+    pose: pose::BonePose,
+    /// Simulated joints use the rest pose when a clip omits its track.
+    secondary: bool,
+    /// A missing chain track must keep the last authored blend source.
+    resuming: bool,
+}
+
+state_record! {
+    /// A model's animation clock and retained local pose, independent of its owner.
+    #[derive(Debug, Clone)]
+    struct AnimatedPose {
+        fn new(
+            skeleton: &Skeleton,
+            motion: &Motion,
+            play: Playback,
+            chains: &[resonance_content::secondary_motion::Chain],
+        ) -> Result<Self> {
+            let mut clock = Clock::new(play, motion.duration_frames, 0)?;
+            // Initial phase is not the loop origin (entry randomization supplies it).
+            clock.loop_start = 0.;
+            let local = pose::sample(skeleton, motion, play.frame)?;
+            let mut blend_from: Vec<_> = local
+                .iter()
+                .map(|&pose| BlendSource {
+                    pose,
+                    secondary: false,
+                    resuming: false,
+                })
+                .collect();
+            for joint in chains.iter().flat_map(|chain| &chain.joints) {
+                blend_from[usize::from(joint.node)].secondary = true;
+            }
+        }
+
+        clock: Clock = clock,
+        /// Mapped body layers that sample alongside the main pose.
+        linked_body: bool,
+        blend_from: Vec<BlendSource> = blend_from,
+        local: Vec<pose::BonePose> = local,
+        pending_sample: bool,
+        /// Motion whose curves last supplied these local transforms.
+        sampled_clips: SampledClips = SampledClips::Single(play.clip),
+    }
 }
 
 impl AnimatedPose {
-    fn new(
-        skeleton: &Skeleton,
-        motion: &Motion,
-        play: Playback,
-        chains: &[resonance_content::secondary_motion::Chain],
-    ) -> Result<Self> {
-        let mut clock = Clock::new(play, motion.duration_frames, 0)?;
-        // Initial phase is not the loop origin (entry randomization supplies it).
-        clock.loop_start = 0.;
-        let local = pose::sample(skeleton, motion, play.frame)?;
-        let mut secondary_bones = vec![false; local.len()];
-        for joint in chains.iter().flat_map(|chain| &chain.joints) {
-            secondary_bones[usize::from(joint.node)] = true;
-        }
-        Ok(Self {
-            clock,
-            linked_body: false,
-            secondary_bones: secondary_bones.into(),
-            resume_secondary: vec![false; local.len()],
-            blend_from: local.clone(),
-            local,
-            pending_sample: false,
-            sampled_clips: SampledClips::Single(play.clip),
-        })
+    fn finished_this_update(&self, advance: bool) -> bool {
+        let mut clock = self.clock.clone();
+        clock.sample_step(self.pending_sample, advance);
+        clock.finished
     }
 
     fn start(&mut self, clock: Clock) {
@@ -1259,8 +1221,8 @@ impl AnimatedPose {
         if from_current && clock.blending() {
             // Simulated chains resume from their last authored targets.
             for (bone, from) in self.blend_from.iter_mut().enumerate() {
-                if !self.secondary_bones[bone] {
-                    *from = self.local[bone];
+                if !from.secondary {
+                    from.pose = self.local[bone];
                 }
             }
         }
@@ -1268,8 +1230,8 @@ impl AnimatedPose {
     }
 
     fn uses_pose_target(&self, bone: usize, selected: Option<(&ModelDefinition, u16)>) -> bool {
-        self.secondary_bones[bone]
-            && !self.resume_secondary[bone]
+        self.blend_from[bone].secondary
+            && !self.blend_from[bone].resuming
             && selected.is_some_and(|(definition, slot)| {
                 definition
                     .pose_attractions
@@ -1285,63 +1247,39 @@ impl AnimatedPose {
             })
     }
 
-    fn advance(
-        &mut self,
-        skeleton: &Skeleton,
-        motion: &Motion,
-        selected: Option<(&ModelDefinition, u16)>,
-    ) -> Result<f32> {
-        // Replacements retain the sample already produced by this update.
-        if let Some(weight) = self.sample_pending(skeleton, motion, selected)? {
-            return Ok(weight);
-        }
-        let blending = self.clock.blending();
-        let weight = self.clock.step();
-        self.sample(skeleton, motion, weight, blending, selected)?;
-        Ok(weight)
-    }
-
     fn sample_slot(
         &mut self,
         definition: &ModelDefinition,
         slot: u16,
         advance: bool,
     ) -> Result<Option<f32>> {
-        let skeleton = &definition.skeleton;
-        let motion = definition.motion(slot)?;
-        let retaining = self.pending_sample && self.clock.blend != 1;
-        let selected = Some((definition, slot));
-        let weight = if advance {
-            Some(self.advance(skeleton, motion, selected)?)
-        } else {
-            self.sample_pending(skeleton, motion, selected)?
-        };
-        if !retaining && weight.is_some_and(|weight| weight > 0.) {
-            self.sampled_clips = SampledClips::Single(slot);
-        }
-        Ok(weight)
+        self.visit(
+            &definition.skeleton,
+            definition.motion(slot)?,
+            Some((definition, slot)),
+            advance,
+        )
     }
 
-    fn sample_pending(
+    fn visit(
         &mut self,
         skeleton: &Skeleton,
         motion: &Motion,
         selected: Option<(&ModelDefinition, u16)>,
+        advance: bool,
     ) -> Result<Option<f32>> {
-        if !std::mem::take(&mut self.pending_sample) {
-            return Ok(None);
+        let pending = std::mem::take(&mut self.pending_sample);
+        if let Some((weight, blending)) = self.clock.sample_step(pending, advance) {
+            self.sample(skeleton, motion, weight, blending, selected)?;
+            return Ok(Some(weight));
         }
-        let blending = self.clock.blending();
-        let weight = if blending {
-            f32::from(self.clock.blend_age) / f32::from(self.clock.blend)
-        } else {
-            1.
-        };
-        // A one-update transition explicitly replaces this update's sample.
-        if self.clock.blend == 1 {
-            self.sample(skeleton, motion, 1., false, selected)?;
-        }
-        Ok(Some(weight))
+        Ok(pending.then(|| {
+            if self.clock.blending() {
+                f32::from(self.clock.blend_age) / f32::from(self.clock.blend)
+            } else {
+                1.
+            }
+        }))
     }
 
     fn sample(
@@ -1357,77 +1295,57 @@ impl AnimatedPose {
             self.pending_sample = false;
             return Ok(());
         }
-        // Each bone's track, found once per sample rather than per bone. The
-        // first track for a bone wins, as with `find`.
-        let bones = skeleton.bones.len();
-        let mut tracks: Vec<Option<&Track>> = vec![None; bones];
+        // Index once per sample. As for projection, the first track for each bone
+        // wins, and an alternate effect rig can omit bones of its motion source.
+        let mut tracks = vec![None; skeleton.bones.len()];
         for track in &motion.tracks {
             if let Some(slot) = tracks.get_mut(usize::from(track.bone)) {
                 slot.get_or_insert(track);
             }
         }
-        let mut sampled = Vec::with_capacity(bones);
+        let mut sampled = Vec::with_capacity(tracks.len());
         for (bone, track) in tracks.into_iter().enumerate() {
-            // A returning chain track blends from its last authored sample across omitted clips.
-            let blend_bone = blending && !self.uses_pose_target(bone, selected);
-            let pose =
-                self.sampled_track(skeleton, track, bone, self.clock.frame, weight, blend_bone)?;
-            if (selected.is_some() || self.linked_body)
-                && self.secondary_bones[bone]
-                && track.is_none()
-            {
-                self.resume_secondary[bone] = true;
+            let pose = pose::sample_bone(skeleton.bones[bone].bind, track, self.clock.frame)?;
+            let pose = self.blend_bone(pose, bone, weight, blending, selected);
+            let from = &mut self.blend_from[bone];
+            if (selected.is_some() || self.linked_body) && from.secondary && track.is_none() {
+                // A returning chain track blends from its last authored sample across omitted clips.
+                from.resuming = true;
             } else if !blending {
-                self.blend_from[bone] = pose;
-                self.resume_secondary[bone] = false;
+                from.pose = pose;
+                from.resuming = false;
             }
             sampled.push(pose);
+        }
+        if let Some((_, clip)) = selected.filter(|_| weight > 0.) {
+            self.sampled_clips = SampledClips::Single(clip);
         }
         self.local = sampled;
         self.pending_sample = false;
         Ok(())
     }
 
-    fn sampled_bone(
+    fn blend_bone(
         &self,
-        skeleton: &Skeleton,
-        motion: &Motion,
+        mut sample: pose::BonePose,
         bone: usize,
-        frame: f32,
         weight: f32,
         blending: bool,
-    ) -> Result<pose::BonePose> {
-        let track = motion
-            .tracks
-            .iter()
-            .find(|track| usize::from(track.bone) == bone);
-        self.sampled_track(skeleton, track, bone, frame, weight, blending)
-    }
-
-    fn sampled_track(
-        &self,
-        skeleton: &Skeleton,
-        track: Option<&Track>,
-        bone: usize,
-        frame: f32,
-        weight: f32,
-        blending: bool,
-    ) -> Result<pose::BonePose> {
-        let mut sampled = pose::sample_bone(skeleton.bones[bone].bind, track, frame)?;
-        if track.is_none() && self.secondary_bones[bone] {
+        selected: Option<(&ModelDefinition, u16)>,
+    ) -> pose::BonePose {
+        let from = &self.blend_from[bone];
+        if !sample.has_track() && from.secondary {
             // The solver needs its rest target from the first sampled blend frame.
-            return Ok(sampled);
+            return sample;
         }
-        if blending {
-            sampled = if track.is_some() {
-                sampled.blended(self.blend_from[bone].value().mix(sampled.value(), weight))
-            } else {
-                self.local[bone]
-            };
+        if !blending || self.uses_pose_target(bone, selected) {
+            sample.retain_unwritten(self.local[bone]);
+            sample
+        } else if sample.has_track() {
+            sample.blended(from.pose.value().mix(sample.value(), weight))
         } else {
-            sampled.retain_unwritten(self.local[bone]);
+            self.local[bone]
         }
-        Ok(sampled)
     }
 
     fn projected_bone(
@@ -1438,43 +1356,27 @@ impl AnimatedPose {
         advance: bool,
         selected: Option<(&ModelDefinition, u16)>,
     ) -> Result<pose::BonePose> {
-        if self.pending_sample {
-            return if self.clock.blend == 1 {
-                self.sampled_bone(skeleton, motion, bone, self.clock.frame, 1., false)
-            } else {
-                Ok(self.local[bone])
-            };
-        }
-        if !advance {
-            return Ok(self.local[bone]);
-        }
         let mut clock = self.clock.clone();
-        let blending = clock.blending();
-        let weight = clock.step();
-        if weight == 0. {
+        let Some((weight, blending)) = clock.sample_step(self.pending_sample, advance) else {
             return Ok(self.local[bone]);
-        }
-        self.sampled_bone(
-            skeleton,
-            motion,
-            bone,
-            clock.frame,
-            weight,
-            blending && !self.uses_pose_target(bone, selected),
-        )
+        };
+        let track = motion
+            .tracks
+            .iter()
+            .find(|track| usize::from(track.bone) == bone);
+        let sampled = pose::sample_bone(skeleton.bones[bone].bind, track, clock.frame)?;
+        Ok(self.blend_bone(sampled, bone, weight, blending, selected))
     }
 
-    fn pose(
-        &self,
-        skeleton: &Skeleton,
-        suppress_root: [bool; 3],
-    ) -> Result<(pose::Palette, [f32; 3])> {
-        let mut local = Self::local_values(&self.local);
-        let root = Self::suppress_root(&mut local[0], suppress_root);
-        Ok((
-            pose::Palette::new(skeleton, local)?.with_hidden(pose::hidden_joints(&self.local)),
-            root,
-        ))
+    /// Equipment and effects both render an optional animated rig. Unbound
+    /// layers use the skeleton's bind pose and have no root suppression.
+    fn palette(skeleton: &Skeleton, animation: Option<&Self>) -> Result<pose::Palette> {
+        let Some(animation) = animation else {
+            return pose::Palette::bind(skeleton);
+        };
+        let local = &animation.local;
+        Ok(pose::Palette::new(skeleton, Self::local_values(local))?
+            .with_hidden(pose::hidden_joints(local)))
     }
 
     fn local_values(sampled: &[pose::BonePose]) -> Vec<pose::LocalPose> {
@@ -1504,37 +1406,58 @@ struct PosePart {
     animation: AnimatedPose,
 }
 
-#[derive(Debug, Clone)]
-pub(crate) struct Model {
-    pub definition: Arc<ModelDefinition>,
-    clip: u16,
-    bound_clip: u16,
-    motion_aliases: BTreeMap<u16, Option<u16>>,
-    blink_ticks: u32,
-    animation: AnimatedPose,
-    parts: Vec<PosePart>,
-    bone_scales: Vec<(u16, [f32; 3])>,
-    secondary: Vec<resonance_content::secondary_motion::Simulation>,
-    /// Sampled body pose used by attached artwork.
-    pub shown: ModelFrame,
-    weapons: Vec<weapon::Weapon>,
-    replacement_markers: Option<BTreeMap<MeleeAnchor, Vec<MeleeAnchor>>>,
-    in_results: bool,
-    #[cfg(feature = "test-support")]
-    fixture_defeated_hidden: bool,
-    tint_flash: Option<[u8; 3]>,
-    defeat_alpha: Option<u8>,
-    outgoing_pose_finished: bool,
-    preserve_pose_update: Option<u64>,
-    world_override: Option<Matrix>,
-    draw_movement: Option<([f32; 3], [f32; 3])>,
-    secondary_origin: Option<[f32; 3]>,
-    next_draw_origin: Option<([f32; 3], bool)>,
-    released_hurt: Option<[Option<u16>; 2]>,
-    idle_pose_delay: Option<u8>,
-    /// The last composed body palette and the local values it came from. An
-    /// update presents the same pose in several passes; composition is pure.
-    palette: Option<(usize, Vec<pose::LocalPose>, Arc<pose::Palette>)>,
+state_record! {
+    #[derive(Debug, Clone)]
+    pub(crate) struct Model {
+        fn initial(definition: Arc<ModelDefinition>, actor_id: ActorId, actor: &Actor) -> Result<Self> {
+            actor.body.validate()?;
+            definition.validate_bindings()?;
+            let play = definition.initial;
+            let animation = AnimatedPose::new(
+                &definition.skeleton,
+                &definition.motions[&play.clip],
+                play,
+                &definition.secondary_motion,
+            )?;
+            let shown = ModelFrame::initial(actor_id, &definition, world(actor));
+            let approach_centers = vec![[0.; 3]; definition.body_spheres.len()];
+            let secondary = vec![Default::default(); definition.secondary_motion.len()];
+        }
+
+        pub definition: Arc<ModelDefinition> = definition,
+        clip: u16 = play.clip,
+        bound_clip: u16 = play.clip,
+        motion_aliases: BTreeMap<u16, Option<u16>>,
+        blink_ticks: u32 = (actor_id.index() as u32 * BLINK_STAGGER_TICKS) % BLINK_PERIOD_TICKS,
+        animation: AnimatedPose = animation,
+        parts: Vec<PosePart>,
+        bone_scales: Vec<(u16, [f32; 3])>,
+        secondary: Vec<resonance_content::secondary_motion::Simulation> = secondary,
+        /// Sampled body pose used by attached artwork.
+        pub shown: ModelFrame = shown,
+        approach_centers: Vec<[f32; 3]> = approach_centers,
+        weapons: Vec<weapon::Weapon>,
+        saved_weapons: Option<player::SavedWeapons>,
+        replacement_markers: Option<BTreeMap<MeleeAnchor, Vec<MeleeAnchor>>> = Some(BTreeMap::new()),
+        in_results: bool,
+        #[cfg(feature = "test-support")]
+        fixture_defeated_hidden: bool,
+        tint_flash: Option<[u8; 3]>,
+        defeat_alpha: Option<u8>,
+        hit_stopped: bool,
+        /// Additional haste visits reuse the eligibility of the ordinary pose visit.
+        pose_eligible: bool,
+        outgoing_pose_finished: bool,
+        preserve_pose_update: Option<u64>,
+        world_override: Option<Matrix>,
+        draw_movement: Option<DrawMovement>,
+        next_draw_origin: Option<([f32; 3], bool)>,
+        released_hurt: Option<[Option<u16>; 2]>,
+        idle_pose_delay: Option<u8> = Some(0),
+        /// The last composed body palette and the local values it came from. An
+        /// update presents the same pose in several passes; composition is pure.
+        palette: Option<(usize, Vec<pose::LocalPose>, Arc<pose::Palette>)>,
+    }
 }
 
 /// Prepared clock writes for one immediate actor operation. Geometry and poses
@@ -1611,21 +1534,23 @@ impl Model {
         )
     }
 
-    fn body_points(&self, actor: &Actor) -> impl Iterator<Item = ([f32; 3], f32)> + '_ {
-        self.body_points_at(self.world_override.unwrap_or_else(|| world(actor)))
-    }
-
-    fn body_points_at(&self, world: Matrix) -> impl Iterator<Item = ([f32; 3], f32)> + '_ {
-        self.definition.body_spheres.iter().map(move |sphere| {
-            let bone = self.shown.bones[usize::from(sphere.bone)];
-            (
-                resonance_content::animation::transform_point(
-                    world,
-                    [bone[3][0], bone[3][1], bone[3][2]],
-                ),
-                sphere.radius,
-            )
-        })
+    fn body_points_at(
+        &self,
+        world: Matrix,
+        projected: bool,
+    ) -> impl Iterator<Item = ([f32; 3], f32)> + Clone + '_ {
+        self.definition
+            .body_spheres
+            .iter()
+            .enumerate()
+            .map(move |(i, sphere)| {
+                let center = if projected {
+                    self.approach_centers[i]
+                } else {
+                    bone_center(world, self.shown.bones[usize::from(sphere.bone)])
+                };
+                (center, sphere.radius)
+            })
     }
 
     /// Retain shadow appearance; the renderer supplies the drawn body's footprint.
@@ -1645,71 +1570,10 @@ impl Model {
     }
 
     pub fn new(definition: Arc<ModelDefinition>, actor_id: ActorId, actor: &Actor) -> Result<Self> {
-        actor.body.validate()?;
-        definition.validate_bindings()?;
-        let play = definition.initial;
-        let motion = &definition.motions[&play.clip];
-        let animation = AnimatedPose::new(
-            &definition.skeleton,
-            motion,
-            play,
-            &definition.secondary_motion,
-        )?;
-        let mut model = Self {
-            blink_ticks: (actor_id.index() as u32 * BLINK_STAGGER_TICKS) % BLINK_PERIOD_TICKS,
-            weapons: Vec::new(),
-            replacement_markers: Some(BTreeMap::new()),
-            in_results: false,
-            #[cfg(feature = "test-support")]
-            fixture_defeated_hidden: false,
-            tint_flash: None,
-            defeat_alpha: None,
-            outgoing_pose_finished: false,
-            preserve_pose_update: None,
-            world_override: None,
-            draw_movement: None,
-            secondary_origin: None,
-            next_draw_origin: None,
-            palette: None,
-            released_hurt: None,
-            idle_pose_delay: Some(0),
-            secondary: vec![Default::default(); definition.secondary_motion.len()],
-            shown: ModelFrame {
-                actor: actor_id,
-                visible: true,
-                depth_write: true,
-                tint: definition.tint,
-                material: ModelMaterial::Normal,
-
-                texture_layers: [0; 4],
-                texture_tick: 0,
-                light: None,
-                shadow: None,
-                resource: definition.resource,
-                clip: play.clip,
-                frame: play.frame,
-                blend_weight: 1.,
-                root_translation: [0.; 3],
-                world: world(actor),
-                particle_world: world(actor),
-                bones: Arc::new(pose::Palette::default()),
-                sole_points: definition.sole_points.clone(),
-                sole_lift: 0.,
-                grounded_host: None,
-            },
-            definition,
-            clip: play.clip,
-            bound_clip: play.clip,
-            motion_aliases: BTreeMap::new(),
-            animation,
-            parts: Vec::new(),
-            bone_scales: Vec::new(),
-        };
+        let mut model = Self::initial(definition, actor_id, actor)?;
         model.set_expression(model.definition.idle_expression);
-        model.step(
-            actor,
-            actor.availability != crate::ActorAvailability::Petrified,
-        )?;
+        let advance = actor.availability != ActorAvailability::Petrified;
+        model.step(actor, advance)?;
         // Shadow appearance is available with the first drawn pose.
         model.sample_shadow(actor);
         model.weapons = model
@@ -1719,10 +1583,7 @@ impl Model {
             .map(|definition| {
                 let mut component = weapon::Weapon::new(Arc::clone(definition), &model.shown)?;
                 if definition.is_body() {
-                    component.step(
-                        &model.shown,
-                        actor.availability != crate::ActorAvailability::Petrified,
-                    )?;
+                    component.step(&model.shown, advance)?;
                 }
                 Ok(component)
             })
@@ -1762,7 +1623,7 @@ impl Model {
         repeat: bool,
         blend: u8,
     ) -> Result<PreparedPlay> {
-        let duration = self.duration(binding)?;
+        let (bound_clip, duration) = self.resolve_motion(binding, "empty battle motion")?;
         let playback = Playback {
             clip: self.weapon_motion_slot(binding.clip),
             frame,
@@ -1771,9 +1632,7 @@ impl Model {
         };
         Ok(PreparedPlay {
             clip: binding.clip,
-            bound_clip: self
-                .resolve_clip(binding.clip)
-                .context("empty battle motion")?,
+            bound_clip,
             clock: Clock::new(playback, duration, blend)?,
             weapons: self
                 .weapons
@@ -1790,9 +1649,6 @@ impl Model {
             Self::compose_parts(&self.parts, &mut self.animation.blend_from, |part| {
                 &part.blend_from
             });
-            Self::compose_parts(&self.parts, &mut self.animation.resume_secondary, |part| {
-                &part.resume_secondary
-            });
             self.parts.clear();
         }
         let from_current = self.definition.reactions.blend_from_current_pose;
@@ -1805,6 +1661,9 @@ impl Model {
     }
 
     fn play_part(&mut self, binding: MotionBinding, pose: Pose, bones: Vec<u16>) -> Result<()> {
+        if self.motion_disabled(binding.clip) {
+            return Ok(());
+        }
         ensure!(
             !bones.is_empty()
                 && bones.windows(2).all(|pair| pair[0] < pair[1])
@@ -1813,19 +1672,10 @@ impl Model {
                     .all(|&bone| usize::from(bone) < self.definition.skeleton.bones.len()),
             "invalid partial-pose bone mask"
         );
-        let duration = self.duration(binding)?;
+        let (bound_clip, duration) = self.resolve_motion(binding, "empty partial motion")?;
         let end = pose.end.unwrap_or(duration);
         ensure!(end <= duration, "partial-pose end exceeds motion");
-        let mut clock = Clock::new(
-            Playback {
-                clip: binding.clip,
-                frame: pose.frame,
-                rate: pose.rate,
-                repeat: pose.repeat,
-            },
-            end,
-            pose.blend,
-        )?;
+        let mut clock = Clock::new(Playback::from_pose(binding.clip, pose), end, pose.blend)?;
         clock.loop_start = pose.loop_start.max(pose.frame);
         clock.advance_during_blend = true;
         ensure!(
@@ -1835,19 +1685,11 @@ impl Model {
         let local = self.composed_local();
         let mut blend_from = self.animation.blend_from.clone();
         Self::compose_parts(&self.parts, &mut blend_from, |part| &part.blend_from);
-        let mut resume_secondary = self.animation.resume_secondary.clone();
-        Self::compose_parts(&self.parts, &mut resume_secondary, |part| {
-            &part.resume_secondary
-        });
         let part = PosePart {
             clip: binding.clip,
-            bound_clip: self
-                .resolve_clip(binding.clip)
-                .context("empty partial motion")?,
+            bound_clip,
             bones,
             animation: AnimatedPose {
-                secondary_bones: self.animation.secondary_bones.clone(),
-                resume_secondary,
                 clock,
                 linked_body: false,
                 blend_from,
@@ -1899,9 +1741,9 @@ impl Model {
 
     pub(crate) fn set_bone_scales(&mut self, scales: Vec<(u16, [f32; 3])>) -> Result<()> {
         ensure!(
-            scales.iter().all(|(bone, scale)| {
-                usize::from(*bone) < self.definition.skeleton.bones.len()
-                    && scale.iter().all(|value| value.is_finite() && *value >= 0.)
+            scales.iter().all(|&(bone, scale)| {
+                usize::from(bone) < self.definition.skeleton.bones.len()
+                    && scale.into_iter().all(nonnegative)
             }),
             "invalid persistent bone scale"
         );
@@ -1909,10 +1751,18 @@ impl Model {
         Ok(())
     }
 
-    pub(crate) fn weapon_animation_rate(&mut self, slot: WeaponSlot, rate: f32) -> Result<()> {
+    fn weapon(&self, slot: Option<WeaponSlot>) -> Option<&weapon::Weapon> {
+        self.weapons.iter().find(|weapon| weapon.slot() == slot)
+    }
+
+    fn weapon_mut(&mut self, slot: WeaponSlot) -> Option<&mut weapon::Weapon> {
         self.weapons
             .iter_mut()
             .find(|weapon| weapon.slot() == Some(slot))
+    }
+
+    pub(crate) fn weapon_animation_rate(&mut self, slot: WeaponSlot, rate: f32) -> Result<()> {
+        self.weapon_mut(slot)
             .context("unprepared carried animation slot")?
             .set_animation_rate(rate)
     }
@@ -1924,9 +1774,7 @@ impl Model {
         rate: f32,
         repeat: bool,
     ) -> Result<()> {
-        self.weapons
-            .iter_mut()
-            .find(|weapon| weapon.slot() == Some(slot))
+        self.weapon_mut(slot)
             .context("unprepared carried animation slot")?
             .play_carried_pose(clip, rate, repeat)
     }
@@ -1944,12 +1792,14 @@ impl Model {
     }
 
     fn set_motion_aliases(&mut self, aliases: BTreeMap<u16, Option<u16>>) {
-        if let Some(clip) = aliases.get(&self.clip).copied().unwrap_or(Some(self.clip)) {
-            self.bound_clip = clip;
-        }
-        for part in &mut self.parts {
-            if let Some(clip) = aliases.get(&part.clip).copied().unwrap_or(Some(part.clip)) {
-                part.bound_clip = clip;
+        let body = (self.clip, &mut self.bound_clip);
+        let parts = self
+            .parts
+            .iter_mut()
+            .map(|part| (part.clip, &mut part.bound_clip));
+        for (requested, bound) in std::iter::once(body).chain(parts) {
+            if let Some(clip) = aliases.get(&requested).copied().unwrap_or(Some(requested)) {
+                *bound = clip;
             }
         }
         self.motion_aliases = aliases;
@@ -1963,30 +1813,21 @@ impl Model {
         let Some(clip) = self.hurt_clip(alternate) else {
             return Ok(());
         };
-        self.play(
-            MotionBinding {
-                model: self.definition.resource,
-                clip,
-            },
-            0.,
-            0.5,
-            false,
-            4,
-        )
+        self.play(self.definition.binding(clip), 0., 0.5, false, 4)
     }
 
     pub fn duration(&self, binding: MotionBinding) -> Result<f32> {
+        self.resolve_motion(binding, "empty battle motion")
+            .map(|(_, duration)| duration)
+    }
+
+    fn resolve_motion(&self, binding: MotionBinding, missing: &'static str) -> Result<(u16, f32)> {
         ensure!(
             binding.model == self.definition.resource,
             "motion belongs to another battle model"
         );
-        Ok(self
-            .definition
-            .motion(
-                self.resolve_clip(binding.clip)
-                    .context("empty battle motion")?,
-            )?
-            .duration_frames)
+        let clip = self.resolve_clip(binding.clip).context(missing)?;
+        Ok((clip, self.definition.motion(clip)?.duration_frames))
     }
 
     pub fn is_playing(&self, binding: MotionBinding) -> Result<bool> {
@@ -2056,14 +1897,10 @@ impl Model {
             "weapon replacement uses the same slot"
         );
         let from = self
-            .weapons
-            .iter()
-            .find(|weapon| weapon.slot() == Some(source))
+            .weapon(Some(source))
             .context("unprepared replacement weapon")?;
         let to = self
-            .weapons
-            .iter()
-            .find(|weapon| weapon.slot() == Some(destination))
+            .weapon(Some(destination))
             .context("unprepared replaced weapon slot")?;
         let mut definition = (*from.definition).clone();
         definition.slot = Some(destination);
@@ -2081,11 +1918,7 @@ impl Model {
     }
 
     pub(crate) fn detach_weapon(&mut self, slot: WeaponSlot, world: Option<Matrix>) {
-        if let Some(weapon) = self
-            .weapons
-            .iter_mut()
-            .find(|weapon| weapon.slot() == Some(slot))
-        {
+        if let Some(weapon) = self.weapon_mut(slot) {
             weapon.detach(world);
         }
     }
@@ -2100,9 +1933,7 @@ impl Model {
 
     pub(crate) fn drop_weapon(&mut self, slot: WeaponSlot, world: Matrix) -> Result<()> {
         let weapon = self
-            .weapons
-            .iter_mut()
-            .find(|weapon| weapon.slot() == Some(slot))
+            .weapon_mut(slot)
             .context("unprepared dropped weapon slot")?;
         weapon.detach(Some(world));
         weapon.dropped = true;
@@ -2128,16 +1959,13 @@ impl Model {
             slots.len() == definitions.len(),
             "duplicate weapon instance slot"
         );
-        let body = Playback {
-            clip: self.weapon_motion_slot(self.clip),
-            frame: self.animation.clock.frame,
-            rate: if self.animation.clock.stopped {
-                0.
-            } else {
-                self.animation.clock.rate
-            },
-            repeat: self.animation.clock.repeat,
-        };
+        let mut body = self
+            .animation
+            .clock
+            .playback(self.weapon_motion_slot(self.clip));
+        if self.animation.clock.stopped {
+            body.rate = 0.;
+        }
         let duration = self.definition.motion(self.bound_clip)?.duration_frames;
         definitions
             .iter()
@@ -2204,28 +2032,26 @@ impl Model {
         }
     }
 
-    pub(crate) fn primary_weapons_visible(&mut self, visible: bool) {
-        for weapon in &mut self.weapons {
-            if weapon.slot().is_some_and(WeaponSlot::is_primary) {
-                weapon.visible = visible;
-                let visible = visible && self.shown.visible && weapon.enabled;
-                for frame in weapon.frames_mut() {
-                    frame.visible = visible;
-                }
+    fn update_primary_weapons(&mut self, edit: impl Fn(&mut weapon::Weapon)) {
+        for weapon in self
+            .weapons
+            .iter_mut()
+            .filter(|w| w.slot().is_some_and(WeaponSlot::is_primary))
+        {
+            edit(weapon);
+            let visible = weapon.enabled && weapon.visible && self.shown.visible;
+            for frame in weapon.frames_mut() {
+                frame.visible = visible;
             }
         }
     }
 
+    pub(crate) fn primary_weapons_visible(&mut self, visible: bool) {
+        self.update_primary_weapons(|weapon| weapon.visible = visible);
+    }
+
     pub(crate) fn primary_weapons_enabled(&mut self, enabled: bool) {
-        for weapon in &mut self.weapons {
-            if weapon.slot().is_some_and(WeaponSlot::is_primary) {
-                weapon.enabled = enabled;
-                let visible = enabled && weapon.visible && self.shown.visible;
-                for frame in weapon.frames_mut() {
-                    frame.visible = visible;
-                }
-            }
-        }
+        self.update_primary_weapons(|weapon| weapon.enabled = enabled);
     }
 
     fn body_clocks(&mut self) -> impl Iterator<Item = &mut Clock> {
@@ -2272,16 +2098,7 @@ impl Model {
         // Playback intervals may span more than one cycle of their motion curves.
         let clip = self.clip;
         for clock in self.body_clocks() {
-            Clock::new(
-                Playback {
-                    clip,
-                    frame: clock.frame,
-                    rate: clock.rate,
-                    repeat: clock.repeat,
-                },
-                end,
-                clock.blend,
-            )?;
+            Clock::new(clock.playback(clip), end, clock.blend)?;
         }
         for clock in self.body_clocks() {
             clock.end = end;
@@ -2305,12 +2122,11 @@ impl Model {
         self.definition.idle_motions[usize::from(injured)].or(self.definition.idle_motions[0])
     }
 
-    fn idle_blend(&self, clip: Option<u16>, base: u8) -> u8 {
-        if clip.is_some() && clip != self.definition.idle_motions[0] {
-            base + 4
-        } else {
-            base
-        }
+    fn idle_motion(&mut self, actor: &Actor, base: u8) -> (Option<u16>, u8) {
+        self.set_expression(self.definition.idle_expression);
+        let clip = self.idle_clip(actor);
+        let injured = clip.is_some() && clip != self.definition.idle_motions[0];
+        (clip, if injured { base + 4 } else { base })
     }
 
     /// Select ongoing feedback from completed native state. Discrete hits and actions
@@ -2319,145 +2135,87 @@ impl Model {
     pub(crate) fn settle(
         &mut self,
         actor: &Actor,
-        activity: crate::Activity,
-        advance_outgoing: &mut bool,
+        activity: Activity,
+        outgoing: &mut bool,
     ) -> Result<()> {
-        use crate::Activity;
+        use crate::death::DefeatPose;
+        use Activity::*;
         if matches!(
             actor.availability,
-            crate::ActorAvailability::Absent | crate::ActorAvailability::Petrified
+            ActorAvailability::Absent | ActorAvailability::Petrified
         ) || actor.time_stop != 0
         {
             return Ok(());
         }
-        let grounded = !actor.airborne();
-        let initial_loop = self.definition.initial.repeat
-            && self.animation.clock.repeat
-            && self.clip == self.definition.initial.clip;
-        let reaction = self.definition.reactions;
-        let mut blend = 8;
-        let (clip, repeat) = match activity {
-            Activity::Defeated => {
-                use crate::death::DefeatPose;
-                let fading = self.definition.defeat_appearance == DefeatAppearance::Fade;
-                let clip = match (fading, actor.reaction.defeat_pose) {
-                    (false, DefeatPose::Preserve) => return Ok(()),
-                    (false, DefeatPose::Hit) => {
-                        blend = 4;
-                        self.hurt_clip(false)
-                    }
-                    _ => {
-                        blend = if fading { 4 } else { 12 };
-                        reaction
-                            .defeated
-                            .or(reaction.down)
-                            .or(reaction.stagger_down)
-                    }
-                };
-                (clip, false)
+        let m = self.definition.reactions;
+        let recoil = actor.reaction.recoil.kind;
+        let down = m.down.or(m.stagger_down);
+        let (clip, blend) = match activity {
+            Defeated if self.definition.defeat_appearance == DefeatAppearance::Fade => {
+                (m.defeated.or(down), 4)
             }
-            Activity::Guarding => (
-                reaction.guard[usize::from(!grounded && !actor.movement.flying)],
-                false,
+            Defeated => match actor.reaction.defeat_pose {
+                DefeatPose::Preserve => return Ok(()),
+                DefeatPose::Hit => (self.hurt_clip(false), 4),
+                _ => (m.defeated.or(down), 12),
+            },
+            Guarding => (
+                m.guard[usize::from(actor.airborne() && !actor.movement.flying)],
+                8,
             ),
-            Activity::KnockedDown if grounded && actor.reaction.recoil.kind.contact() => {
-                let kind = actor.reaction.recoil.kind;
-                if kind.contact() && !kind.launching() {
-                    // A grounded knockdown keeps the hit pose through its final sample.
-                    let mut clock = self.animation.clock.clone();
-                    if *advance_outgoing && !self.animation.pending_sample {
-                        clock.step();
-                    }
-                    if !clock.finished {
-                        return Ok(());
-                    }
+            KnockedDown if !actor.airborne() && recoil.contact() => {
+                // A grounded knockdown keeps the hit pose through its final sample.
+                if !recoil.launching() && !self.animation.finished_this_update(*outgoing) {
+                    return Ok(());
                 }
-                blend = if kind == crate::RecoilKind::Down {
+                let blend = if recoil == crate::RecoilKind::Down {
                     12
                 } else {
                     4
                 };
-                (reaction.down.or(reaction.stagger_down), false)
+                (down, blend)
             }
-            Activity::GettingUp => {
-                blend = 4;
-                (
-                    if actor.reaction.recoil.kind.contact() {
-                        reaction.get_up
-                    } else {
-                        reaction.stagger_get_up
-                    },
-                    false,
-                )
-            }
-            Activity::Idle | Activity::Recovering
-                if actor.hit_stop == 0
-                    && !actor.needs_landing()
-                    && match activity {
-                        Activity::Idle => {
-                            actor.movement.locomotion == crate::Locomotion::Idle
-                                && actor.movement.forward == 0.
-                                && ((self.animation.clock.finished && !initial_loop)
-                                    || self.definition.idle_motions.contains(&Some(self.clip))
-                                    || [reaction.walk, reaction.run].contains(&Some(self.clip)))
-                        }
-                        _ => {
-                            actor.side == crate::Side::Party
-                                && reaction.cast != Some(self.clip)
-                                && self.animation.clock.finished
-                                && !self.animation.clock.repeat
-                        }
-                    } =>
-            {
-                self.set_expression(self.definition.idle_expression);
-                let clip = self.idle_clip(actor);
-                blend = self.idle_blend(
-                    clip,
-                    if activity == Activity::Recovering {
-                        16
-                    } else {
-                        8
-                    },
-                );
-                (clip, true)
+            GettingUp if recoil.contact() => (m.get_up, 4),
+            GettingUp => (m.stagger_get_up, 4),
+            Idle | Recovering if actor.hit_stop == 0 && !actor.needs_landing() => {
+                let clock = &self.animation.clock;
+                let initial = self.definition.initial;
+                let initial_loop = initial.repeat && clock.repeat && self.clip == initial.clip;
+                let current = Some(self.clip);
+                let ready = if activity == Idle {
+                    actor.movement.locomotion == crate::Locomotion::Idle
+                        && actor.movement.forward == 0.
+                        && ((clock.finished && !initial_loop)
+                            || self.definition.idle_motions.contains(&current)
+                            || [m.walk, m.run].contains(&current))
+                } else {
+                    actor.side == crate::Side::Party
+                        && m.cast != current
+                        && clock.finished
+                        && !clock.repeat
+                };
+                if !ready {
+                    return Ok(());
+                }
+                self.idle_motion(actor, if activity == Idle { 8 } else { 16 })
             }
             _ => return Ok(()),
         };
-        let clip = clip.filter(|&clip| !self.motion_disabled(clip));
-        if repeat
-            && matches!(activity, Activity::Idle | Activity::Recovering)
-            && clip == Some(self.clip)
-        {
+        let Some(clip) = clip.filter(|&clip| !self.motion_disabled(clip)) else {
+            return Ok(());
+        };
+        let repeat = matches!(activity, Idle | Recovering);
+        if repeat && clip == self.clip {
             self.loop_idle();
-        } else if let Some(clip) = clip
-            && (self.clip != clip || self.animation.clock.repeat != repeat)
-        {
-            self.advance_outgoing(advance_outgoing)?;
-            self.play(
-                MotionBinding {
-                    model: self.definition.resource,
-                    clip,
-                },
-                0.,
-                0.5,
-                repeat,
-                blend,
-            )?;
+        } else if self.clip != clip || self.animation.clock.repeat != repeat {
+            self.advance_outgoing(outgoing)?;
+            self.play(self.definition.binding(clip), 0., 0.5, repeat, blend)?;
         }
         Ok(())
     }
 
     pub fn step(&mut self, actor: &Actor, advance: bool) -> Result<()> {
-        self.step_with_clocks(actor, advance, advance)
-    }
-
-    pub(crate) fn step_with_clocks(
-        &mut self,
-        actor: &Actor,
-        advance: bool,
-        carried_advance: bool,
-    ) -> Result<()> {
-        self.step_with_phases(actor, advance, advance, carried_advance, advance, [0.; 3])
+        self.step_with_phases(actor, advance, advance, advance, advance, [0.; 3])
     }
 
     fn step_with_phases(
@@ -2475,7 +2233,7 @@ impl Model {
         if advance_presentation {
             self.shown.texture_tick += 1;
         }
-        self.sample_pose(advance_pose)?;
+        self.sample_tracks(Tracks::Present(advance_pose))?;
         self.present_body(
             actor,
             Some(secondary_advance),
@@ -2492,45 +2250,46 @@ impl Model {
 
     fn sample_for_geometry(&mut self, actor: &Actor, advance: bool) -> Result<()> {
         // Secondary chains retain their history until final placement is known.
-        self.sample_pose(advance)?;
         // A late request may replace the pose before presentation. Haste
         // also grants extra pose visits without ticking equipment or effects.
-        for weapon in self.weapons.iter_mut().filter(|weapon| weapon.enabled) {
-            weapon.sample_body_pose(advance)?;
-        }
+        self.sample_tracks(Tracks::Geometry(advance))?;
         self.present_body(actor, None, [0.; 3], self.local_targets(false))
-    }
-
-    fn sample_pose(&mut self, advance: bool) -> Result<()> {
-        self.sample_main(advance)?;
-        for part in &mut self.parts {
-            part.animation
-                .sample_slot(&self.definition, part.bound_clip, advance)?;
-        }
-        Ok(())
     }
 
     /// A replacement captures this update's outgoing pose before its start sample.
     /// The caller shares one allowance across requests and respects paused clocks.
     fn advance_outgoing(&mut self, advance: &mut bool) -> Result<()> {
         if std::mem::take(advance) {
-            self.sample_main(true)?;
-            for weapon in &mut self.weapons {
-                weapon.advance_outgoing_owner_pose()?;
-            }
+            self.sample_tracks(Tracks::Outgoing)?;
         }
         self.outgoing_pose_finished |= self.animation.clock.finished;
         Ok(())
     }
 
-    fn sample_main(&mut self, advance: bool) -> Result<()> {
-        let weight = self
-            .animation
-            .sample_slot(&self.definition, self.bound_clip, advance)?;
-        if let Some(weight) = weight {
+    fn sample_tracks(&mut self, tracks: Tracks) -> Result<()> {
+        let advance = match tracks {
+            Tracks::Geometry(advance) | Tracks::Present(advance) => advance,
+            Tracks::Cinematic => false,
+            Tracks::Outgoing | Tracks::Release => true,
+        };
+        if let Some(weight) =
+            self.animation
+                .sample_slot(&self.definition, self.bound_clip, advance)?
+        {
             self.shown.clip = self.clip;
             self.shown.frame = self.animation.clock.frame;
             self.shown.blend_weight = weight;
+        }
+        if matches!(tracks, Tracks::Geometry(_) | Tracks::Present(_)) {
+            for part in &mut self.parts {
+                part.animation
+                    .sample_slot(&self.definition, part.bound_clip, advance)?;
+            }
+        }
+        if !matches!(tracks, Tracks::Present(_)) {
+            for weapon in &mut self.weapons {
+                weapon.visit_tracks(tracks)?;
+            }
         }
         Ok(())
     }
@@ -2728,10 +2487,7 @@ impl ModelSampler {
         );
         if sample.restart {
             model.play(
-                MotionBinding {
-                    model: model.definition.resource,
-                    clip: sample.clip,
-                },
+                model.definition.binding(sample.clip),
                 sample.frame,
                 sample.rate,
                 sample.repeat,
@@ -2748,9 +2504,6 @@ impl ModelSampler {
             motion,
             Some((&model.definition, model.bound_clip)),
         )?;
-        if sample.blend_weight > 0. {
-            model.animation.sampled_clips = SampledClips::Single(model.bound_clip);
-        }
         model.shown.clip = sample.clip;
         model.shown.frame = sample.frame;
         model.shown.blend_weight = sample.blend_weight;

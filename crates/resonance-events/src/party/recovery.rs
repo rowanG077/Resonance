@@ -20,9 +20,7 @@ impl Party {
         self.recover_content(data)?;
         self.bind_rules(data);
         self.recover_dolls(data);
-        self.gald = self.gald.min(MAX_GALD);
-        self.grade_hundredths = self.grade_hundredths.min(MAX_GRADE);
-        self.unison_gauge = self.unison_gauge.min(MAX_UNISON_GAUGE);
+        self.cap_amounts();
         self.game_clears = self.game_clears.min(MAX_GAME_CLEARS);
         self.battles.recover();
 
@@ -49,7 +47,7 @@ impl Party {
         anyhow::ensure!(max_level > 0, "missing experience levels");
         for member in &mut self.members {
             member.level = member.level.clamp(1, max_level);
-            member.experience = member.experience.min(MAX_EXPERIENCE);
+            member.cap_amounts();
             member.overlimit = member.overlimit.min(MAX_OVERLIMIT);
             member.technique_balance = member
                 .technique_balance
@@ -59,9 +57,6 @@ impl Party {
             }
             for mastery in member.cooking.values_mut() {
                 *mastery = (*mastery).min(MAX_COOKING_MASTERY);
-            }
-            for count in member.technique_uses.values_mut() {
-                *count = (*count).min(resonance_content::arte::MAX_USES);
             }
             let [hp, tp] = member.checked_vitals(data)?;
             member.hp = member.hp.min(hp);

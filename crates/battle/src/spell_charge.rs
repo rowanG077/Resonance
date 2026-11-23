@@ -1,4 +1,5 @@
 use crate::{ActionId, ActorId, Battle, Cue, SpellSlot, TechniqueTarget};
+use crate::{ActionKey, CastPhase, CastReleasePose, Control, VoicePriority};
 use anyhow::{Context, Result};
 
 #[derive(Debug, Clone)]
@@ -8,7 +9,7 @@ pub struct SpellChargeDefinition {
 }
 
 impl Battle {
-    pub(crate) fn spell_target(&self, actor: ActorId, action: crate::ActionKey) -> ActorId {
+    pub(crate) fn spell_target(&self, actor: ActorId, action: ActionKey) -> ActorId {
         self.aimed_target(
             actor,
             self.spell_aim(actor, action),
@@ -33,7 +34,7 @@ impl Battle {
         }
     }
 
-    pub(crate) fn spell_aim(&self, actor: ActorId, action: crate::ActionKey) -> TechniqueTarget {
+    pub(crate) fn spell_aim(&self, actor: ActorId, action: ActionKey) -> TechniqueTarget {
         // The arte owns the aim even when its release also heals the caster or party.
         if let Some(arte) = self.prepared.technique(actor, action) {
             return arte.capabilities.target;
@@ -46,7 +47,7 @@ impl Battle {
     pub(crate) fn store_cast_requested(
         &mut self,
         actor: ActorId,
-        action: crate::ActionKey,
+        action: ActionKey,
     ) -> Result<bool> {
         let index = actor.index();
         if self.actors[index].stored_spell.is_some() {
@@ -64,31 +65,26 @@ impl Battle {
             .casting(action)
             .context("stored cast is not prepared")?;
         Ok(match self.actors[index].control {
-            crate::Control::Manual | crate::Control::SemiAuto => {
+            Control::Manual | Control::SemiAuto => {
                 self.cast_inputs[self.actors[index].control_slot.index()].attack
             }
-            crate::Control::Auto => {
+            Control::Auto => {
                 cast.threat.is_some_and(|threat| threat.offensive)
                     && binding.automatic
                     && self.random.next_u16() & 1 != 0
             }
-            crate::Control::Enemy => false,
+            Control::Enemy => false,
         })
     }
 
     pub(crate) fn store_committed_cast(
         &mut self,
         actor: ActorId,
-        action: crate::ActionKey,
+        action: ActionKey,
         cues: &mut Vec<Cue>,
     ) {
         let index = actor.index();
-        cues.push(Cue::Casting {
-            source: None,
-            actor,
-            action,
-            phase: crate::CastPhase::Stored,
-        });
+        cues.push(CastPhase::Stored.cue(actor, action, None));
         self.actors[index].casting_state.previous_spell = Some(action);
         self.actors[index].stored_spell = Some(action);
         let owner = &self.actors[index];
@@ -96,11 +92,8 @@ impl Battle {
             actor,
             position: owner.condition_label_origin(),
         });
-        self.stop_voice(actor, crate::VoicePriority::Action, cues);
-        if self.has_pending_item(actor)
-            || self.cast_command_changed(actor, action)
-            || self.special_guard_threat_pending(actor)
-        {
+        self.stop_voice(actor, VoicePriority::Action, cues);
+        if self.cast_interrupted(actor, action) {
             self.clear_cast_memory(actor);
         }
     }
@@ -128,7 +121,7 @@ impl Battle {
 
     /// Aerial Spell and Spell Revenge skip the chant and admit a new cast here.
     /// Spirit entry needs the primary slot, even for a basic spell.
-    pub(crate) fn secondary_spell_ready(&self, actor: ActorId, action: crate::ActionKey) -> bool {
+    pub(crate) fn secondary_spell_ready(&self, actor: ActorId, action: ActionKey) -> bool {
         !self.spell_active(actor, SpellSlot::Secondary)
             && !self.prepared.is_spirit_summon(action)
             && self
@@ -143,7 +136,7 @@ impl Battle {
     pub(crate) fn dispatch_spell(
         &mut self,
         actor: ActorId,
-        action: crate::ActionKey,
+        action: ActionKey,
         slot: SpellSlot,
         parent: Option<ActionId>,
         cues: &mut Vec<Cue>,
@@ -154,9 +147,9 @@ impl Battle {
             .context("spell release requires a casting action")?;
         let release = casting.release.clone();
         let phase = if release.transition_ticks > 0 {
-            crate::CastPhase::SceneOpening
+            CastPhase::SceneOpening
         } else {
-            crate::CastPhase::Released
+            CastPhase::Released
         };
         let release_pose = casting.release_pose;
         let release_voice = casting.release_voice;
@@ -172,26 +165,16 @@ impl Battle {
                 return Ok(false);
             };
             let volley = self.volleys.get_mut(&id).unwrap();
-            if let (
-                Some(parent),
-                crate::CastReleasePose::Scene {
-                    opening,
-                    release,
-                    release_loop_start,
-                    at,
-                },
-            ) = (parent, release_pose)
+            if let Some(parent) = parent
+                && matches!(release_pose, CastReleasePose::Scene { .. })
             {
                 volley.cast_pose = Some(crate::release::CastPoseTransition {
                     parent,
                     action,
-                    opening: opening.map(|pose| pose.motion),
-                    release,
-                    release_loop_start,
-                    at,
+                    pose: release_pose,
                 });
             }
-            if phase == crate::CastPhase::SceneOpening {
+            if phase == CastPhase::SceneOpening {
                 volley.scene_action = Some(crate::release::SceneAction {
                     key: action,
                     emit_release: volley.cast_pose.is_none(),
@@ -201,22 +184,16 @@ impl Battle {
         if slot == SpellSlot::Secondary {
             self.spend_cast_overlimit(actor, action)?;
         }
-        cues.push(Cue::Casting {
-            source: parent,
-            actor,
-            action,
-            phase,
-        });
+        cues.push(phase.cue(actor, action, parent));
         if let Some(sound) = release_voice {
-            cues.push(Cue::Voice {
-                timing: Default::default(),
+            cues.push(self.voice_request(
                 actor,
-                action: parent,
                 sound,
-                priority: crate::VoicePriority::Action,
-                position: self.actors[actor.index()].audio_position(),
-                centered: false,
-            });
+                VoicePriority::Action,
+                parent,
+                false,
+                Default::default(),
+            ));
         }
         Ok(true)
     }

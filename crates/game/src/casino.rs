@@ -43,6 +43,17 @@ pub(crate) enum Order {
     No,
 }
 
+/// Stake changes transfer chips between the purse and the table. The
+/// script supplies units, while the balance and refunds always use chips.
+fn stake(chips: &mut u32, bet: &mut u32, units: u32, limit: u32, unit: u32) -> Option<bool> {
+    if units > limit || units * unit == *bet {
+        return None;
+    }
+    let previous = std::mem::replace(bet, units * unit);
+    *chips = *chips + previous - *bet;
+    Some(*bet > previous)
+}
+
 impl Casino {
     pub fn blackjack(chips: u32, leader: PartyCharacterId) -> Self {
         Self::new(chips, leader, Game::Blackjack(Blackjack::default()))
@@ -65,17 +76,11 @@ impl Casino {
     /// A script can leave at the betting screen. Once a hand or spin starts,
     /// the native game owns the wager until it has resolved the payout.
     pub(crate) fn settled_chips(&self) -> Option<u32> {
-        use BlackjackPhase::*;
         let refund = match &self.game {
-            Game::Blackjack(table) => match table.phase {
-                Collect => 0,
-                Bet => table.bet,
-                _ => return None,
-            },
-            Game::Slots(machine) => match machine.phase {
-                SlotPhase::Bet => machine.bet,
-                SlotPhase::Spin | SlotPhase::Payout => return None,
-            },
+            Game::Blackjack(table) if table.phase == BlackjackPhase::Collect => 0,
+            Game::Blackjack(table) if table.phase == BlackjackPhase::Bet => table.bet,
+            Game::Slots(machine) if machine.phase == SlotPhase::Bet => machine.bet,
+            _ => return None,
         };
         Some(self.chips + refund)
     }

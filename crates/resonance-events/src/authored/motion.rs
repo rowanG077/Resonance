@@ -3,87 +3,31 @@
 use super::*;
 use symphonia_constants::{ActorProperty, AnimationFlag, AnimationSlot, AnimationSource};
 
-const PROPERTY: Type = field_enum!(
-    "game::actors::Property",
-    ActorProperty,
-    PositionX,
-    PositionY,
-    PositionZ,
-    ScaleX,
-    ScaleY,
-    ScaleZ,
-    TiltX,
-    TiltY,
-    Opacity,
-    ShadowAlpha,
-    Radius,
-);
-const FLAG: Type = field_enum!(
-    "game::actors::Flag",
-    ActorProperty,
-    HideModel,
-    DisableShadow,
-    DisableGrounding,
-    DisableCollision,
-    DisableInteraction,
-    Unlit,
-);
-const GEOMETRY: Type = field_enum!(
-    "game::actors::Geometry",
-    GeometryQuery,
-    Bearing,
-    DistanceXY,
-    HeightDifference,
-    DistanceXYZ,
-);
-const FACING: Type = field_enum!(
-    "game::actors::Facing",
-    MovementFacing,
-    FollowMovement,
-    KeepHeading,
-);
-const CLIP: Type = field_enum!(
-    "game::actors::Clip",
-    AnimationSlot,
-    Idle,
-    Talk,
-    Walk,
-    Run,
-    TurnRight,
-    TurnLeft,
-    Stagger,
-    EventTalk,
-    EventIdle,
-    EventWalk,
-    EventRun,
-);
-// The legacy Heart and Hidden selectors actually draw two light bulbs.
-const EMOTE: Type = field_enum!(
-    "game::actors::Emote",
-    EmoteId,
-    Ellipsis,
-    Distress,
-    ColorBurst,
-    Steam,
-    Blush,
-    Exclamation,
-    Question,
-    Music,
-    Sweat,
-    SweatDrops,
-    Sleep,
-    Hearts,
-    Surprise,
-    Anger,
-);
+field_types! {
+    PROPERTY: actors::Property = ActorProperty {
+        PositionX, PositionY, PositionZ, ScaleX, ScaleY, ScaleZ, TiltX, TiltY, Opacity,
+        ShadowAlpha, Radius,
+    }
+    FLAG: actors::Flag = ActorProperty {
+        HideModel, DisableShadow, DisableGrounding, DisableCollision, DisableInteraction,
+        Unlit,
+    }
+    GEOMETRY: actors::Geometry = GeometryQuery {
+        Bearing, DistanceXY, HeightDifference, DistanceXYZ,
+    }
+    FACING: actors::Facing = MovementFacing { FollowMovement, KeepHeading }
+    CLIP: actors::Clip = AnimationSlot {
+        Idle, Talk, Walk, Run, TurnRight, TurnLeft, Stagger, EventTalk, EventIdle,
+        EventWalk, EventRun,
+    }
+    // The legacy Heart and Hidden selectors actually draw two light bulbs.
+    EMOTE: actors::Emote = EmoteId {
+        Ellipsis, Distress, ColorBurst, Steam, Blush, Exclamation, Question, Music, Sweat,
+        SweatDrops, Sleep, Hearts, Surprise, Anger,
+    }
 
-const PACE: Type = Type::Enum {
-    name: "game::actors::Pace",
-    variants: &[
-        variant("Speed", 0, &[I32]),
-        variant("Duration", 1, &[Type::Ticks]),
-    ],
-};
+    PACE: actors::Pace = enum { Speed(I32) = 0, Duration(Type::Ticks) = 1 }
+}
 
 // The native movement commands use the sign bit to distinguish ticks from speed.
 fn pace(args: &[NativeValue]) -> Result<NativeValue, String> {

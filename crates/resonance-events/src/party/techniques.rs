@@ -51,23 +51,17 @@ impl Member {
     }
 
     pub fn active_unison_arte(&self) -> Option<&ArteKey> {
-        self.doll_progress
+        self.unison_slot()
             .as_ref()
-            .map_or(self.unison_arte.as_ref(), |d| d.unison_arte.as_ref())
             .filter(|id| Some(*id) != self.special_guard())
     }
 
     /// The wearer's choice stays dormant while a doll is equipped.
     pub fn set_unison_arte(&mut self, technique: Option<ArteKey>) -> bool {
-        let slot = match &mut self.doll_progress {
-            Some(doll) => &mut doll.unison_arte,
-            None => &mut self.unison_arte,
-        };
-        if *slot == technique {
-            return false;
-        }
+        let slot = self.unison_slot_mut();
+        let changed = *slot != technique;
         *slot = technique;
-        true
+        changed
     }
 
     pub fn can_assign_unison(&self, id: &ArteKey) -> bool {
@@ -285,7 +279,7 @@ impl Party {
         let caster = self.members[member].character.clone();
         self.members[member].disabled_techniques.remove(id);
         let keep = |owner: &CharacterKey, binding: &resonance_content::input::ArteBinding| {
-            binding.caster.as_ref().unwrap_or(owner) != &caster || &binding.technique != id
+            assignments::binding_target(owner, binding) != (&caster, id)
         };
         for owner in &mut self.members {
             owner.arte_bindings.retain(|b| keep(&owner.character, b));

@@ -62,7 +62,6 @@ pub(crate) fn prepare_host(
     immune_targets: BTreeSet<ActorId>,
     ex_sources: &BTreeMap<ExEffect, &resonance_content::ex_skills::Key>,
     resources: &mut Resources<'_>,
-    actions: &mut ActionDefinitions,
 ) -> Result<UnisonDefinition> {
     let host = &catalogue.host;
     let prelude = &host.prelude;
@@ -123,7 +122,9 @@ pub(crate) fn prepare_host(
         }
         members.push(UnisonMember {
             actor: actor.actor,
-            opener: actions.insert(ActionDefinition::attack(opener, 0)),
+            opener: resources
+                .definitions
+                .insert(ActionDefinition::attack(opener, 0)),
             opener_contact_ticks: settings.contact_ticks,
             windup_motion: model::motion(Some(actor.model), 29)
                 .context("missing Unison windup motion")?,
@@ -148,13 +149,8 @@ pub(crate) fn prepare_host(
             .iter()
             .map(|[a, b]| Ok([arte_id(a)?, arte_id(b)?]))
             .collect::<Result<Vec<_>>>()?;
-        let execution = authored::prepare(
-            combination,
-            &plan.combinations[index],
-            party,
-            resources,
-            actions,
-        )?;
+        let execution =
+            authored::prepare(combination, &plan.combinations[index], party, resources)?;
         let mut prelude_x = [prelude.first_x, prelude.first_x + prelude.spacing];
         if prelude.mirrored_scenes.contains(&combination.scene) {
             prelude_x = prelude_x.map(|x| -x);

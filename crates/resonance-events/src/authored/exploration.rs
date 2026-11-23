@@ -5,27 +5,19 @@ use crate::TreasureReward;
 
 const CHEST: Type = Type::Handle("game::treasure::Chest");
 
-const KIND: Type = field_enum!(
-    "game::treasure::Kind",
-    TreasureKind,
-    Chest,
-    ReinforcedChest,
-    Bag,
-    CustomModel0,
-    CustomModel1,
-);
+field_types! {
+    KIND: treasure::Kind = TreasureKind { Chest, ReinforcedChest, Bag, CustomModel0, CustomModel1 }
+    REWARD: treasure::Reward = enum {
+        Item(ITEM) = RewardTag::Item as i32,
+        Gald(I32) = RewardTag::Gald as i32,
+    }
+}
+
 #[repr(i32)]
 enum RewardTag {
     Item,
     Gald,
 }
-const REWARD: Type = Type::Enum {
-    name: "game::treasure::Reward",
-    variants: &[
-        variant("Item", RewardTag::Item as i32, &[ITEM]),
-        variant("Gald", RewardTag::Gald as i32, &[Type::I32]),
-    ],
-};
 
 fn chest<'a>(host: &'a NativeHost<'_>, handle: i32) -> Result<&'a crate::TreasureChest, String> {
     host.world
@@ -72,7 +64,7 @@ field_api! {
     treasure::mark_opened(CHEST) => |h, a, _| {
         let flag = chest(h, a[0])?.flag.clone();
         flag.open(&mut h.world.party.as_mut().ok_or("party is missing")?.travel);
-        Ok(NativeResult::Continue(None))
+        DONE
     };
     #[scalar]
     actors::animate(ACTOR, Type::F32, Bool) => |h, a, _| {
@@ -87,7 +79,7 @@ field_api! {
             tick,
         );
         clip.rate = f32::from_bits(a[1] as u32);
-        Ok(NativeResult::Continue(None))
+        DONE
     };
     #[scalar]
     actors::animation_finished(ACTOR) -> Bool => |h, a, _| {
@@ -109,7 +101,7 @@ field_api! {
         let frame = clip.sample(tick, 0, clip.duration_ticks as f32);
         clip.seek(frame, tick);
         clip.rate = 0.;
-        Ok(NativeResult::Continue(None))
+        DONE
     };
     #[scalar]
     party::give_gald(I32) -> Bool => |h, a, _| {

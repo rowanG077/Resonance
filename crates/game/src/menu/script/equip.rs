@@ -2,7 +2,7 @@
 use super::*;
 use crate::menu::equipment;
 use resonance_content::{items::Key as ItemKey, menu_data::MenuData};
-use resonance_events::party::EquipmentInventoryFull;
+use resonance_events::party::{EquipmentInventoryFull, Party};
 use symphonia_constants::EquipmentSlot;
 
 mod queries;
@@ -12,7 +12,7 @@ const OPERATION: Type = variants!("game::equip::Operation", Wear(I32) = 0, Remov
 
 // The VM checks the variant and its padding. Resolve the item against this
 // call's catalogue so a stale or empty handle cannot request removal.
-fn operation(data: &MenuData, tag: i32, id: i32) -> Result<Option<&ItemKey>, String> {
+fn operation(data: &MenuData, tag: i32, id: i32) -> Reply<Option<&ItemKey>> {
     match tag {
         0 => items::item_key(data, id).map(Some),
         1 => Ok(None),
@@ -25,121 +25,97 @@ const OPTIMIZATION: Type = variants! {
     Unchanged = 0, Changed = 1, Rejected = 2,
 };
 
-fn wearer(menu: &Menu, position: usize) -> Result<usize, String> {
-    equipment::selected_member(menu.party(), position).script()
+enum Change<'a> {
+    Wear {
+        slot: usize,
+        operation: &'a [i32],
+        commit: bool,
+    },
+    Optimize(bool),
 }
 
 menu_api! {
     equip::apply(position: usize, slot: usize, operation: [OPERATION]) -> Bool => |h| {
         h.require_edit()?;
-        h.apply_equipment(position, slot, operation, true)
+        h.equipment_change(position, Change::Wear { slot, operation, commit: true })
     };
     equip::can_apply(position: usize, slot: usize, operation: [OPERATION]) -> Bool => |h| {
-        h.apply_equipment(position, slot, operation, false)
+        h.equipment_change(position, Change::Wear { slot, operation, commit: false })
     };
     equip::optimize(position: usize, thrust: Bool) -> OPTIMIZATION => |h| {
-        h.require_service(Service::Equip)?;
-        let member = wearer(h.menu, position)?;
-        h.require_equipment_wearer(&h.menu.party().members[member])?;
-        let resources = h.menu.resources.as_ref().unwrap().clone();
-        if thrust
-            && !equipment::offers_thrust(
-                &resources.session,
-                &h.menu.party().members[member],
-            ).script()?
-        {
-            return Err("unavailable equipment optimization".into());
-        }
-        h.stage_service(Service::Equip)?;
-        let result = h.menu.party_mut().optimize_equipment(
-            &resources.session,
-            &resources.data,
-            member,
-            thrust,
-        );
-        match result {
-            Ok(changed) => {
-                h.menu.party_changed |= changed;
-                scalar(changed)
-            }
-            Err(error) => {
-                h.equipment_failure(error)?;
-                scalar(2)
-            }
-        }
+        h.equipment_change(position, Change::Optimize(thrust))
     };
 }
 
 impl Host<'_> {
-    fn require_equipment_wearer(
-        &self,
-        member: &resonance_events::party::Member,
-    ) -> Result<(), String> {
+    // All operations validate the live wearer and consume the same draft
+    // transaction. A trial works on a private copy and never spends it.
+    fn equipment_change(&mut self, position: usize, change: Change<'_>) -> Reply {
+        self.require_service(Service::Equip)?;
+        let resources = self.menu.resources.as_ref().unwrap().clone();
+        let data = &resources.data;
+        let session = &resources.session;
+        if let Change::Wear { slot, .. } = change {
+            equipment::check_slot(session, self.menu.in_battle(), slot).script()?;
+        }
+        let party = self.menu.party();
+        let member = equipment::selected_member(party, position).script()?;
+        let target = &party.members[member];
         if let Some(crate::menu::techniques::Context::Battle { actors, .. }) = self.combat
-            && !actors.iter().any(|(_, key)| key == &member.character)
+            && !actors.iter().any(|(_, key)| key == &target.character)
         {
             return Err("equipment wearer is not in this battle".into());
         }
-        Ok(())
-    }
-
-    fn equipment_failure(&mut self, error: anyhow::Error) -> Result<(), String> {
-        // A full stack refuses the edit without opening a field popup in
-        // battle. Invalid encounter data still fails the transaction.
-        if !self.menu.in_battle() {
-            self.menu.notice = Some(error.to_string());
-        } else if !error.is::<EquipmentInventoryFull>() {
-            return Err(error.to_string());
-        }
-        Ok(())
-    }
-
-    fn apply_equipment(
-        &mut self,
-        position: usize,
-        slot: usize,
-        change: &[i32],
-        commit: bool,
-    ) -> Reply {
-        self.require_service(Service::Equip)?;
-        let resources = self.menu.resources.as_ref().unwrap().clone();
-        equipment::check_slot(&resources.session, self.menu.in_battle(), slot).script()?;
-        let member = wearer(self.menu, position)?;
-        let party = self.menu.party();
-        let target = &party.members[member];
-        self.require_equipment_wearer(target)?;
-        if target.knocked_out() {
-            return scalar(false);
-        }
-        let item = operation(&resources.data, change[0], change[1])?;
-        if item.is_none() && slot == EquipmentSlot::Weapon.index() {
-            return scalar(false);
-        }
-        if item == target.equipped(slot) {
-            // Confirming a spare copy succeeds without changing the party.
-            return scalar(item.is_some_and(|key| party.items.get(key).is_some_and(|n| *n > 0)));
-        }
-        // A trial uses the same inventory limits and doll transfers without
-        // staging a write or spending the encounter's transaction.
-        let mut trial;
-        let party = if commit {
-            self.stage_service(Service::Equip)?;
-            self.menu.party_mut()
-        } else {
-            trial = party.clone();
-            &mut trial
+        let commit = !matches!(change, Change::Wear { commit: false, .. });
+        let rejected = match change {
+            Change::Optimize(_) => 2,
+            Change::Wear { .. } => 0,
         };
-        match party.equip_slot(&resources.session, member, slot, item) {
+        let result = match change {
+            Change::Optimize(thrust) => {
+                let allowed = !thrust || equipment::offers_thrust(session, target).script()?;
+                reject!(!allowed, "unavailable equipment optimization");
+                let menu = self.stage_service(Service::Equip)?;
+                menu.party_mut()
+                    .optimize_equipment(session, data, member, thrust)
+            }
+            Change::Wear {
+                slot,
+                operation: op,
+                ..
+            } => {
+                reject!(target.knocked_out());
+                let item = operation(data, op[0], op[1])?;
+                reject!(item.is_none() && slot == EquipmentSlot::Weapon.index());
+                if item == target.equipped(slot) {
+                    // Confirming a spare copy succeeds without changing the party.
+                    let spare = item.and_then(|k| party.items.get(k));
+                    return scalar(spare.is_some_and(|n| *n > 0));
+                }
+                // Trials use the same inventory limits and doll transfers.
+                let mut trial: Party;
+                let candidate = if commit {
+                    self.stage_service(Service::Equip)?.party_mut()
+                } else {
+                    trial = party.clone();
+                    &mut trial
+                };
+                candidate.equip_slot(session, member, slot, item)
+            }
+        };
+        match result {
             Ok(changed) => {
                 self.menu.party_changed |= commit && changed;
                 scalar(changed)
             }
-            Err(error) if !commit && error.is::<EquipmentInventoryFull>() => scalar(false),
-            Err(error) if !commit => Err(error.to_string()),
-            Err(error) => {
-                self.equipment_failure(error)?;
-                scalar(false)
+            // A full stack refuses the edit without opening a field popup in
+            // battle. Invalid encounter data still fails the transaction.
+            Err(error) if commit && !self.menu.in_battle() => {
+                self.menu.notice = Some(error.to_string());
+                scalar(rejected)
             }
+            Err(error) if error.is::<EquipmentInventoryFull>() => scalar(rejected),
+            Err(error) => Err(error.to_string()),
         }
     }
 }

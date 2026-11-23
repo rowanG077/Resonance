@@ -1,15 +1,21 @@
 //! Scene setup supplies the original script with cooked resource bindings.
 use crate::menu::{Menu, Page, Resources, script::UiState};
 use anyhow::{Context, Result, ensure};
-use resonance_content::field::{
-    FieldAssets, LOCAL_MODEL_RESOURCES, SCENERY_RESOURCE_BASE, SLIDING_SURFACE,
+use resonance_content::{
+    SceneClip, ScenePart,
+    field::{
+        ActorAssets, FieldAssets, LOCAL_MODEL_RESOURCES, SCENERY_RESOURCE_BASE, SLIDING_SURFACE,
+        document as field_doc,
+    },
 };
-use resonance_events::input::{Button, Buttons};
-use resonance_events::menu::Target;
-use resonance_events::party::Party;
 use resonance_events::{
-    ACTOR_CONTACT_HEIGHT, Actor, AnimationClip, EventRuntime, ModelResource, ResourceKind,
-    ResourceLibrary,
+    ACTOR_CONTACT_HEIGHT, Actor, ActorContact, Animation, AnimationClip, EventRuntime, GameWorld,
+    ModelResource, ParticleKind, ResourceKind, ResourceLibrary,
+    camera::{ANCHOR_ACTOR, CameraRig},
+    effect::CharacterLight,
+    input::{Button, Buttons},
+    menu::Target,
+    party::Party,
 };
 use std::{collections::BTreeMap, sync::Arc};
 use symphonia_constants::{EventKind, GlobalId};
@@ -30,11 +36,11 @@ pub(crate) mod service;
 pub mod shop;
 pub(crate) mod skit;
 mod treasure;
+pub use crate::skit::Playback as SkitPlayback;
 pub use checkpoint::FieldCheckpoint;
 pub(crate) use prediction::scene_state;
 pub use prediction::{FieldPrediction, PredictionBuffer};
 pub use prompt::{ActionPrompt, FieldAction};
-pub use skit::Playback as SkitPlayback;
 pub use skit::SkitPrompt;
 
 /// Validated, specialized code owned by a prepared field, without runtime state.
@@ -47,16 +53,13 @@ impl PreparedProgram {
     pub fn new(program: Program) -> Self {
         Self(Arc::new(resonance_events::prepare_field_program(program)))
     }
-    pub fn for_field(
-        program: Program,
-        definition: &resonance_content::field::document::Definition,
-    ) -> Result<Self> {
+    pub fn for_field(program: Program, definition: &field_doc::Definition) -> Result<Self> {
         Self::check_callbacks(&program, definition)?;
         Ok(Self::new(program))
     }
     pub(crate) fn check_callbacks(
         program: &Program,
-        definition: &resonance_content::field::document::Definition,
+        definition: &field_doc::Definition,
     ) -> Result<()> {
         for binding in &definition.interactions {
             for &actor in &binding.actors {
@@ -105,7 +108,7 @@ pub struct FieldEntry {
     pub menu_scripts: Option<Arc<crate::menu::script::Catalog>>,
     pub skits: Option<Arc<resonance_content::skit::SkitCatalog>>,
     pub text: Arc<resonance_content::session::GameText>,
-    pub available_fields: resonance_content::field::document::Catalogue,
+    pub available_fields: field_doc::Catalogue,
     pub position: [f32; 3],
     pub heading: f32,
     pub idle_animation: Option<resonance_content::field::ServiceMotionBinding>,
@@ -180,7 +183,7 @@ pub struct FieldSession {
     pub play_time: crate::clock::PlayTime => copy,
     /// Effect births keep their phase through menus; particle age uses field time.
     pub effect_clock: crate::clock::PresentationClock => copy,
-    pub field: resonance_content::field::document::Key = field => clone,
+    pub field: field_doc::Key = field => clone,
     pub events: EventRuntime = events => fork,
     authored_entry: Option<Arc<crate::authored::PreparedEvent>> => clone,
     pub menu: Option<Menu> => clone,
@@ -189,13 +192,12 @@ pub struct FieldSession {
     pub casino: Option<crate::casino::Casino> => clone,
     menus: service::Menus => fork,
     menu_resources: Option<Arc<Resources>> => clone,
-    pub dialogue: BTreeMap<u8, crate::dialogue::DialoguePlayer> => players,
+    pub dialogue: crate::dialogue::Players => players,
     choices: crate::choice::ChoicePlayer => clone,
     walkmesh: navigation::WalkMesh = walkmesh => clone,
     player_fall: navigation::PlayerFall => clone,
     player_movement: movement::PlayerMovement => clone,
     light_regions: Option<navigation::WalkMesh> => clone,
-    conversation_facing: Option<(i32, f32, f32)> => copy,
     save_points: save_point::SavePoints => clone,
     treasures: treasure::Treasures => clone,
     blocks: blocks::Blocks => clone,
@@ -208,9 +210,32 @@ pub struct FieldSession {
 }
 fn from_events(
     events: EventRuntime,
-    field: resonance_content::field::document::Key,
+    field: field_doc::Key,
     walkmesh: navigation::WalkMesh,
 )
+}
+
+fn player(world: &GameWorld) -> Option<&Actor> {
+    world.actors.get(&world.controlled_actor)
+}
+
+pub(crate) fn transitioning(world: &GameWorld) -> bool {
+    world.field_transition.is_some() || world.world_transition.is_some()
+}
+
+fn scene_active(world: &GameWorld) -> bool {
+    !transitioning(world) && !world.blocked_by_movie()
+}
+
+fn fading(world: &GameWorld) -> bool {
+    world
+        .fade
+        .as_ref()
+        .is_some_and(|fade| world.tick < fade.start_tick.saturating_add(fade.duration))
+}
+
+fn separation_squared(a: [f32; 3], b: [f32; 3]) -> f32 {
+    a.into_iter().zip(b).map(|(x, y)| (x - y).powi(2)).sum()
 }
 
 pub(crate) fn play_sound(audio: &mut Vec<resonance_events::AudioCommand>, id: i16) {
@@ -288,12 +313,7 @@ impl FieldSession {
     pub fn set_diagnostics(&mut self, diagnostics: resonance_content::diagnostics::Diagnostics) {
         self.diagnostics = diagnostics;
     }
-    pub fn dialogue_scene(
-        &self,
-    ) -> (
-        &resonance_events::GameWorld,
-        &BTreeMap<u8, crate::dialogue::DialoguePlayer>,
-    ) {
+    pub fn dialogue_scene(&self) -> (&GameWorld, &crate::dialogue::Players) {
         self.active_skit
             .as_ref()
             .map_or((&self.events.world, &self.dialogue), |s| {
@@ -309,12 +329,7 @@ impl FieldSession {
         (!self.player_has_control() || self.events.world.blocked_by_movie())
             && !self.menu_is_open()
             && !self.events.battle_pending()
-            && !self
-                .dialogue_scene()
-                .0
-                .choices
-                .values()
-                .any(|c| c.operation.is_pending())
+            && crate::choice::pending_slot(self.dialogue_scene().0).is_none()
     }
 
     /// One ordinary simulation update; caller handles area loads between batches.
@@ -365,15 +380,28 @@ impl FieldSession {
         self.action_hints.prompt.filter(|_| !self.menu_is_open())
     }
 
-    /// An active menu keeps ownership of its state until it returns.
-    pub fn set_menu_memory(&mut self, memory: UiState) {
-        if !self.menu_is_open() {
-            self.menus.memory = memory;
-        }
+    service::scene_controls!();
+
+    fn show_menu(&mut self, menu: Menu) {
+        self.menu = Some(menu);
     }
 
-    pub fn menu_memory(&self) -> &UiState {
-        &self.menus.memory
+    fn finish_menu(&mut self) -> Result<Option<Menu>> {
+        if !self.events.prepare_costumes()? || !self.menu.as_ref().unwrap().closed {
+            return Ok(None);
+        }
+        let menu = self.menu.take().unwrap();
+        if self.shop.is_none() {
+            self.events.finish_script_scene()?;
+        }
+        if menu.field_leader_changed() {
+            self.events.restore_field_leader()?;
+        }
+        if let Some(shop) = &mut self.shop {
+            shop.return_from_equipment(&self.menus.memory);
+            return Ok(None);
+        }
+        Ok(Some(menu))
     }
 
     /// Colette's character state, independent of main story progression.
@@ -392,35 +420,29 @@ impl FieldSession {
         assets: &FieldAssets,
         entry: FieldEntry,
     ) -> Result<Self> {
-        let menu_resources =
-            entry
-                .data
-                .clone()
-                .zip(entry.menu_data.clone())
-                .map(|(session, data)| {
-                    Arc::new(Resources {
-                        session,
-                        data,
-                        files: entry.menu_files.clone(),
-                        scripts: entry.menu_scripts.clone(),
-                    })
-                });
-        if let Some(resources) = &menu_resources {
+        let menu_resources = if let (Some(session), Some(data)) = (&entry.data, &entry.menu_data) {
             ensure!(
-                resources.session.items.len() == resources.data.items.len(),
+                session.items.len() == data.items.len(),
                 "item definitions differ from the menu catalogue"
             );
-            resources.data.world_map.validate_field(&assets.key)?;
+            data.world_map.validate_field(&assets.key)?;
+            let mut techniques = session
+                .characters
+                .values()
+                .flat_map(|c| &c.allowed_techniques);
             ensure!(
-                resources
-                    .session
-                    .characters
-                    .values()
-                    .flat_map(|c| &c.allowed_techniques)
-                    .all(|id| resources.data.techniques.contains_key(id)),
+                techniques.all(|id| data.techniques.contains_key(id)),
                 "character references an uncooked technique"
             );
-        }
+            Some(Arc::new(Resources {
+                session: session.clone(),
+                data: data.clone(),
+                files: entry.menu_files.clone(),
+                scripts: entry.menu_scripts.clone(),
+            }))
+        } else {
+            None
+        };
         let walkmesh = navigation::WalkMesh::new(&assets.ground)?;
         let allow_incomplete_scripts = entry.allow_incomplete_scripts;
         let skits = skit::Skits::new(entry.skits.clone());
@@ -503,8 +525,7 @@ impl FieldSession {
             if self.entry_wait_ticks >= 1200
                 && self.events.world.dialogue.is_empty()
                 && self.events.world.choices.is_empty()
-                && self.events.world.field_transition.is_none()
-                && self.events.world.world_transition.is_none()
+                && !transitioning(&self.events.world)
             {
                 self.enter_exploration("Entrance event did not release walking controls".into())?;
             }
@@ -531,13 +552,8 @@ impl FieldSession {
             self.events.world.actors.remove(&point.actor);
         }
         self.events.world.treasures.clear();
-        self.conversation_facing = None;
-        if !self
-            .events
-            .world
-            .actors
-            .contains_key(&self.events.world.controlled_actor)
-        {
+        self.player_movement.conversation_facing = None;
+        if player(&self.events.world).is_none() {
             self.events.restore_field_leader()?;
         }
         let id = self.events.world.controlled_actor;
@@ -560,7 +576,7 @@ impl FieldSession {
             0.,
             actor.position,
         ));
-        let mut camera = resonance_events::camera::CameraRig::following(id);
+        let mut camera = CameraRig::following(id);
         camera.snap_follow_view(&self.events.world.actors);
         self.events.world.field_camera = Some(camera);
         self.entered_control = true;
@@ -586,7 +602,15 @@ impl FieldSession {
             self.events.replace_incapacitated_field_leader()?;
         }
         if self.active_skit.is_some() {
-            return self.step_skit(input);
+            self.step_skit(crate::skit::Input {
+                confirm: input.pressed(Button::Accept),
+                skip_dialogue: input.skip_dialogue,
+                cancel: input.pressed(Button::Cancel),
+                direction: -stick_axis(input.direction[1]),
+                accelerate: input.held_buttons.contains(Button::Accept) || input.skip_dialogue,
+                skip: input.pressed(Button::Menu) || input.pressed(Button::Start),
+            })?;
+            return Ok(());
         }
         if let Some(request) = self.events.world.menu_request.take() {
             ensure!(!self.menu_is_open(), "nested field menu");
@@ -622,12 +646,7 @@ impl FieldSession {
                     self.crafting = Some(vendor);
                 }
                 Target::Main | Target::Script { .. } | Target::GradeShop | Target::ClearSave => {
-                    self.menu = Some(
-                        self.event_menu(&request.target)
-                            .inspect_err(|_| self.events.cancel_screen(&request.operation))?,
-                    );
-                    self.menus.caller = Some(request);
-                    return Ok(());
+                    return self.scripted_menu(request);
                 }
             }
         }
@@ -635,13 +654,7 @@ impl FieldSession {
             return self.step_casino(input);
         }
         if self.menu.is_some() {
-            return self.menus.step(
-                &mut self.menu,
-                &mut self.events,
-                self.play_time,
-                input,
-                service::ReturnTo::Field(self.shop.as_mut()),
-            );
+            return self.step_menu(input);
         }
         if self.shop.is_some() || self.crafting.is_some() {
             let world = &mut self.events.world;
@@ -678,14 +691,7 @@ impl FieldSession {
             } else {
                 Page::Slots(crate::menu::Mode::Save)
             };
-            let (menu, cue) = self
-                .new_menu(page, checkpoint, at_circle)
-                .prime_player_menu()?;
-            if let Some(menu) = menu {
-                self.menu = Some(menu);
-                self.events.world.input_enabled = false;
-            }
-            return menu_sound(&mut self.events, Some(cue));
+            return self.player_menu(self.new_menu(page, checkpoint, at_circle));
         }
         if input.pressed(Button::Skit)
             && self.player_has_control()
@@ -709,126 +715,47 @@ impl FieldSession {
                 ..input
             },
         )?;
-        if !talking && self.events.world.input_enabled {
-            let world = &self.events.world;
-            let contact = world
-                .actors
-                .get(&world.controlled_actor)
-                .and_then(|player| {
-                    world.actors.iter().find_map(|(&id, actor)| {
-                        (actor.visible
-                            && actor
-                                .enemy
-                                .as_ref()
-                                .is_some_and(|enemy| enemy.pause_ticks == 0)
-                            && actor
-                                .position
-                                .iter()
-                                .zip(player.position)
-                                .map(|(a, b)| (a - b).powi(2))
-                                .sum::<f32>()
-                                < (2. * actor.radius + player.radius).powi(2))
-                        .then_some(id)
-                    })
-                });
-            if let Some(actor) = contact {
-                self.events.contact_enemy(actor)?;
-            }
+        let world = &self.events.world;
+        if !talking
+            && world.input_enabled
+            && let Some(player) = player(world)
+            && let Some((&id, _)) = world.actors.iter().find(|(_, actor)| {
+                actor.visible
+                    && actor.enemy.as_ref().is_some_and(|e| e.pause_ticks == 0)
+                    && separation_squared(actor.position, player.position)
+                        < (2. * actor.radius + player.radius).powi(2)
+            })
+        {
+            self.events.contact_enemy(id)?;
         }
         let had_player_control = self.events.player_has_control();
         let can_trigger = had_player_control && !talking;
-        let interaction_target = input
-            .pressed(Button::Accept)
-            .then(|| self.interaction_target())
-            .flatten();
-        let walkmesh = self.walkmesh.with_world_actors(&self.events.world);
-        let obstacles = movement::obstacles(&self.events.world);
-        let base_walkmesh = &self.walkmesh;
-        let conversation_facing = &mut self.conversation_facing;
+        let confirm = input.pressed(Button::Accept);
+        let interaction_target = confirm.then(|| self.interaction_target()).flatten();
+        let walkmesh = self.collision();
+        let mut bodies = movement::snapshot(&self.events.world);
         let mut action = None;
         let attempted_contact = std::cell::Cell::new(None);
-        let mut resolved = BTreeMap::new();
         let falling = matches!(self.player_fall, navigation::PlayerFall::Falling { .. });
         let player_fall = &mut self.player_fall;
-        let player_movement = &mut self.player_movement;
         let regions = self.light_regions.as_ref();
+        let tick = self.effect_clock.tick();
         self.events.step_with_world_motion(
-            self.effect_clock.tick(),
+            tick,
             |events| {
-                let mut player_destination = None;
-                let id = events.world.controlled_actor;
-                if let Some(actor) = events.world.actors.get(&id) {
-                    // A live update without a walking step interrupts pressure on a body.
-                    if (!can_trigger || falling)
-                        && actor.collidable
-                        && !events.world.mapped_input_disabled
-                    {
-                        player_movement.clear_contact_delay();
-                    }
-                    if can_trigger {
-                        let start = actor.position;
-                        let sliding = !falling
-                            && walkmesh
-                                .ground_surface(start)
-                                .is_some_and(|surface| surface.attributes & SLIDING_SURFACE != 0);
-                        let (delta, pace) =
-                            player_movement.requested_step(&events.world, actor, input, sliding);
-                        let target = if falling {
-                            start
-                        } else {
-                            let (target, contact) =
-                                player_movement.step(&walkmesh, &events.world, actor, delta);
-                            attempted_contact.set(contact);
-                            target
-                        };
-                        player_movement.record(actor, target);
-                        let heading = (delta != [0.; 2]).then(|| movement_heading(delta));
-                        player_destination = Some((id, target, heading));
-                        let actor = events.world.actors.get_mut(&id).unwrap();
-                        actor.set_movement_speed(pace);
-                        // Facing and locomotion follow input, even when a wall blocks
-                        // part of the step. Apply collision after advancing that intent;
-                        // a short wall slide is not a completed scripted move.
-                        let walking = !sliding && heading.is_some();
-                        actor.set_input_motion(walking.then(|| resonance_events::ActorMotion {
-                            target: [start[0] + delta[0], start[1] + delta[1], start[2]],
-                            speed: pace,
-                        }));
-                        if walking {
-                            events.step_field_movement()?;
-                        }
-                        if let Some(target) = interaction_target
-                            && events.interact(target)?
-                        {
-                            // Ordinary field conversations turn the selected person
-                            // toward Lloyd while leaving the player's facing alone.
-                            let other = events.world.actors.get_mut(&target).unwrap();
-                            if let Some(autonomy) = &mut other.autonomy {
-                                autonomy.begin_conversation();
-                            }
-                            let previous_heading = other.target_heading;
-                            other.target_heading = (start[0] - other.position[0])
-                                .atan2(other.position[1] - start[1])
-                                .to_degrees()
-                                .rem_euclid(360.)
-                                .trunc();
-                            *conversation_facing =
-                                Some((target, previous_heading, other.target_heading));
-                        }
-                    }
-                }
-                Ok(player_destination)
+                self.player_movement.prepare(
+                    events,
+                    &walkmesh,
+                    can_trigger.then_some(input),
+                    falling,
+                    interaction_target,
+                    &attempted_contact,
+                )
             },
             |_, point| walkmesh.enemy_floor_ahead(point),
             |player_destination, world, id, previous, scripted| {
-                if scripted {
-                    movement::resolve_script_motion(
-                        base_walkmesh,
-                        player_fall,
-                        world,
-                        id,
-                        previous,
-                    );
+                let (mesh, snapshot) = if scripted {
+                    (&self.walkmesh, None)
                 } else {
                     if let Some((player, target, heading)) = *player_destination
                         && id == player
@@ -839,16 +766,10 @@ impl FieldSession {
                             actor.target_heading = heading;
                         }
                     }
-                    let bodies = obstacles.iter().map(|&(other, position, radius)| {
-                        (
-                            other,
-                            resolved.get(&other).copied().unwrap_or(position),
-                            radius,
-                        )
-                    });
-                    movement::resolve_motion(&walkmesh, player_fall, world, id, previous, bodies);
-                }
-                resolved.insert(id, world.actors[&id].position);
+                    (&walkmesh, Some(&bodies))
+                };
+                movement::resolve_motion(mesh, player_fall, world, id, previous, snapshot);
+                bodies.entry(id).or_default().resolved = Some(world.actors[&id].position);
             },
             |events| {
                 // Check support before carrying riders beyond the old platform geometry.
@@ -864,41 +785,17 @@ impl FieldSession {
                 })?;
                 walkmesh.carry_riders(&mut events.world);
                 walkmesh.update_enemy_sight(&mut events.world);
-                conditions::step(&mut events.world, self.effect_clock.tick())?;
-                self.save_points
-                    .step_effects(events, self.effect_clock.tick())?;
+                conditions::step(&mut events.world, tick)?;
+                self.save_points.step_effects(events, tick)?;
                 if can_trigger && events.player_has_control() {
-                    // Contacts queue their script after movement and before this
-                    // update's VM dispatch, including confirmed door entries.
-                    if let Some(player) = events.world.actors.get(&events.world.controlled_actor) {
-                        let contact = events.world.actors.iter().find_map(|(&id, actor)| {
-                            (id != events.world.controlled_actor
-                                && actor.contact_event
-                                && actor.contact == resonance_events::ActorContact::Cylinder
-                                && player.contact == resonance_events::ActorContact::Cylinder
-                                && (player.position[2] - actor.position[2]).abs()
-                                    <= ACTOR_CONTACT_HEIGHT
-                                && (player.position[0] - actor.position[0])
-                                    .hypot(player.position[1] - actor.position[1])
-                                    < player.radius + actor.radius)
-                                .then_some(id)
-                        });
-                        // Native cylinder contact is observed before cancelling
-                        // penetration, so a solid callback actor still fires.
-                        if let Some(actor) = contact.or_else(|| attempted_contact.get()) {
-                            events.contact_actor(actor)?;
-                        }
-                    }
-                    action = Self::step_triggers(events, input.pressed(Button::Accept))?;
+                    // Contacts queue scripts after movement and before VM dispatch.
+                    action = Self::step_triggers(events, confirm, attempted_contact.get())?;
                 }
                 Ok(())
             },
         )?;
-        crate::dialogue::refresh_instant_requests(
-            &mut self.events.world,
-            &mut self.dialogue,
-            self.voice_feedback,
-        )?;
+        let mode = crate::dialogue::Sync::Instant(self.voice_feedback);
+        crate::dialogue::sync_requests(&mut self.events.world, &mut self.dialogue, mode)?;
         if std::mem::take(&mut self.events.world.reset_play_time) {
             self.play_time = Default::default();
         }
@@ -910,44 +807,30 @@ impl FieldSession {
         let free_control = !talking && self.events.player_has_control();
         self.save_points.step(&mut self.events, free_control)?;
         let world = &self.events.world;
-        self.action_hints.step(
-            self.blocks
-                .active()
-                .then_some(FieldAction::Move)
-                .or(action)
-                .or_else(|| {
-                    world
-                        .save_points
-                        .iter()
-                        .any(|p| p.active)
-                        .then_some(FieldAction::Save)
-                }),
-            (self.blocks.active() || free_control && world.input_enabled)
-                && world.field_transition.is_none()
-                && !world.blocked_by_movie()
-                && world
-                    .fade
-                    .as_ref()
-                    .is_none_or(|f| world.tick >= f.start_tick.saturating_add(f.duration)),
-        );
+        let dragging = self.blocks.active();
+        let save = world
+            .save_points
+            .iter()
+            .any(|p| p.active)
+            .then_some(FieldAction::Save);
+        let action = dragging.then_some(FieldAction::Move).or(action).or(save);
+        let visible = (dragging || free_control && world.input_enabled)
+            && world.field_transition.is_none()
+            && !world.blocked_by_movie()
+            && !fading(world);
+        self.action_hints.step(action, visible);
         self.skits
             .step(&self.events, Some(&self.field), free_control, None)?;
-        if self.events.world.input_enabled
-            && let Some((id, heading, automatic_heading)) = self.conversation_facing.take()
-            && let Some(actor) = self.events.world.actors.get_mut(&id)
-            && actor.target_heading == automatic_heading
-        {
-            // A script may select its own return heading.
-            // Restore the previous target only if the script left ours alone.
-            actor.target_heading = heading;
-        }
-        let walkmesh = self.walkmesh.with_world_actors(&self.events.world);
-        for (id, actor) in &mut self.events.world.actors {
+        let world = &mut self.events.world;
+        self.player_movement.restore_conversation(world);
+        let walkmesh = self.walkmesh.with_world_actors(world);
+        let controlled = world.controlled_actor;
+        for (id, actor) in &mut world.actors {
             if movement::grounded_step(actor)
                 // A script can move an actor after its movement update. New
                 // actors retain their spawn height until their first update;
                 // cloth and hair must see that initial pose before grounding.
-                && resolved.get(id).is_some_and(|position| *position != actor.position)
+                && bodies.get(id).and_then(|b| b.resolved).is_some_and(|p| p != actor.position)
                 // Script coordinates use coarse authored heights. A teleported
                 // grounded actor must reach its actual floor before the next
                 // small walking step (Nova places Lloyd 36 units above it).
@@ -960,11 +843,7 @@ impl FieldSession {
             && self.events.player_has_control()
             && !self.has_traversal_exit()
             && matches!(self.player_fall, navigation::PlayerFall::Supported)
-            && let Some(actor) = self
-                .events
-                .world
-                .actors
-                .get_mut(&self.events.world.controlled_actor)
+            && let Some(actor) = self.events.world.actors.get_mut(&controlled)
             && actor.grounded
             && actor.attachment.is_none()
             && !actor.interaction_anchor
@@ -986,11 +865,11 @@ impl FieldSession {
             .events
             .world
             .actors
-            .iter()
-            .map(|(&id, actor)| (id, self.actor_light(actor)))
+            .values()
+            .map(|a| self.actor_light(a))
             .collect();
-        for (id, target) in targets {
-            let light = &mut self.events.world.actors.get_mut(&id).unwrap().light;
+        for (actor, target) in self.events.world.actors.values_mut().zip(targets) {
+            let light = &mut actor.light;
             match light {
                 Some(light) => light.approach(&target),
                 None => *light = Some(target),
@@ -1026,123 +905,113 @@ impl FieldSession {
     }
 
     fn new_menu(&self, page: Page, checkpoint: FieldCheckpoint, at_circle: bool) -> Menu {
-        let mut menu = Menu::new(page, Some(crate::Checkpoint::Field(checkpoint)), at_circle);
-        menu.ui = self.menus.memory.clone();
-        menu.begin_opening();
-        menu.resources = self.menu_resources.clone();
-        menu.set_play_time(self.play_time);
-        menu
+        self.build_menu(
+            page,
+            crate::Checkpoint::Field(checkpoint),
+            self.menu_resources.clone(),
+            at_circle,
+        )
     }
 
-    fn step_triggers(events: &mut EventRuntime, confirm: bool) -> Result<Option<FieldAction>> {
-        let world = &mut events.world;
-        let Some(actor) = world.actors.get(&world.controlled_actor) else {
+    fn step_triggers(
+        events: &mut EventRuntime,
+        confirm: bool,
+        attempted: Option<i32>,
+    ) -> Result<Option<FieldAction>> {
+        let world = &events.world;
+        let Some(actor) = player(world) else {
             return Ok(None);
         };
+        let [x, y, z] = actor.position;
         let radius = actor.radius;
-        let angle = actor.target_heading.to_radians();
-        let ahead = [
-            actor.position[0] + angle.sin() * radius,
-            actor.position[1] - angle.cos() * radius,
-            actor.position[2],
-        ];
-        // Touch events use body contact. Confirmed interactions also reach one
-        // player radius forward, so a door can be used before walking into it.
-        let touching: Vec<_> = world
-            .triggers
-            .iter_mut()
-            .enumerate()
-            .filter_map(|(index, trigger)| {
-                let touches = navigation::touches_trigger(trigger, actor.position, radius)
-                    || trigger.transition.is_some()
-                        && navigation::touches_trigger(trigger, ahead, radius);
-                if !touches || (trigger.transition.is_some() && confirm) {
-                    trigger.activations = 0;
-                }
-                touches.then_some(index)
-            })
-            .collect();
-        let action = touching
-            .iter()
-            .map(|&index| {
-                let trigger = &world.triggers[index];
-                trigger.transition.unwrap_or(trigger.touch_metadata)[0]
-            })
-            .find(|id| *id != 0)
-            .map(FieldAction::from_id)
-            .transpose()?
-            .flatten();
-        for index in touching {
-            if events.world.triggers[index].transition.is_none() || confirm {
-                events.contact_trigger(index)?;
+        let contact = world.actors.iter().find_map(|(&id, other)| {
+            let [a, b, c] = other.position;
+            (id != world.controlled_actor
+                && other.contact_event
+                && actor.contact == ActorContact::Cylinder
+                && other.contact == ActorContact::Cylinder
+                && (z - c).abs() <= ACTOR_CONTACT_HEIGHT
+                && (x - a).hypot(y - b) < radius + other.radius)
+                .then_some(id)
+        });
+        // Native contact predates penetration cancellation, so a solid
+        // callback actor still gets its attempted touch.
+        if let Some(id) = contact.or(attempted) {
+            events.contact_actor(id)?;
+        }
+        // Starting a contact can release the player's locked facing.
+        let world = &mut events.world;
+        let angle = world.actors[&world.controlled_actor]
+            .target_heading
+            .to_radians();
+        let ahead = [x + angle.sin() * radius, y - angle.cos() * radius, z];
+        // Touch events use body contact. A confirmed door can be reached one
+        // radius ahead. Collect first, then dispatch after validating the hint.
+        let mut action = 0;
+        let mut contacts = Vec::new();
+        for (index, trigger) in world.triggers.iter_mut().enumerate() {
+            let door = trigger.transition.is_some();
+            let touching =
+                trigger.touches([x, y, z], radius) || door && trigger.touches(ahead, radius);
+            if !touching || door && confirm {
+                trigger.activations = 0;
             }
+            if !touching {
+                continue;
+            }
+            if action == 0 {
+                action = trigger.transition.unwrap_or(trigger.touch_metadata)[0];
+            }
+            if !door || confirm {
+                contacts.push(index);
+            }
+        }
+        let action = FieldAction::from_id(action)?;
+        for index in contacts {
+            events.contact_trigger(index)?;
         }
         Ok(action)
     }
     fn step_dialogue(&mut self, input: FieldInput) -> Result<bool> {
-        crate::dialogue::sync_requests(
-            &self.events.world,
-            &mut self.dialogue,
-            Some(self.voice_feedback),
-        )?;
-        let choice_slot = crate::choice::pending_slot(&self.events.world);
+        let world = &mut self.events.world;
+        let mode = crate::dialogue::Sync::Field(self.voice_feedback);
+        crate::dialogue::sync_requests(world, &mut self.dialogue, mode)?;
+        let choice_slot = crate::choice::pending_slot(world);
         for (slot, player) in &mut self.dialogue {
             let accepts_input = choice_slot.is_none_or(|choice| choice == *slot);
-            let before_selection_page = player.page + 1 < player.pages.len();
             let voices = if input.skip_dialogue && choice_slot.is_none() {
                 player.skip_step()?
             } else {
                 player.step_with_choice(
                     (input.pressed(Button::Accept) || input.pressed(Button::Cancel))
-                        && (choice_slot.is_none() || before_selection_page && accepts_input),
+                        && (choice_slot.is_none() || !player.last_page() && accepts_input),
                     input.held_buttons.contains(Button::Accept) && accepts_input,
-                    self.events.world.choices.get(slot),
+                    world.choices.get(slot),
                 )?
             };
-            crate::dialogue::publish_field_audio(&mut self.events.world, voices);
+            crate::dialogue::publish_field_audio(world, voices);
         }
         let speakers: std::collections::BTreeSet<_> = self
             .dialogue
             .iter()
             .filter(|(_, p)| p.is_talking())
-            .filter_map(|(slot, p)| {
-                self.events
-                    .world
-                    .dialogue
-                    .get(slot)
-                    .filter(|d| d.operation.id() == p.operation.id())
-                    .and_then(|d| d.speaker_actor)
-            })
-            .flat_map(|speaker| self.events.world.scene_actor_ids(speaker))
+            .filter_map(|(slot, _)| world.dialogue[slot].speaker_actor)
+            .flat_map(|id| world.scene_actor_ids(id))
             .collect();
         self.talking.retain(|actor, _| speakers.contains(actor));
         for actor in speakers {
-            self.talking.entry(actor).or_insert(self.events.tick());
+            self.talking.entry(actor).or_insert(world.tick);
         }
         if let Some(slot) = choice_slot {
-            use resonance_events::dialogue::ChoiceConfirmation;
-            let player = self
-                .dialogue
-                .get_mut(&slot)
-                .context("choice dialogue player is missing")?;
-            let shoulder = self.events.world.choices[&slot].confirmation
-                == ChoiceConfirmation::AcceptOrShoulder
-                && (input.pressed(Button::PreviousPage) || input.pressed(Button::NextPage));
             self.choices.step_dialogue(
-                crate::choice::Owner::Field,
-                &mut self.events.world,
+                crate::choice::Owner::Field(input),
+                world,
                 slot,
-                player,
-                crate::choice::ChoiceInput {
-                    horizontal: stick_axis(input.direction[0]),
-                    direction: -stick_axis(input.direction[1]),
-                    confirm: input.pressed(Button::Accept) || shoulder,
-                    cancel: input.pressed(Button::Cancel),
-                },
+                &mut self.dialogue,
             )?;
         }
         for (slot, player) in &self.dialogue {
-            self.events.world.dialogue.get_mut(slot).unwrap().status = player.status();
+            world.dialogue.get_mut(slot).unwrap().status = player.status();
         }
         Ok(choice_slot.is_some()
             || self
@@ -1151,10 +1020,9 @@ impl FieldSession {
                 .any(|d| !d.closed && !d.persistent && d.operation.is_pending()))
     }
     pub fn interaction_target(&self) -> Option<i32> {
-        let id = self.events.world.controlled_actor;
-        let player = self.events.world.actors.get(&id)?;
-        self.events
-            .world
+        let world = &self.events.world;
+        let player = player(world)?;
+        world
             .actors
             .iter()
             .filter_map(|(id, actor)| {
@@ -1173,7 +1041,7 @@ impl FieldSession {
     pub fn collision(&self) -> navigation::WalkMesh {
         self.walkmesh.with_world_actors(&self.events.world)
     }
-    pub fn character_light(&self, id: i32) -> resonance_events::effect::CharacterLight {
+    pub fn character_light(&self, id: i32) -> CharacterLight {
         let world = &self.events.world;
         let Some(model) = world.field_model_actor(id) else {
             return Default::default();
@@ -1190,10 +1058,7 @@ impl FieldSession {
             .clone()
             .unwrap_or_else(|| self.actor_light(actor))
     }
-    fn actor_light(
-        &self,
-        actor: &resonance_events::Actor,
-    ) -> resonance_events::effect::CharacterLight {
+    fn actor_light(&self, actor: &Actor) -> CharacterLight {
         let mut light = if actor.unlit {
             self.events
                 .world
@@ -1211,7 +1076,7 @@ impl FieldSession {
         }
         light
     }
-    fn target_light(&self, point: [f32; 3]) -> resonance_events::effect::CharacterLight {
+    fn target_light(&self, point: [f32; 3]) -> CharacterLight {
         // The ground attribute mesh selects the light using its low five bits.
         let selector = self
             .light_regions
@@ -1245,10 +1110,31 @@ fn movement_heading([x, y]: [f32; 2]) -> f32 {
     (y.atan2(x).to_degrees() + 90.).rem_euclid(360.)
 }
 
+// Attachment poses and runtime animation banks must agree on the primary
+// part and handle, including scenery outside the actor catalogue.
+fn scene_parts(
+    assets: &FieldAssets,
+) -> impl Iterator<Item = (u32, Option<&ScenePart>, Option<&ActorAssets>)> {
+    let actors = assets
+        .actors
+        .iter()
+        .map(|a| (a.resource, a.parts.first(), Some(a)));
+    actors.chain(
+        assets
+            .parts
+            .iter()
+            .map(|p| (scenery_handle(p), Some(p), None)),
+    )
+}
+
+fn scenery_handle(part: &ScenePart) -> u32 {
+    SCENERY_RESOURCE_BASE + u32::from(part.resource)
+}
+
 fn bind_clips<'a>(
     resources: &mut ResourceLibrary,
     owner: u32,
-    clips: impl IntoIterator<Item = &'a resonance_content::SceneClip>,
+    clips: impl IntoIterator<Item = &'a SceneClip>,
 ) {
     let model = resources.models.entry(owner).or_default();
     for clip in clips {
@@ -1281,11 +1167,7 @@ fn clip_source(
     }
 }
 
-fn service_animation(
-    model: &resonance_content::ScenePart,
-    resource: u32,
-    declared: &resonance_content::SceneClip,
-) -> Result<resonance_events::Animation> {
+fn service_animation(model: &ScenePart, resource: u32, declared: &SceneClip) -> Result<Animation> {
     // A field can replace a bank's file or reuse it in a different bank.
     let clip = model
         .clips
@@ -1296,9 +1178,9 @@ fn service_animation(
         })
         .context("missing prepared service motion")?;
     let (source, resource) = clip_source(resource, clip.animation_resource);
-    Ok(resonance_events::Animation {
+    Ok(Animation {
         source,
-        ..resonance_events::Animation::new(resource, clip.resource_slot, clip.duration_ticks(), 0)
+        ..Animation::new(resource, clip.resource_slot, clip.duration_ticks(), 0)
     })
 }
 
@@ -1331,97 +1213,73 @@ pub(crate) fn resources(
         particles: assets
             .particles
             .iter()
-            .map(|(&kind, recipe)| {
-                (
-                    kind,
-                    resonance_events::ParticleKind::Flutter(recipe.clone()),
-                )
-            })
+            .map(|(&id, recipe)| (id, ParticleKind::Flutter(recipe.clone())))
             .collect(),
         ..Default::default()
     };
+    let mut bind = |id: u32, kind| {
+        resources.bindings.insert(id as i32, (kind, id));
+    };
     for &id in assets.camera_tracks.keys() {
-        resources
-            .bindings
-            .insert(id as i32, (ResourceKind::Camera, id));
+        bind(id, ResourceKind::Camera);
     }
     for geometry in &assets.unbound_geometry {
-        resources.bindings.insert(
-            geometry.resource as i32,
-            (ResourceKind::UnboundGeometry, geometry.resource),
-        );
+        bind(geometry.resource, ResourceKind::UnboundGeometry);
     }
-    for &resource in assets.overlays.keys() {
-        resources
-            .bindings
-            .insert(resource, (ResourceKind::Overlay, resource as u32));
+    for &id in assets.overlays.keys() {
+        bind(id as u32, ResourceKind::Overlay);
     }
     resources.locators.insert(24);
-    for character in &assets.actors {
-        let (model, secondary) = character
-            .parts
-            .split_first()
-            .context("character has no model")?;
-        let resource = character.resource;
-        let (key, declaration) = library
-            .catalogue::<resonance_content::field::document::Model>()?
-            .entry(resource as usize)?;
-        let service_motions = declaration
-            .service_motions
-            .iter()
-            .map(|(&role, binding)| {
+    for (resource, primary, actor) in scene_parts(assets) {
+        let primary = primary.context("character has no model")?;
+        let mut model = ModelResource {
+            reset_pose: primary.reset_pose,
+            names: primary.bone_names.clone(),
+            ..Default::default()
+        };
+        if let Some(actor) = actor {
+            let (key, declaration) = library
+                .catalogue::<field_doc::Model>()?
+                .entry(resource as usize)?;
+            model.key = Some(key.clone());
+            model.character = actor.character.clone();
+            model.native_resource = actor.native_resource;
+            model.has_eyes = primary
+                .appearance
+                .as_ref()
+                .is_some_and(|a| a.eyes.is_some());
+            model.toon_lighting = actor.parts.iter().any(|part| part.outline_color.is_some());
+            model.collision = Arc::new(actor.collision.clone());
+            model
+                .hidden_nodes
+                .extend(actor.hidden_nodes.iter().copied());
+            for (&role, binding) in &declaration.service_motions {
                 let declared = declaration
                     .parts
                     .first()
                     .and_then(|part| part.clips.iter().find(|clip| binding.matches(clip)))
                     .context("missing declared service motion")?;
-                Ok((
-                    role,
-                    service_animation(model, resource, declared)
-                        .with_context(|| format!("model {key} service_motions.{role:?}"))?,
-                ))
-            })
-            .collect::<Result<BTreeMap<_, _>>>()?;
-        resources.models.insert(
-            resource,
-            ModelResource {
-                key: Some(key.clone()),
-                service_motions,
-                reset_pose: model.reset_pose,
-                character: character.character.clone(),
-                native_resource: character.native_resource,
-                has_eyes: model.appearance.as_ref().is_some_and(|a| a.eyes.is_some()),
-                toon_lighting: character
-                    .parts
-                    .iter()
-                    .any(|part| part.outline_color.is_some()),
-                collision: Arc::new(character.collision.clone()),
-                names: model.bone_names.clone(),
-                hidden_nodes: character.hidden_nodes.iter().copied().collect(),
-                ..Default::default()
-            },
-        );
+                let animation = service_animation(primary, resource, declared)
+                    .with_context(|| format!("model {key} service_motions.{role:?}"))?;
+                model.service_motions.insert(role, animation);
+            }
+        } else {
+            resources
+                .bindings
+                .insert(resource as i32, (ResourceKind::Model, resource));
+        }
+        resources.models.insert(resource, model);
         // Local slots belong to the primary part. External banks can target any part.
-        let external = secondary
-            .iter()
+        let external = actor
+            .into_iter()
+            .flat_map(|a| a.parts.iter().skip(1))
             .flat_map(|part| &part.clips)
             .filter(|clip| clip.animation_resource.is_some());
-        bind_clips(&mut resources, resource, model.clips.iter().chain(external));
-    }
-    for part in &assets.parts {
-        let resource = SCENERY_RESOURCE_BASE + u32::from(part.resource);
-        resources.models.insert(
+        bind_clips(
+            &mut resources,
             resource,
-            ModelResource {
-                names: part.bone_names.clone(),
-                reset_pose: part.reset_pose,
-                ..Default::default()
-            },
+            primary.clips.iter().chain(external),
         );
-        bind_clips(&mut resources, resource, &part.clips);
-        resources
-            .bindings
-            .insert(resource as i32, (ResourceKind::Model, resource));
     }
     for (&original, &handle) in &assets.model_bindings {
         let model = resources.models.get_mut(&handle).with_context(|| {
@@ -1547,18 +1405,15 @@ fn start_with_entry(
         ),
         None => None,
     };
-    world.field_camera = Some(resonance_events::camera::CameraRig::for_field_entry(
-        world.controlled_actor,
-        camera,
-    ));
+    world.field_camera = Some(CameraRig::for_field_entry(world.controlled_actor, camera));
     let model = resources
-        .models
-        .get(&resource)
+        .model(resource)
         .context("field leader is not cooked")?;
-    let mut player = Actor::new(resource, entry.position);
+    let mut player = resources
+        .actor(resource, entry.position, None)
+        .map_err(anyhow::Error::msg)?;
     player.character = Some(leader);
     player.party_member = true;
-    player.native_resource = model.native_resource;
     player.interaction_disabled = true;
     player.autonomy = Some(resonance_events::Autonomy::new(
         resonance_events::Behavior::Player,
@@ -1585,24 +1440,17 @@ fn start_with_entry(
     // Field preparation can render before the first locomotion update.
     // Start in the entry pose rather than exposing the skeleton's bind pose.
     player.animation = model.clips.get(&player.idle_animation).map(|clip| {
-        resonance_events::Animation::new(
+        Animation::new(
             resource,
             player.idle_animation,
             clip.duration_ticks,
             world.tick,
         )
     });
-    player
-        .appearance
-        .hidden_nodes
-        .clone_from(&model.hidden_nodes);
     world.insert_actor(world.controlled_actor, player);
-    world.insert_actor(
-        resonance_events::camera::ANCHOR_ACTOR,
-        resonance_events::camera::anchor(),
-    );
+    world.insert_actor(ANCHOR_ACTOR, resonance_events::camera::anchor());
     for part in &assets.parts {
-        let resource = SCENERY_RESOURCE_BASE + u32::from(part.resource);
+        let resource = scenery_handle(part);
         // Reserved script actor IDs address the scenery layers directly.
         let actor = resonance_content::field::scenery_actor(part.resource);
         let mut instance = Actor::new(resource, [0.; 3]);
@@ -1616,7 +1464,7 @@ fn start_with_entry(
                 .first()
                 .context("field autoplay clip is missing")?;
             instance.scripted_animation = true;
-            instance.animation = Some(resonance_events::Animation::new(
+            instance.animation = Some(Animation::new(
                 resource,
                 clip.resource_slot,
                 clip.duration_ticks(),
@@ -1643,7 +1491,7 @@ fn start_with_entry(
         memory,
         entry.allow_incomplete_scripts,
         |world, id, previous| {
-            movement::resolve_script_motion(walkmesh, &mut fall, world, id, previous)
+            movement::resolve_motion(walkmesh, &mut fall, world, id, previous, None)
         },
     )
 }

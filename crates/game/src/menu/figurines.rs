@@ -3,20 +3,11 @@ use resonance_content::figurine::{Figurine, Key};
 
 impl Menu {
     pub(super) fn owned_figurines(&self) -> impl Iterator<Item = (&Key, &Figurine)> {
-        self.checkpoint
-            .iter()
-            .flat_map(|c| &c.progress().party.figurines)
-            .filter_map(|key| {
-                Some((
-                    key,
-                    self.optional
-                        .figurines_data
-                        .as_ref()?
-                        .records
-                        .get(key)
-                        .ok()?,
-                ))
-            })
+        let records = self.optional.figurines_data.as_ref().map(|b| &b.records);
+        self.progress()
+            .into_iter()
+            .flat_map(|p| &p.party.figurines)
+            .filter_map(move |key| Some((key, records?.get(key).ok()?)))
     }
 
     pub(super) fn figurine_entries(&self) -> Vec<(&Key, &Figurine)> {

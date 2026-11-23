@@ -17,6 +17,10 @@ macro_rules! scene_state {
     (@snapshot $source:expr, $fork:ident, players) => {
         $source.iter().map(|(&slot, player)| (slot, player.fork_for_prediction($fork))).collect()
     };
+    (@snapshot $source:expr, $fork:ident, handle) => { $fork.fork(&$source) };
+    (@snapshot $source:expr, $fork:ident, acknowledgement) => {
+        $source.as_ref().map(|done| $fork.fork_flag(done))
+    };
     (@snapshot $source:expr, $fork:ident, operation) => {
         $source.as_ref().map(|op| $fork.fork(op))
     };
@@ -114,11 +118,7 @@ impl FieldPrediction {
 impl FieldSession {
     fn prediction_available(&self) -> bool {
         let world = &self.events.world;
-        world.field_transition.is_none()
-            && world.world_transition.is_none()
-            && world.screen_request.is_none()
-            && world.battle_request.is_none()
-            && !world.blocked_by_movie()
+        scene_active(world) && world.screen_request.is_none() && world.battle_request.is_none()
     }
 
     /// Predict with a copy of current input, never consuming the live input latch.

@@ -4,9 +4,10 @@ use super::*;
 // The repeat clock supplies the directional edges. Only actions backed by
 // physical buttons participate in the ordinary button map.
 macro_rules! actions {
-    (
-        pressed { $($edge:ident $(: $button:ident)?),+ $(,)? }
-        repeat { $($repeat:ident $(: $direction:ident)?),+ $(,)? }
+    (|$input:ident|
+      pressed { $($edge:ident $(: $button:ident)? $(=> $control:ident, $pressed:expr, $held:expr)?;)+ }
+      repeat { $($repeat:ident[$index:literal] $(: $direction:ident)? $(=> $camera:ident, $tap:expr)?,
+          $axis:expr;)+ }
     ) => {
         #[derive(Debug, Clone, Copy, PartialEq, Eq)]
         pub enum MenuAction { $($edge,)+ $($repeat,)+ }
@@ -20,25 +21,65 @@ macro_rules! actions {
         impl MenuAction {
             pub(in crate::menu) const EDGES: &'static [Self] = &[$(Self::$edge),+];
 
-            pub(in crate::menu) fn button(self) -> Option<resonance_events::input::Button> {
-                use resonance_events::input::Button;
+            pub(in crate::menu) fn repeated(directions: [bool; 6]) -> Input {
+                $(if directions[$index] { return Some(Self::$repeat); })+
+                None
+            }
+
+            pub(in crate::menu) fn button(self) -> Option<Button> {
                 match self {
                     $($(Self::$edge => Some(Button::$button),)?)+
                     $($(Self::$repeat => Some(Button::$direction),)?)+
                     _ => None,
                 }
             }
+            pub(in crate::menu) fn controls(self) -> &'static [StandardAction] {
+                match self {
+                    $($(Self::$edge => &[StandardAction::$control],)?)+
+                    $($(Self::$repeat => &[StandardAction::$camera],)?)+
+                    _ => Button::ACTIONS.into_iter().find(|(b, _)| Some(*b) == self.button())
+                        .map_or(&[], |(_, actions)| actions),
+                }
+            }
+            pub(in crate::menu) fn pressed(self, $input: FieldInput) -> bool {
+                match self {
+                    $($(Self::$edge => $pressed,)?)+
+                    $($(Self::$repeat => $tap,)?)+
+                    _ => self.button().is_some_and(|b| $input.pressed(b)),
+                }
+            }
+            pub(in crate::menu) fn held(self, $input: FieldInput) -> bool {
+                self.button().is_some_and(|b| $input.held_buttons.contains(b)) || match self {
+                    $($(Self::$edge => $held,)?)+
+                    $(Self::$repeat => $axis,)+
+                    _ => false,
+                }
+            }
         }
     };
 }
 
-actions! {
+use resonance_content::input::StandardAction;
+use resonance_events::input::Button;
+actions! { |input|
     pressed {
-        Cancel: Cancel, Confirm: Accept, Alternate: Ring, Menu: Menu, Details: Start,
-        PreviousTab: PreviousPage, NextTab: NextPage, PreviousPosition, NextPosition,
+        Cancel: Cancel;
+        Confirm: Accept;
+        Alternate: Ring;
+        Menu: Menu;
+        Details: Start;
+        PreviousTab: PreviousPage;
+        NextTab: NextPage;
+        PreviousPosition => CameraLeft, input.position_pressed[0], input.preview_direction[0] < -0.5;
+        NextPosition => CameraRight, input.position_pressed[1], input.preview_direction[0] > 0.5;
     }
     repeat {
-        PageUp, PageDown, Up: Up, Down: Down, Left: Left, Right: Right,
+        PageUp[4] => CameraUp, input.scroll_pressed[0], input.scroll_direction > 0;
+        PageDown[5] => CameraDown, input.scroll_pressed[1], input.scroll_direction < 0;
+        Up[2]: Up, input.direction[1] > 0.5;
+        Down[3]: Down, input.direction[1] < -0.5;
+        Left[0]: Left, input.direction[0] < -0.5;
+        Right[1]: Right, input.direction[0] > 0.5;
     }
 }
 
@@ -52,9 +93,7 @@ pub(super) fn action(tag: i32) -> Input {
 menu_api! {
     #[suspends]
     ui::next_tick() => |_| { Ok(NativeResult::Suspend) };
-    ui::action() -> ACTION => |h| {
-        scalar(h.action.map_or(0, |a| a as i32 + 1))
-    };
+    ui::action() -> ACTION => |h| { h.action.map_or(0, |a| a as i32 + 1) };
     ui::route() => |h| {
         let returning = h.menu.returning_from();
     } -> Route {
@@ -66,36 +105,26 @@ menu_api! {
     #[suspends]
     ui::push(screen: SCREEN) -> I32 => values |h| {
         let key = Key::new(&screen.asset_ref().ok_or("missing screen key")?.key).script()?;
-        if !h.catalog.programs.contains_key(&key) {
-            return Err(format!("unknown menu screen {key}"));
-        }
-        h.navigate(Transition::Push(key, None))?;
+        reject!(!h.catalog.programs.contains_key(&key), format!("unknown menu screen {key}"));
+        h.navigate(Transition::Visit(key, Entry::Push, None))?;
         Ok(NativeResult::Suspend)
     };
     ui::set_result(result) => |h| {
         h.require_plain_screen()?;
         h.result = result;
-        Ok(DONE)
     };
     ui::activate(index) => |h| {
         h.require_writable()?;
         let key = h.catalog.link_key(h.key.as_str(), index)?;
         if h.menu.link_enabled(key, false) {
-            h.navigate(Transition::Open {
-                key: key.clone(),
-                finish_picker: false,
-            })?;
+            h.navigate(Transition::Visit(key.clone(), Entry::Activate, None))?;
         } else {
             h.cue = Some(ServiceCue::Error);
         }
-        Ok(DONE)
     };
     ui::cue(cue) => |h| {
-        h.cue = Some(
-            ServiceCue::try_from(i16::try_from(cue).map_err(|_| "invalid cue")?)
-                .map_err(|_| "unknown menu cue")?,
-        );
-        Ok(DONE)
+        let value = i16::try_from(cue).map_err(|_| "invalid cue")?;
+        h.cue = Some(ServiceCue::try_from(value).map_err(|_| "unknown menu cue")?);
     };
     ui::button(action: ACTION) => |h| {
         let key = self::action(action);

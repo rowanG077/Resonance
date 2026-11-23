@@ -1,5 +1,7 @@
 use super::*;
-use resonance_content::menu_data::{ExEffect, ExSkillData, ExStatBonus};
+use resonance_content::menu_data::{
+    CharacterExSkills, ExEffect, ExSkillData, ExStatBonus, ex_effect,
+};
 
 pub(super) fn skill_allowed(choices: &[[ExSkillKey; 4]; 4], level: u8, skill: &ExSkillKey) -> bool {
     match level {
@@ -8,63 +10,43 @@ pub(super) fn skill_allowed(choices: &[[ExSkillKey; 4]; 4], level: u8, skill: &E
         _ => false,
     }
 }
+fn accepts_skill(
+    board: &CharacterExSkills,
+    skills: &[Option<ExSkillKey>; 4],
+    slot: usize,
+    level: u8,
+    skill: &ExSkillKey,
+) -> bool {
+    skill_allowed(&board.levels, level, skill)
+        && skills
+            .iter()
+            .enumerate()
+            .all(|(i, other)| i == slot || other.as_ref() != Some(skill))
+}
+
 impl Member {
-    pub fn ex_board<'a>(
-        &'a self,
-        data: &'a ExSkillData,
-    ) -> Option<&'a resonance_content::menu_data::CharacterExSkills> {
+    pub fn ex_board<'a>(&'a self, data: &'a ExSkillData) -> Option<&'a CharacterExSkills> {
         self.battle_form()
             .map(|form| &form.ex_skills.board)
             .or_else(|| data.characters.get(&self.character))
     }
-    pub fn active_gems_mut(&mut self) -> &mut [u8; 4] {
-        self.doll_progress
-            .as_mut()
-            .map_or(&mut self.ex_gems, |d| &mut d.gems)
-    }
+
     pub fn clear_recent_compounds(&mut self) {
-        self.doll_progress
-            .as_mut()
-            .map_or(&mut self.recent_compound_ex_skills, |d| &mut d.recent)
-            .clear();
-    }
-    pub fn active_skills(&self) -> &[Option<ExSkillKey>; 4] {
-        self.doll_progress
-            .as_ref()
-            .map_or(&self.ex_skills, |d| &d.skills)
+        self.recent_compounds_mut().clear();
     }
 
-    pub fn active_gems(&self) -> &[u8; 4] {
-        self.doll_progress
-            .as_ref()
-            .map_or(&self.ex_gems, |d| &d.gems)
-    }
-
-    pub fn active_skills_mut(&mut self) -> &mut [Option<ExSkillKey>; 4] {
-        self.doll_progress
-            .as_mut()
-            .map_or(&mut self.ex_skills, |d| &mut d.skills)
-    }
-
-    pub fn known_compounds(&self) -> &BTreeSet<ExSkillKey> {
-        self.doll_progress
-            .as_ref()
-            .map_or(&self.compound_ex_skills, |d| &d.compounds)
-    }
-
-    pub fn recent_compounds(&self) -> &BTreeSet<ExSkillKey> {
-        self.doll_progress
-            .as_ref()
-            .map_or(&self.recent_compound_ex_skills, |d| &d.recent)
+    fn equipped_compounds<'a>(
+        &'a self,
+        data: &'a ExSkillData,
+    ) -> impl Iterator<Item = &'a ExSkillKey> {
+        self.ex_board(data)
+            .into_iter()
+            .flat_map(|board| board.equipped_compounds(self.active_skills()))
+            .map(|(key, _)| key)
     }
 
     pub fn discover_compounds(&mut self, data: &ExSkillData) -> bool {
-        let rows: Vec<_> = self
-            .ex_board(data)
-            .into_iter()
-            .flat_map(|owner| owner.equipped_compounds(self.active_skills()))
-            .map(|(i, _)| i.clone())
-            .collect();
+        let rows: Vec<_> = self.equipped_compounds(data).cloned().collect();
         let (known, recent) = match &mut self.doll_progress {
             Some(doll) => (&mut doll.compounds, &mut doll.recent),
             None => (
@@ -78,11 +60,9 @@ impl Member {
     }
 
     pub fn active_compound_ex(&self, data: &ExSkillData) -> Vec<ExSkillKey> {
-        self.ex_board(data)
-            .into_iter()
-            .flat_map(|owner| owner.equipped_compounds(self.active_skills()))
-            .filter(|(key, _)| self.known_compounds().contains(*key))
-            .map(|(key, _)| key.clone())
+        self.equipped_compounds(data)
+            .filter(|id| self.known_compounds().contains(*id))
+            .cloned()
             .collect()
     }
     /// Equipped skills and matching compounds take effect before discovery.
@@ -90,19 +70,24 @@ impl Member {
         &'a self,
         data: &'a ExSkillData,
     ) -> impl Iterator<Item = &'a ExSkillKey> {
-        self.active_skills().iter().flatten().chain(
-            self.ex_board(data)
-                .into_iter()
-                .flat_map(|owner| owner.equipped_compounds(self.active_skills()))
-                .map(|(key, _)| key),
-        )
+        self.active_skills()
+            .iter()
+            .flatten()
+            .chain(self.equipped_compounds(data))
     }
-    pub fn has_ex_effect(&self, effect: ExEffect) -> bool {
-        self.rules.as_ref().is_some_and(|rules| {
-            self.equipped_ex(&rules.ex_skills)
-                .any(|key| rules.ex_skills.skills[key].effects.contains(&effect))
+    /// Includes equipped compound effects even before their discovery notice.
+    pub fn ex_effects(&self) -> impl Iterator<Item = ExEffect> + '_ {
+        self.rules.iter().flat_map(move |rules| {
+            let data = &rules.ex_skills;
+            self.equipped_ex(data)
+                .flat_map(move |key| data.skills[key].effects.iter().copied())
         })
     }
+
+    pub fn has_ex_effect(&self, effect: ExEffect) -> bool {
+        self.ex_effects().any(|e| e == effect)
+    }
+
     pub(super) fn ex_bonuses<'a>(
         &'a self,
         data: Option<&'a ExSkillData>,
@@ -142,16 +127,15 @@ impl Member {
                 self.character
             );
         }
+        let mut slots = self.ex_gems.iter().zip(&self.ex_skills).enumerate();
+        let valid = |(i, (&level, key)): (usize, (&u8, &Option<ExSkillKey>))| {
+            level <= 5
+                && key
+                    .as_ref()
+                    .is_none_or(|id| accepts_skill(owner, &self.ex_skills, i, level, id))
+        };
         ensure!(
-            self.ex_gems
-                .iter()
-                .zip(&self.ex_skills)
-                .enumerate()
-                .all(|(slot, (&level, key))| level <= 5
-                    && key
-                        .as_ref()
-                        .is_none_or(|key| skill_allowed(&owner.levels, level, key)
-                            && !self.ex_skills[..slot].contains(&Some(key.clone()))))
+            slots.all(valid)
                 && self
                     .compound_ex_skills
                     .iter()
@@ -167,26 +151,20 @@ impl Member {
 }
 impl Party {
     pub fn has_ex_effect(&self, effect: ExEffect) -> bool {
-        self.formation
-            .iter()
-            .filter_map(|key| self.member(key))
+        self.active_members()
             .any(|member| member.has_ex_effect(effect))
     }
     pub(crate) fn evade_field_encounter(
         &self,
-        data: &resonance_content::menu_data::MenuData,
+        data: &MenuData,
         random: &mut impl FnMut() -> u32,
     ) -> bool {
-        use resonance_content::menu_data::ex_effect::ENCOUNTER_EVASION;
-        self.formation
-            .iter()
-            .filter_map(|key| self.member(key))
-            .find(|member| member.has_ex_effect(ENCOUNTER_EVASION))
+        self.active_members()
+            .find(|member| member.has_ex_effect(ex_effect::ENCOUNTER_EVASION))
             .is_some_and(|member| (random() % 101) * 3 < u32::from(member.stats(data).luck) * 2)
     }
     pub fn step_encounter_modifier(&mut self, tick: u32) {
-        let extended =
-            self.has_ex_effect(resonance_content::menu_data::ex_effect::HOLY_BOTTLE_DURATION);
+        let extended = self.has_ex_effect(ex_effect::HOLY_BOTTLE_DURATION);
         if let Some(modifier) = &mut self.encounter_modifier {
             if modifier.rate == 1 && extended && !tick.is_multiple_of(2) {
                 return;
@@ -236,7 +214,7 @@ impl Party {
         Ok(self.change_item(data, item, 1)?.then(|| item.clone()))
     }
     pub fn field_movement_multiplier(&self) -> f32 {
-        if self.has_ex_effect(resonance_content::menu_data::ex_effect::FIELD_MOBILITY) {
+        if self.has_ex_effect(ex_effect::FIELD_MOBILITY) {
             1.35
         } else {
             1.
@@ -268,7 +246,7 @@ impl Party {
             return Ok(false);
         }
         let item = &rules.gem_items[usize::from(level - 1)];
-        if self.items.get(item).copied().unwrap_or(0) == 0 {
+        if self.item_count(item) == 0 {
             return Ok(false);
         }
         self.change_item(session, item, -1)?;
@@ -301,13 +279,7 @@ impl Party {
         else {
             return Err("missing EX skill rules".into());
         };
-        if !skill_allowed(&board.levels, level, skill)
-            || target
-                .active_skills()
-                .iter()
-                .flatten()
-                .any(|key| key == skill)
-        {
+        if !accepts_skill(board, target.active_skills(), slot, level, skill) {
             return Ok(false);
         }
         let target = &mut self.members[member];
@@ -340,12 +312,7 @@ impl Party {
                 .get(&target.character)
                 .ok_or("missing character EX rules")?;
             if let Some(key) = &skill
-                && (!skill_allowed(&owner.levels, level, key)
-                    || target
-                        .ex_skills
-                        .iter()
-                        .enumerate()
-                        .any(|(other, equipped)| other != slot && equipped.as_ref() == Some(key)))
+                && !accepts_skill(owner, &target.ex_skills, slot, level, key)
             {
                 return Ok(false);
             }

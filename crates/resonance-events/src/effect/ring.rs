@@ -9,6 +9,15 @@ use crate::{
 };
 
 const PROJECTILE_GLOW_UV: [f32; 4] = [0., 64. / 256., 64. / 256., 128. / 256.];
+fn projectile_glow(size: f32, lifetime: u32, [r, g, b]: [u8; 3]) -> BillboardEffect {
+    BillboardEffect {
+        rgba: [r, g, b, 255],
+        uv: Some(PROJECTILE_GLOW_UV),
+        blend: Some(super::Blend::Additive),
+        ..sprite(super::GLOW_SPRITE, size, lifetime)
+    }
+}
+
 const PULSE_INTERVAL: u32 = 4;
 const MIN_DARKNESS_IMPACT_SIZE: f32 = 64.;
 
@@ -95,27 +104,16 @@ impl Visuals<'_> {
             .to_degrees()
     }
     fn projectile(&mut self, kind: SorcerersRing, age: i32, impact: bool) {
-        let water = kind == SorcerersRing::Water;
-        let ice = kind == SorcerersRing::Ice;
-        let large = ice || kind == SorcerersRing::LongRangeFire;
-        let outer = if water {
-            [0, 255, 255]
-        } else if ice {
-            [10, 10, 255]
-        } else {
-            [255, 10, 10]
+        use SorcerersRing::*;
+        let water = kind == Water;
+        let ice = kind == Ice;
+        let large = matches!(kind, Ice | LongRangeFire);
+        let (outer, inner) = match kind {
+            Ice if impact => return self.ice_burst(),
+            Water => ([0, 255, 255], [0, 255, 255]),
+            Ice => ([10, 10, 255], [255; 3]),
+            _ => ([255, 10, 10], [255, 255, 10]),
         };
-        let inner = if water {
-            outer
-        } else if ice {
-            [255; 3]
-        } else {
-            [255, 255, 10]
-        };
-        if impact && ice {
-            self.ice_burst();
-            return;
-        }
         if !impact {
             if large {
                 self.helix(ice, age);
@@ -126,32 +124,21 @@ impl Visuals<'_> {
                 [(30., 9, -3., outer), (15., 5, -2., inner)]
             };
             for (size, lifetime, shrink, rgb) in sizes {
-                let mut glow = sprite(super::GLOW_SPRITE, size + self.variation(16), lifetime);
-                glow.uv = Some(PROJECTILE_GLOW_UV);
-                glow.rgba = [rgb[0], rgb[1], rgb[2], 255];
-                glow.blend = Some(crate::effect::Blend::Additive);
+                let mut glow = projectile_glow(size + self.variation(16), lifetime, rgb);
                 glow.rotation[2] = self.variation(256);
                 glow.angular_velocity[2] = self.spin();
                 glow.size_delta = shrink;
                 self.add(glow);
             }
         }
-        for _ in 0..if impact { 16 } else { 2 } {
-            let size = if impact {
-                if water { 16. } else { 4. }
-            } else if large {
-                4.
-            } else {
-                1.
-            };
-            let mut spark = sprite(
-                super::GLOW_SPRITE,
-                size + self.variation(4),
-                if impact { 21 } else { 31 },
-            );
-            spark.rgba = [inner[0], inner[1], inner[2], 255];
-            spark.uv = Some(PROJECTILE_GLOW_UV);
-            spark.blend = Some(crate::effect::Blend::Additive);
+        let (count, diameter, life) = match (impact, water, large) {
+            (true, true, _) => (16, 16., 21),
+            (true, false, _) => (16, 4., 21),
+            (false, _, true) => (2, 4., 31),
+            _ => (2, 1., 31),
+        };
+        for _ in 0..count {
+            let mut spark = projectile_glow(diameter + self.variation(4), life, inner);
             spark.velocity = if impact {
                 std::array::from_fn(|i| {
                     let divisor = if i == 2 {
@@ -184,18 +171,12 @@ impl Visuals<'_> {
         const TURN_PER_SAMPLE: f32 = 8.;
         for sample in 0..SAMPLES {
             let angle = -(((age - 1) * SAMPLES + sample + 1) as f32 * TURN_PER_SAMPLE).to_radians();
-            let mut dot = sprite(super::GLOW_SPRITE, 8. + self.variation(16), 16);
-            dot.uv = Some(PROJECTILE_GLOW_UV);
-            dot.blend = Some(crate::effect::Blend::Additive);
+            let rgb = if ice { [10, 10, 80] } else { [252, 20, 20] };
+            let mut dot = projectile_glow(8. + self.variation(16), 16, rgb);
             dot.position =
                 std::array::from_fn(|i| self.shot.velocity[i] * sample as f32 / SAMPLES as f32);
             dot.position[0] += RADIUS * angle.cos();
             dot.position[2] += RADIUS * angle.sin();
-            dot.rgba = if ice {
-                [10, 10, 80, 255]
-            } else {
-                [252, 20, 20, 255]
-            };
             dot.fade = Fade::Linear(-17.);
             dot.rotation[2] = self.variation(256);
             dot.angular_velocity[2] = self.spin();
@@ -319,59 +300,36 @@ impl Visuals<'_> {
         self.world.random();
     }
     pub fn electric(&mut self, flying: bool, age: u32) {
-        let neutral = [64, 64, 64];
+        use super::{ELECTRIC_ARC_SPRITE as ARC, ORB_SPRITE as ORB};
         let blue = [1, 1, 63];
-        let layers: &[_] = if flying {
-            &[
-                (true, super::ORB_SPRITE, 40., 16, 2, neutral, 255),
-                (true, super::ORB_SPRITE, 80., 16, 4, blue, 224),
-                (
-                    age % 2 == 1,
-                    super::ELECTRIC_ARC_SPRITE,
-                    30.,
-                    32,
-                    5,
-                    blue,
-                    255,
-                ),
-            ]
+        let tick = self.world.effect_tick;
+        let spin = self.spin();
+        let mut layer = |recipe, size, life, alpha, rgb: [u8; 3], spin| {
+            let mut p = super::emission::electric(
+                &mut self.world.random_state,
+                recipe,
+                size,
+                life,
+                alpha,
+                spin,
+            );
+            p.rgba[..3].copy_from_slice(&rgb);
+            self.add(p);
+        };
+        if flying {
+            layer(ORB, 40., 2, 255, [64; 3], spin);
+            layer(ORB, 80., 4, 224, blue, 0.);
+            if age % 2 == 1 {
+                layer(ARC, 30., 5, 255, blue, spin);
+            }
         } else {
             // Activation scripts pause the orb lifetime, but its light keeps moving.
-            &[
-                (
-                    self.world.effect_tick.is_multiple_of(PULSE_INTERVAL),
-                    super::ORB_SPRITE,
-                    80.,
-                    16,
-                    3,
-                    neutral,
-                    224,
-                ),
-                (
-                    self.world.effect_tick.is_multiple_of(2),
-                    super::ELECTRIC_ARC_SPRITE,
-                    100.,
-                    32,
-                    9,
-                    blue,
-                    224,
-                ),
-            ]
-        };
-        for &(emit, recipe, size, jitter, lifetime, rgb, alpha) in layers {
-            if !emit {
-                continue;
+            if tick.is_multiple_of(PULSE_INTERVAL) {
+                layer(ORB, 80., 3, 224, [64; 3], spin);
             }
-            let mut particle = sprite(recipe, size + self.variation(jitter), lifetime);
-            particle.rgba = [rgb[0], rgb[1], rgb[2], alpha];
-            particle.size_delta = -3.;
-            particle.rotation[2] = self.variation(256);
-            particle.angular_velocity[2] = if flying && recipe == super::ORB_SPRITE && rgb == blue {
-                0.
-            } else {
-                self.spin()
-            };
-            self.add(particle);
+            if tick.is_multiple_of(2) {
+                layer(ARC, 100., 9, 224, blue, spin);
+            }
         }
     }
 

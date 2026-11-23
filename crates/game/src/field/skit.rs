@@ -4,7 +4,6 @@ use resonance_content::skit::{
     SkitCatalog, SkitTrigger,
     document::{Key, Location},
 };
-use resonance_events::input::Button;
 use symphonia_constants::GlobalId;
 #[cfg(test)]
 mod availability_tests;
@@ -31,9 +30,7 @@ pub(crate) struct Skits {
     control_ticks: u32,
     checked_entry: bool,
     selected: Option<Key>,
-    remaining: u16,
-    opacity: u8,
-    text_opacity: u8,
+    notice: prompt::Notice,
     visible: bool,
 }
 pub(crate) fn clear_finished_request(world: &mut resonance_events::GameWorld) {
@@ -52,10 +49,7 @@ impl Skits {
     }
 
     pub fn reset(&mut self) {
-        *self = Self {
-            control_ticks: 0,
-            ..self.next_field()
-        };
+        *self = Self::new(self.data.clone());
     }
 
     pub fn new(data: Option<Arc<SkitCatalog>>) -> Self {
@@ -81,8 +75,8 @@ impl Skits {
         self.visible.then_some(SkitPrompt {
             key,
             title: &skit.title,
-            opacity: self.opacity,
-            text_opacity: self.text_opacity,
+            opacity: self.notice.opacity,
+            text_opacity: self.notice.text_opacity,
             title_visible: true,
         })
     }
@@ -105,9 +99,7 @@ impl Skits {
             .queue_skit(prompt.key.clone(), true, false)
             .map_err(anyhow::Error::msg)?;
         self.visible = false;
-        self.remaining = 0;
-        self.opacity = 0;
-        self.text_opacity = 0;
+        self.notice = Default::default();
         Ok(true)
     }
 
@@ -128,12 +120,7 @@ impl Skits {
             self.reset();
             return Ok(());
         }
-        if !free_control
-            || !world.input_enabled
-            || world.field_transition.is_some()
-            || world.world_transition.is_some()
-            || world.blocked_by_movie()
-        {
+        if !free_control || !world.input_enabled || !super::scene_active(world) {
             return Ok(());
         }
         let (Some(data), Some(party)) = (&self.data, &world.party) else {
@@ -148,12 +135,12 @@ impl Skits {
         let active = self.selected.as_ref();
         let candidates = if entry || refresh {
             0..data.definitions.len()
-        } else if self.remaining > 0
+        } else if self.notice.remaining > 0
             && let Some(index) = active.and_then(|key| data.definitions.resolve(key).ok())
         {
             index..index + 1
         } else {
-            self.opacity = 0;
+            self.notice.opacity = 0;
             return Ok(());
         };
         let story = resonance_events::script_global(events.memory(), GlobalId::Story.into())?;
@@ -210,60 +197,11 @@ impl Skits {
         }
         if let Some((_, key)) = best {
             self.selected = Some(key.clone());
-            self.remaining = HOLD_TICKS;
+            self.notice.remaining = HOLD_TICKS;
         } else if !selected_valid {
-            self.remaining = 0;
+            self.notice.remaining = 0;
         }
-        if self.remaining == 0 {
-            self.opacity = 0;
-            return Ok(());
-        }
-        self.visible = true;
-        self.opacity = if self.remaining < 20 {
-            self.opacity.saturating_sub(12)
-        } else {
-            self.opacity.saturating_add(8)
-        };
-        self.text_opacity = if self.remaining < 20 {
-            (self.remaining * 12) as u8
-        } else {
-            255
-        };
-        self.remaining -= 1;
-        Ok(())
-    }
-}
-
-pub use crate::skit::{Playback, Prepared};
-impl FieldSession {
-    pub fn pending_skit(&self) -> Option<&resonance_events::skit::Request> {
-        self.events
-            .world
-            .skit_request
-            .as_ref()
-            .filter(|request| request.operation.is_pending())
-    }
-    pub fn activate_skit(&mut self, prepared: Prepared) -> Result<()> {
-        ensure!(self.active_skit.is_none(), "another skit is active");
-        self.active_skit = Some(Playback::start_pending(&prepared, &mut self.events)?);
-        Ok(())
-    }
-    pub(super) fn step_skit(&mut self, input: FieldInput) -> Result<()> {
-        let skit = self.active_skit.as_mut().context("skit is not active")?;
-        if skit.step(
-            &mut self.events,
-            crate::skit::Input {
-                confirm: input.pressed(Button::Accept),
-                skip_dialogue: input.skip_dialogue,
-                cancel: input.pressed(Button::Cancel),
-                direction: -stick_axis(input.direction[1]),
-                accelerate: input.held_buttons.contains(Button::Accept) || input.skip_dialogue,
-                skip: input.pressed(Button::Menu) || input.pressed(Button::Start),
-            },
-        )? {
-            self.active_skit = None;
-            self.skits.reset();
-        }
+        self.visible = self.notice.step(true);
         Ok(())
     }
 }

@@ -45,11 +45,8 @@ fn empty_basket(ids: impl IntoIterator<Item = items::Key>) -> Vec<Row> {
 }
 
 impl Shop {
-    pub(crate) fn fork_for_prediction(&self, fork: &mut resonance_events::OperationFork) -> Self {
-        let mut next = self.clone();
-        next.operation = fork.fork(&self.operation);
-        next
-    }
+    service::vendor!(Shop, "menus/shop", Shop, commit);
+
     pub fn open(
         id: resonance_content::menu_data::world_map::ShopKey,
         resources: Arc<Resources>,
@@ -81,15 +78,7 @@ impl Shop {
             equipment_requested: false,
             clock: Default::default(),
         };
-        service.scripts = Some(
-            External::open_service(
-                &resources,
-                "menus/shop",
-                ServiceView::Shop(&service, party),
-                ui,
-            )
-            .inspect_err(|_| service.operation.cancel())?,
-        );
+        service.start(party, ui)?;
         party.travel.visited_shops.insert(service.id.clone());
         party
             .travel
@@ -245,31 +234,6 @@ impl Shop {
         });
         party.spent_gald = party.spent_gald.min(999_999_999);
         Ok(())
-    }
-
-    pub fn step(&mut self, input: FieldInput, party: &mut Party) -> Result<Option<ServiceCue>> {
-        let mut scripts = self.scripts.take();
-        let tick = service::step(
-            &mut scripts,
-            input,
-            &self.operation,
-            ServiceView::Shop(self, party),
-            self.closed,
-        );
-        self.scripts = scripts;
-        let tick = tick.inspect_err(|_| self.operation.cancel())?;
-        self.closed = tick.closed;
-        self.clock
-            .advance(input, !matches!(tick.request, service::Request::Idle));
-        if let service::Request::Shop(order) = tick.request {
-            self.commit(order, party)
-                .inspect_err(|_| self.operation.cancel())?;
-        }
-        Ok(tick.cue)
-    }
-
-    pub(crate) fn directions(&self, input: FieldInput) -> [bool; 6] {
-        self.clock.directions(input)
     }
 
     fn commit(&mut self, order: Order, party: &mut Party) -> Result<()> {

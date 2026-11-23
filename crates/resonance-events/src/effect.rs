@@ -142,7 +142,7 @@ pub enum RefractionImage {
 impl RefractionPulse {
     /// A stationary ripple starts in the ground plane. Emitters can attach
     /// ownership, rotate it toward the camera or animate the pulse's size.
-    pub(crate) fn ripple(position: [f32; 3], born: u32, lifetime: u32) -> Self {
+    pub fn ripple(position: [f32; 3], born: u32, lifetime: u32) -> Self {
         Self {
             draw_order: 0,
             operation: None,
@@ -198,10 +198,24 @@ impl RefractionPulse {
 /// order. Nothing else can retire an effect until the batch has been inserted.
 pub(crate) struct DrawSlots {
     occupied: [bool; BILLBOARD_LIMIT],
+    used: usize,
     cursor: usize,
 }
 
 impl DrawSlots {
+    pub(crate) fn emit(
+        &mut self,
+        world: &mut crate::GameWorld,
+        mut p: BillboardEffect,
+    ) -> Result<(), String> {
+        p.born = world.tick;
+        world.emit_billboard_in(p, self)?;
+        Ok(())
+    }
+
+    fn available(&self) -> usize {
+        BILLBOARD_LIMIT.saturating_sub(self.used)
+    }
     fn take(&mut self, alive: bool) -> Result<usize, String> {
         while self.occupied.get(self.cursor) == Some(&true) {
             self.cursor += 1;
@@ -212,6 +226,7 @@ impl DrawSlots {
         }
         // A birth that expires immediately leaves its slot available.
         self.cursor += usize::from(alive);
+        self.used += usize::from(alive);
         Ok(order)
     }
 }
@@ -279,9 +294,13 @@ impl crate::GameWorld {
     }
 
     pub(crate) fn step_ring_stations(&mut self) -> Result<(), String> {
+        if self.station_transfers.is_empty() && !self.actors.values().any(|a| a.ring_station) {
+            return Ok(());
+        }
+        let mut slots = self.effect_slots(|_| self.tick);
         let mut transfers = std::mem::take(&mut self.station_transfers);
         for transfer in &mut transfers {
-            transfer.update(self)?;
+            transfer.update(self, &mut slots)?;
         }
         let stations: Vec<_> = self
             .actors
@@ -300,59 +319,32 @@ impl crate::GameWorld {
             .collect();
         let turn = self.effect_tick as f32 * 4.;
         for (position, rgb) in stations {
-            let tint = |alpha| [rgb[0], rgb[1], rgb[2], alpha];
-            let neutral = |alpha| [NEUTRAL_TINT, NEUTRAL_TINT, NEUTRAL_TINT, alpha];
-            for (recipe, lifetime, base, mask, rgba, fade, rotation, blend) in [
-                (STATION_GLOW_SPRITE, 2, 48, 7, tint(64), -16., 0., None),
-                (
-                    STATION_GLOW_SPRITE,
-                    3,
-                    40,
-                    3,
-                    tint(128),
-                    -64.,
-                    0.,
-                    Some(Blend::Alpha),
-                ),
-                (
-                    STATION_HALO_SPRITE,
-                    5,
-                    80,
-                    3,
-                    neutral(255),
-                    -48.,
-                    turn,
-                    None,
-                ),
-                (
-                    STATION_HALO_SPRITE,
-                    5,
-                    80,
-                    3,
-                    neutral(255),
-                    -48.,
-                    -turn * 2.,
-                    None,
-                ),
+            let [r, g, b] = rgb;
+            for (life, size, mask, alpha, fade, blend) in [
+                (2, 48, 7, 64, -16., None),
+                (3, 40, 3, 128, -64., Some(Blend::Alpha)),
             ] {
-                let size = (base + (self.random() & mask)) as f32;
-                self.emit_billboard(BillboardEffect {
-                    palette: (recipe == STATION_HALO_SPRITE).then_some(u16::from(NEUTRAL_PALETTE)),
-                    recipe,
-                    born: self.tick,
-                    lifetime,
-                    position,
-                    rotation: [0., 0., rotation],
-                    size: [size; 2],
-                    rgba,
-                    fade: Fade::Linear(fade),
-                    blend,
-                    ..Default::default()
-                })?;
+                let size = (size + (self.random() & mask)) as f32;
+                let mut glow = emission::sprite(STATION_GLOW_SPRITE, size, life);
+                glow.position = position;
+                glow.rgba = [r, g, b, alpha];
+                glow.fade = Fade::Linear(fade);
+                glow.blend = blend;
+                slots.emit(self, glow)?;
+            }
+            for spin in [turn, -turn * 2.] {
+                let size = (80 + (self.random() & 3)) as f32;
+                let mut halo = emission::sprite(STATION_HALO_SPRITE, size, 5);
+                halo.position = position;
+                halo.palette = Some(u16::from(NEUTRAL_PALETTE));
+                halo.rotation[2] = spin;
+                halo.rgba[3] = 255;
+                halo.fade = Fade::Linear(-48.);
+                slots.emit(self, halo)?;
             }
         }
         for transfer in &transfers {
-            transfer.draw(self)?;
+            transfer.draw(self, &mut slots)?;
         }
         transfers.retain(|transfer| transfer.operation.is_pending());
         self.station_transfers = transfers;
@@ -400,6 +392,7 @@ impl crate::GameWorld {
     }
     pub(crate) fn effect_slots(&self, tick: impl Fn(usize) -> u32) -> DrawSlots {
         let mut occupied = [false; BILLBOARD_LIMIT];
+        let mut used = 0;
         // Deferred births may reuse particles that finish drawing this update.
         for order in self
             .billboards
@@ -414,9 +407,11 @@ impl crate::GameWorld {
             )
         {
             occupied[order] = true;
+            used += 1;
         }
         DrawSlots {
             occupied,
+            used,
             cursor: 0,
         }
     }
@@ -720,16 +715,11 @@ pub(crate) enum BillboardController {
     Orbit(crate::emitter::Orbit),
     Guided(crate::emitter::orbiting::Guided),
     Stretch([f32; 2]),
-    Scatter {
-        direction: [f32; 3],
-        speed: f32,
-        planar: bool,
-        wandering: bool,
-    },
     Drift {
         direction: [f32; 3],
         speed: f32,
-        spatial: bool,
+        rise: f32,
+        motion: crate::emitter::scatter::Drift,
     },
     Accelerate {
         multiplier: f32,
@@ -837,6 +827,28 @@ impl Default for BillboardEffect {
 }
 
 impl BillboardEffect {
+    /// Stretch, orbit and view offsets already affect the first draw. The
+    /// caller supplies the camera direction at the appropriate sampling time.
+    pub(crate) fn place(&mut self, age: u32, direction: [f32; 3]) {
+        match &self.controller {
+            Some(BillboardController::Stretch(growth)) => {
+                for (size, growth) in self.size.iter_mut().zip(growth) {
+                    *size += *growth;
+                }
+                if age == 0 {
+                    self.step();
+                }
+            }
+            Some(BillboardController::Orbit(orbit)) => self.position = orbit.position(age),
+            Some(BillboardController::CameraOffset {
+                center, distance, ..
+            }) => {
+                self.position = std::array::from_fn(|i| center[i] - direction[i] * distance);
+            }
+            _ => {}
+        }
+    }
+
     pub fn poison(position: [f32; 3], size: f32, speed: f32, born: u32) -> Self {
         Self {
             recipe: ORB_SPRITE,
@@ -910,18 +922,25 @@ fn motion_delta(velocity: [f32; 3], speed: f32, normalized: bool) -> [f32; 3] {
     }
 }
 
+// Motion and trail sampling must consume random draws in visual slot order.
+fn draw_order<T: std::ops::Deref<Target = BillboardEffect>>(
+    effects: impl Iterator<Item = T>,
+) -> Vec<T> {
+    let mut effects: Vec<_> = effects.collect();
+    effects.sort_unstable_by_key(|e| e.draw_order);
+    effects
+}
+
 impl crate::GameWorld {
     pub(crate) fn initialize_billboards(&mut self) {
-        let mut effects: Vec<_> = self
+        let pending = self
             .billboards
             .values_mut()
             .filter(|effect| {
                 effect.born <= self.tick
                     && matches!(&effect.controller, Some(BillboardController::Flutter(f)) if f.initial_variation.is_some())
-            })
-            .collect();
-        effects.sort_unstable_by_key(|effect| effect.draw_order);
-        for effect in effects {
+            });
+        for effect in draw_order(pending) {
             if let Some(BillboardController::Flutter(flutter)) = &mut effect.controller {
                 flutter.initialize(&mut effect.rotation, &mut || {
                     crate::world::random(&mut self.random_state)
@@ -931,55 +950,34 @@ impl crate::GameWorld {
     }
 
     pub(crate) fn step_wandering_billboards(&mut self) {
-        let mut effects: Vec<_> = self.billboards.values_mut().collect();
-        effects.sort_unstable_by_key(|effect| effect.draw_order);
-        for effect in effects {
-            type Change = fn(&mut [f32; 3], &mut u32);
-            let (direction, speed, change, rise) = match &mut effect.controller {
-                Some(BillboardController::Scatter {
-                    direction,
-                    speed,
-                    planar,
-                    wandering,
-                }) => (
-                    direction,
-                    *speed,
-                    wandering.then_some(crate::emitter::scatter::wander as Change),
-                    f32::from(*planar) * crate::emitter::scatter::RISE_PER_TICK,
-                ),
-                Some(BillboardController::Drift {
-                    direction,
-                    speed,
-                    spatial,
-                }) => (
-                    direction,
-                    *speed,
-                    Some(if *spatial {
-                        crate::emitter::scatter::diffuse as Change
-                    } else {
-                        crate::emitter::scatter::drift as Change
-                    }),
-                    0.,
-                ),
-                _ => continue,
+        for effect in draw_order(self.billboards.values_mut()) {
+            let Some(BillboardController::Drift {
+                direction,
+                speed,
+                rise,
+                motion,
+            }) = &mut effect.controller
+            else {
+                continue;
             };
             let born = effect.born == self.tick;
-            if born && let Some(change) = change {
-                change(direction, &mut self.random_state);
-                let velocity = emission::normalized(*direction).map(|v| v * speed);
-                for (position, velocity) in effect.position.iter_mut().zip(velocity) {
-                    *position += velocity;
+            let turns = !matches!(motion, crate::emitter::scatter::Drift::Fixed);
+            let velocity = |v| emission::normalized(v).map(|v| v * *speed);
+            // Wandering particles take one extra step before presentation.
+            if born && turns {
+                motion.turn(direction, &mut self.random_state);
+                for (p, v) in effect.position.iter_mut().zip(velocity(*direction)) {
+                    *p += v;
                 }
             }
-            if !born || change.is_some() {
-                direction[2] += rise;
-                if let Some(change) = change {
-                    change(direction, &mut self.random_state);
-                }
+            if !born || turns {
+                direction[2] += *rise;
+                motion.turn(direction, &mut self.random_state);
             }
-            effect.velocity = emission::normalized(*direction).map(|v| v * speed);
+            effect.velocity = velocity(*direction);
         }
     }
+
     pub(crate) fn step_billboards(&mut self, effect_tick: u32) {
         let direction = self.field_camera.as_ref().map_or([0.; 3], |camera| {
             let delta = [
@@ -991,9 +989,7 @@ impl crate::GameWorld {
             delta.map(|v| if length == 0. { 0. } else { v / length })
         });
         self.billboards.retain(|_, effect| effect.alive(self.tick));
-        let mut effects: Vec<_> = self.billboards.values_mut().collect();
-        effects.sort_unstable_by_key(|effect| effect.draw_order);
-        for effect in effects {
+        for effect in draw_order(self.billboards.values_mut()) {
             if self.tick <= effect.born {
                 continue;
             }
@@ -1003,15 +999,8 @@ impl crate::GameWorld {
                     effect.rgba[3] -= (u32::from(effect.rgba[3]) / remaining) as u8;
                 }
             }
+            effect.place(self.tick - effect.born, direction);
             match &mut effect.controller {
-                Some(BillboardController::Stretch(growth)) => {
-                    for (size, growth) in effect.size.iter_mut().zip(growth) {
-                        *size += *growth;
-                    }
-                }
-                Some(BillboardController::Orbit(orbit)) => {
-                    effect.position = orbit.position(self.tick.saturating_sub(effect.born));
-                }
                 Some(BillboardController::Guided(guided)) => {
                     if let Some((velocity, lifetime)) = guided.step(&mut effect.position) {
                         effect.velocity = velocity;
@@ -1040,17 +1029,15 @@ impl crate::GameWorld {
                     ]);
                 }
                 Some(BillboardController::CameraOffset {
-                    emitter,
-                    center,
+                    emitter: Some((id, instance)),
                     distance,
+                    ..
                 }) => {
-                    effect.position = std::array::from_fn(|i| center[i] - direction[i] * *distance);
-                    if let Some(offset) = emitter
-                        .and_then(|(id, instance)| {
-                            self.actors.get(&id).filter(|a| a.instance == instance)
-                        })
-                        .and_then(|a| a.emitter.as_ref())
-                        .and_then(crate::emitter::Emitter::camera_offset)
+                    if let Some(offset) = self
+                        .actors
+                        .get(id)
+                        .filter(|a| a.instance == *instance)
+                        .and_then(|a| a.emitter.as_ref()?.camera_offset())
                     {
                         *distance = offset;
                     }
@@ -1060,8 +1047,7 @@ impl crate::GameWorld {
                         *velocity = *velocity * *multiplier + *delta;
                     }
                 }
-                Some(BillboardController::Scatter { .. } | BillboardController::Drift { .. })
-                | None => {}
+                _ => {}
             }
             effect.step();
         }
@@ -1071,9 +1057,7 @@ impl crate::GameWorld {
 
     pub(crate) fn emit_orbit_trails(&mut self) -> Result<(), String> {
         let mut trails = Vec::new();
-        let mut effects: Vec<_> = self.billboards.values().collect();
-        effects.sort_unstable_by_key(|effect| effect.draw_order);
-        for effect in effects {
+        for effect in draw_order(self.billboards.values()) {
             let Some(BillboardController::Orbit(orbit)) = &effect.controller else {
                 continue;
             };
@@ -1091,16 +1075,11 @@ impl crate::GameWorld {
                     [crate::world::random(&mut self.random_state) as usize % 3];
                 trail.palette = Some(crate::emitter::palette(palette, &mut self.random_state));
                 trail.rgba[..3].fill(NEUTRAL_TINT);
-                let spin = if crate::world::random(&mut self.random_state).is_multiple_of(2) {
-                    -3.
-                } else {
-                    3.
-                };
                 trail.born = self.tick;
                 trail.lifetime = 61;
                 trail.rgba[3] = 255;
                 trail.rotation = [0.; 3];
-                trail.angular_velocity[2] = spin;
+                trail.angular_velocity[2] = crate::emitter::signed(&mut self.random_state, 3.);
                 trail.fade = Fade::Linear(-10.);
                 trails.push((trail, effect.draw_order));
             }

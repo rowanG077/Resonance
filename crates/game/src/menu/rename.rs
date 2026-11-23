@@ -22,21 +22,13 @@ impl Rename {
         position: usize,
         glyph: Option<char>,
     ) -> Result<(), String> {
-        let mut chars = self.value.char_indices();
-        if let Some((start, _)) = chars.nth(position) {
-            let mut buffer = [0; 4];
-            let text: &str = match glyph {
-                Some(c) => c.encode_utf8(&mut buffer),
-                None => "",
-            };
-            self.value.replace_range(start..chars.offset(), text);
-        } else if let Some(c) = glyph
-            && position == self.value.chars().count()
-        {
-            self.value.push(c);
-        } else {
+        let count = self.value.chars().count();
+        if position > count || (position == count && glyph.is_none()) {
             return Err("invalid name editor cell".into());
         }
+        let mut buffer = [0; 4];
+        let text: &str = glyph.map_or("", |ch| ch.encode_utf8(&mut buffer));
+        super::strategy::replace_cell(&mut self.value, position, text, usize::MAX);
         Ok(())
     }
 }
@@ -44,7 +36,7 @@ impl Rename {
 impl Menu {
     pub fn character_name(&self, member: usize) -> &str {
         self.party().members[member]
-            .display_name(&self.resources.as_ref().unwrap().data)
+            .display_name(self.data())
             .expect("prepared character name")
     }
     pub fn full_name(&self, member: usize) -> anyhow::Result<String> {
@@ -68,16 +60,11 @@ impl Menu {
             .replace("{name}", &member.rendered_name(data, font)?))
     }
     pub fn can_rename(&self) -> bool {
-        self.checkpoint.as_ref().is_some_and(|c| {
-            self.resources.as_ref().is_some_and(|resources| {
-                c.progress().party.items.keys().any(|key| {
-                    resources
-                        .data
-                        .items
-                        .get(key)
-                        .is_some_and(|item| item.view == Some(menu_data::ItemView::NameEditor))
-                })
-            })
+        let Some((progress, data)) = self.field_state() else {
+            return false;
+        };
+        progress.party.items.keys().any(|key| {
+            data.items.get(key).and_then(|item| item.view) == Some(menu_data::ItemView::NameEditor)
         })
     }
     pub(super) fn open_rename(&mut self, character: usize) -> bool {
@@ -89,69 +76,6 @@ impl Menu {
             value: self.character_name(character).into(),
         };
         true
-    }
-
-    /// The button shortcut uses a localized preset, the restore command uses
-    /// the character's current saved name.
-    pub(super) fn restore_rename(&mut self, preset: bool) -> anyhow::Result<()> {
-        let data = &self
-            .resources
-            .as_ref()
-            .context("missing name resources")?
-            .data;
-        let member = self
-            .checkpoint
-            .as_ref()
-            .context("missing name checkpoint")?
-            .progress()
-            .party
-            .members
-            .get(self.drafts().rename.character)
-            .context("missing name editor character")?;
-        let value = if preset {
-            self.rename_data()?
-                .defaults
-                .get(&member.character)
-                .or_else(|| data.initial_names.get(&member.character))
-                .map(String::as_str)
-        } else {
-            member.display_name(data)
-        }
-        .context("missing name editor default")?
-        .to_owned();
-        self.drafts_mut().rename.value = value;
-        Ok(())
-    }
-
-    /// Validate the stored override independently of how the editor was driven.
-    pub(super) fn save_rename(&mut self) -> anyhow::Result<bool> {
-        let state = &self.scripts.drafts().rename;
-        if state.value.is_empty() || state.value.chars().any(char::is_control) || !self.can_rename()
-        {
-            return Ok(false);
-        }
-        let data = &self
-            .resources
-            .as_ref()
-            .context("missing name resources")?
-            .data;
-        let member = self
-            .checkpoint
-            .as_mut()
-            .context("missing name checkpoint")?
-            .progress_mut()
-            .party
-            .members
-            .get_mut(state.character)
-            .context("missing name editor character")?;
-        let initial = data
-            .initial_names
-            .get(&member.character)
-            .context("missing initial character name")?;
-        self.party_changed |= state.value != member.name.as_deref().unwrap_or(initial);
-        // Only the saved override has a twelve-character limit.
-        member.name = (state.value != *initial).then(|| state.value.chars().take(12).collect());
-        Ok(true)
     }
 }
 

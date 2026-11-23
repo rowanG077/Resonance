@@ -54,8 +54,14 @@ pub fn prepare_field_program(mut program: Program) -> Program {
     program
 }
 
-pub(crate) fn answer(value: impl Into<i32>) -> Result<NativeResult, String> {
+pub(crate) type Reply = Result<NativeResult, String>;
+pub(crate) const DONE: Reply = Ok(NativeResult::Continue(None));
+pub(crate) fn answer(value: impl Into<i32>) -> Reply {
     Ok(NativeResult::Continue(Some(value.into())))
+}
+
+fn xyz(a: &[i32], start: usize) -> [f32; 3] {
+    std::array::from_fn(|i| a[start + i] as f32)
 }
 
 fn require(ok: bool, what: &str) -> Result<(), String> {
@@ -101,6 +107,15 @@ fn sprite_property(
         _ => return None,
     })
 }
+impl Animation {
+    fn playback(&mut self, source: crate::animation::AnimationSource, rate: f32, flags: i32) {
+        self.source = source;
+        self.repeat = flags & i32::from(AnimationFlag::Once) == 0;
+        self.paused_rate = (flags & i32::from(AnimationFlag::Paused) != 0).then_some(rate);
+        self.rate = if self.paused_rate.is_some() { 0. } else { rate };
+    }
+}
+
 /// Escape Shift-JIS bytes and prefix leading digits with an underscore.
 fn exported_node_name(name: &str) -> Option<String> {
     use std::fmt::Write;
@@ -127,6 +142,20 @@ fn exported_node_name(name: &str) -> Option<String> {
 }
 
 impl NativeHost<'_> {
+    pub(crate) fn active_party(&self) -> Result<&crate::party::Party, String> {
+        self.world
+            .party
+            .as_ref()
+            .ok_or_else(|| "party is not initialized".into())
+    }
+
+    pub(crate) fn party_mut(&mut self) -> Result<&mut crate::party::Party, String> {
+        self.world
+            .party
+            .as_mut()
+            .ok_or_else(|| "party is not initialized".into())
+    }
+
     pub(super) fn character(
         &self,
         value: &NativeValue,
@@ -141,43 +170,34 @@ impl NativeHost<'_> {
         }
         self.resources.key(value)
     }
-    fn optional_actor(&self, value: &NativeValue) -> Result<Option<i32>, String> {
+    fn literal_actor(&self, value: &NativeValue) -> Result<Option<i32>, String> {
         match value {
-            NativeValue::Scalar(id) => Ok(Some(if *id == crate::CONTROLLED_ACTOR {
-                self.world.controlled_actor
-            } else {
-                *id
-            })),
+            NativeValue::Scalar(id) => Ok(Some(*id)),
             NativeValue::Asset(_) => self.world.party_actor(&self.character(value)?),
         }
     }
+
+    fn optional_actor(&self, value: &NativeValue) -> Result<Option<i32>, String> {
+        if *value == NativeValue::Scalar(crate::CONTROLLED_ACTOR) {
+            return Ok(Some(self.world.controlled_actor));
+        }
+        self.literal_actor(value)
+    }
+
     pub(super) fn actor_value(&self, value: &NativeValue) -> Result<i32, String> {
         self.optional_actor(value)?
             .ok_or_else(|| format!("{value:?} has no live party actor"))
     }
-    fn actor_query(
-        &mut self,
-        op: NativeCall,
-        args: &[NativeValue],
-        memory: &mut Memory,
-    ) -> Result<NativeResult, String> {
+    fn query_actor(&self, op: NativeCall, value: &NativeValue) -> Result<Option<i32>, String> {
         // Skit motion uses literal portrait IDs, even for the field leader alias.
-        let portrait_motion = op == NativeCall::IsActorMoving && self.world.skit.is_some();
-        let actor = match &args[0] {
-            NativeValue::Scalar(id) if portrait_motion => Some(*id),
-            value => self.optional_actor(value)?,
-        };
-        match actor {
-            Some(id) => self.actor_state(op, &[id], memory, args),
-            None => answer(0),
+        if op == NativeCall::IsActorMoving && self.world.skit.is_some() {
+            self.literal_actor(value)
+        } else {
+            self.optional_actor(value)
         }
     }
-    fn set_from_shade(
-        &mut self,
-        args: &[NativeValue],
-        memory: &mut Memory,
-    ) -> Result<NativeResult, String> {
-        let result = self.actor_property_values(NativeCall::SetActorProperty, args, memory)?;
+    fn set_from_shade(&mut self, args: &[NativeValue], _: &mut Memory) -> Reply {
+        let result = self.actor_property_values(NativeCall::SetActorProperty, args)?;
         // Keep the halved shade for property reads, but let equipment
         // use its own material under the field light.
         if self.resources.halve_actor_tint_writes
@@ -194,12 +214,7 @@ impl NativeHost<'_> {
         }
         Ok(result)
     }
-    fn actor_property_values(
-        &mut self,
-        op: NativeCall,
-        args: &[NativeValue],
-        memory: &mut Memory,
-    ) -> Result<NativeResult, String> {
+    fn actor_property_values(&mut self, op: NativeCall, args: &[NativeValue]) -> Reply {
         if let Some(NativeValue::Asset(asset)) = args.get(2) {
             let expected = match ActorProperty::try_from(args[1].as_scalar()?) {
                 Ok(ActorProperty::EnemyEventParameter0) => "encounter-pool",
@@ -211,19 +226,15 @@ impl NativeHost<'_> {
         if matches!(&args[0], NativeValue::Asset(_)) {
             let owner = self.character(&args[0])?;
             let property = args[1].as_scalar()?;
-            let value = if op == NativeCall::SetActorProperty {
-                Some(args[2].as_scalar()?)
-            } else {
-                None
-            };
+            let value = args.get(2).map(NativeValue::as_scalar).transpose()?;
             let live = self.world.party_actor(&owner)?.is_some();
             if let Ok(property) = ActorProperty::try_from(property)
-                && let Some(previous) = self.party_property(&owner, property, value, live)?
+                && party::is_party_property(property)
             {
-                return answer(previous);
+                return self.party_property(&owner, property, value, live);
             }
         }
-        self.invoke_scalar_values(op, args, memory, Self::actor_property, Some(0))
+        self.decode(op, args, Some(0), |h, a| h.actor_property(a, args))
     }
     pub(crate) fn resolve_message(
         &mut self,
@@ -260,6 +271,22 @@ impl NativeHost<'_> {
             },
         )
     }
+    fn plain_message(
+        &mut self,
+        index: i32,
+        memory: &mut Memory,
+        unsupported: impl Fn(crate::dialogue::TextToken) -> String,
+    ) -> Result<String, String> {
+        self.resolve_message(index, memory)?
+            .tokens
+            .into_iter()
+            .map(|token| match token {
+                crate::dialogue::TextToken::Text { text } => Ok(text),
+                other => Err(unsupported(other)),
+            })
+            .collect()
+    }
+
     fn find_actor_node(&mut self, actor: i32, requested: &str) -> Option<usize> {
         // Scripts probe whole ranges of party slots. An absent member
         // should return no match without a missing-joint warning.
@@ -303,11 +330,11 @@ impl NativeHost<'_> {
         result
     }
 
-    fn wait_for_choice(
-        &mut self,
-        slot: u8,
-        choice: crate::dialogue::Choice,
-    ) -> Result<NativeResult, String> {
+    fn write_point(&mut self, position: [i32; 3]) {
+        self.registers[..3].clone_from_slice(&position.map(NativeValue::Scalar));
+    }
+
+    fn wait_for_choice(&mut self, slot: u8, choice: crate::dialogue::Choice) -> Reply {
         let wait = Wait::Choice {
             result: choice.operation.clone(),
             window: Box::new(
@@ -319,7 +346,7 @@ impl NativeHost<'_> {
         }
         self.suspend(wait)
     }
-    fn yield_update(&mut self) -> Result<NativeResult, String> {
+    fn yield_update(&mut self) -> Reply {
         self.suspend(Wait::Tick(
             self.world
                 .tick
@@ -414,932 +441,685 @@ impl NativeHost<'_> {
         }
     }
 
-    native_group!(
-        dialogue,
-        register_dialogue,
-        (self, a, memory, _args, value),
-        match op {
-            SetDialogueSlotFlag => {
-                let mask = match DialogueFlagOperation::try_from(a[1]) {
-                    Ok(DialogueFlagOperation::Persistent) => flags::PERSISTENT,
-                    Ok(DialogueFlagOperation::AutoPages) => flags::AUTO_PAGES,
-                    _ => return Err("unsupported dialogue flag selector".into()),
+    commands! { register_dialogue: scalar;
+        SetSkitSubtitle(h, a, _, _, memory) {
+            require(h.world.skit.is_some(), "portrait service outside a skit")?;
+            let subtitle = h.plain_message(a[2], memory, |token| {
+                format!("unsupported skit subtitle token {token:?}")
+            })?;
+            h.world.skit.as_mut().unwrap().set_subtitle(subtitle, h.world.tick);
+        }
+        SetDialogueSlotFlag(h, a) {
+            let mask = match DialogueFlagOperation::try_from(a[1]) {
+                Ok(DialogueFlagOperation::Persistent) => flags::PERSISTENT,
+                Ok(DialogueFlagOperation::AutoPages) => flags::AUTO_PAGES,
+                _ => return Err("unsupported dialogue flag selector".into()),
+            };
+            if (0..i32::from(DIALOGUE_SLOTS)).contains(&a[0])
+                && let Some(dialogue) = h.world.dialogue.get_mut(&(a[0] as u8))
+            {
+                dialogue.flags = if a[2] != 0 {
+                    dialogue.flags | mask
+                } else {
+                    dialogue.flags & !mask
                 };
-                if (0..i32::from(DIALOGUE_SLOTS)).contains(&a[0])
-                    && let Some(dialogue) = self.world.dialogue.get_mut(&(a[0] as u8))
-                {
-                    dialogue.flags = if a[2] != 0 {
-                        dialogue.flags | mask
-                    } else {
-                        dialogue.flags & !mask
-                    };
-                }
             }
-            CloseDialogue => {
-                if let Some(choice) = self.world.choices.remove(&(a[0] as u8)) {
-                    choice.operation.cancel();
-                }
-                if let Some(dialogue) = self.world.dialogue.remove(&(a[0] as u8))
-                    && dialogue.operation.is_pending()
-                {
-                    dialogue.operation.complete(None)?;
-                }
+        }
+        CloseDialogue(h, a) {
+            if let Some(choice) = h.world.choices.remove(&(a[0] as u8)) {
+                choice.operation.cancel();
             }
-            GetDialogueStatus => {
-                value = Some(
-                    u8::try_from(a[0])
-                        .ok()
-                        .and_then(|slot| self.world.dialogue.get(&slot))
-                        .filter(|dialogue| dialogue.operation.is_pending())
-                        .map_or_else(
-                            || i32::from(DialogueStatus::Closed),
-                            |dialogue| dialogue.status.into(),
-                        ),
+            if let Some(dialogue) = h.world.dialogue.remove(&(a[0] as u8))
+                && dialogue.operation.is_pending()
+            {
+                dialogue.operation.complete(None)?;
+            }
+        }
+        GetDialogueStatus(h, a) => {
+            let slot = u8::try_from(a[0]).ok();
+            let status = slot
+                .and_then(|id| h.world.dialogue.get(&id))
+                .filter(|window| window.operation.is_pending())
+                .map_or(DialogueStatus::Closed, |window| window.status);
+            answer(i32::from(status))
+        };
+        GetReplaySkit(h, a) => {
+            let catalogue = h
+                .resources
+                .skits
+                .as_ref()
+                .ok_or("skit catalogue is missing")?;
+            let order = &catalogue.preview_order;
+            if a[0] == -1 {
+                return answer(
+                    i32::try_from(order.len())
+                        .map_err(|_| "skit replay count exceeds script range")?,
                 );
             }
-            GetReplaySkit => {
-                let catalogue = self
-                    .resources
-                    .skits
-                    .as_ref()
-                    .ok_or("skit catalogue is missing")?;
-                let order = &catalogue.preview_order;
-                if a[0] == -1 {
-                    value = Some(
-                        i32::try_from(order.len())
-                            .map_err(|_| "skit replay count exceeds script range")?,
-                    );
-                } else if let Some(key) = usize::try_from(a[0])
-                    .ok()
-                    .and_then(|index| order.get(index))
-                {
-                    catalogue
-                        .definitions
-                        .get(key)
-                        .map_err(|error| error.to_string())?;
-                    return Ok(NativeResult::Resource(ResourceLibrary::asset(key)));
-                } else {
-                    value = Some(-1);
-                }
+            let Some(key) = order.get(a[0] as usize) else {
+                return answer(-1);
+            };
+            catalogue.definitions.get(key).map_err(|e| e.to_string())?;
+            Ok(NativeResult::Resource(ResourceLibrary::asset(key)))
+        };
+        ConfigureDialogue(h, a, _, _, memory) {
+            require(
+                (0..i32::from(DIALOGUE_SLOTS)).contains(&a[0]),
+                "invalid dialogue slot",
+            )?;
+            if let Some(choice) = h.world.choices.remove(&(a[0] as u8)) {
+                choice.operation.cancel();
             }
-            ConfigureDialogue => {
+            let speaker = h.resolve_message(a[6], memory)?;
+            let body = h.resolve_message(a[7], memory)?;
+            let placement = Anchor::try_from(a[2]);
+            let anchor = match placement {
+                Ok(Anchor::Actor) => DialogueAnchor::Actor(a[3]),
+                Ok(Anchor::ScreenGrid) => DialogueAnchor::ScreenGrid(a[3]),
+                Ok(_) => DialogueAnchor::ScreenGrid(Anchor::GridTopLeft.raw() - a[2]),
+                Err(_) => DialogueAnchor::Screen([a[2] as f32, a[3] as f32]),
+            };
+            let mut flags = a[1] as u16;
+            if flags & flags::PLACEMENT == 0 {
+                flags |= flags::AUTO_SIDE;
+            }
+            if flags & flags::AUTO_SIDE != 0 {
+                flags |= flags::ABOVE;
+            }
+            let dimensions = if a[4] == 0 {
+                None
+            } else {
                 require(
-                    (0..i32::from(DIALOGUE_SLOTS)).contains(&a[0]),
-                    "invalid dialogue slot",
+                    (1..=558).contains(&a[4]) && (1..=398).contains(&a[5]),
+                    "invalid dialogue dimensions",
                 )?;
-                if let Some(choice) = self.world.choices.remove(&(a[0] as u8)) {
-                    choice.operation.cancel();
-                }
-                let speaker = self.resolve_message(a[6], memory)?;
-                let body = self.resolve_message(a[7], memory)?;
-                let placement = Anchor::try_from(a[2]);
-                let anchor = match placement {
-                    Ok(Anchor::Actor) => DialogueAnchor::Actor(a[3]),
-                    Ok(Anchor::ScreenGrid) => DialogueAnchor::ScreenGrid(a[3]),
-                    Ok(_) => DialogueAnchor::ScreenGrid(Anchor::GridTopLeft.raw() - a[2]),
-                    Err(_) => DialogueAnchor::Screen([a[2] as f32, a[3] as f32]),
-                };
-                let mut flags = a[1] as u16;
-                if flags & flags::PLACEMENT == 0 {
-                    flags |= flags::AUTO_SIDE;
-                }
-                if flags & flags::AUTO_SIDE != 0 {
-                    flags |= flags::ABOVE;
-                }
-                let dimensions = if a[4] == 0 {
-                    None
-                } else {
-                    require(
-                        (1..=558).contains(&a[4]) && (1..=398).contains(&a[5]),
-                        "invalid dialogue dimensions",
-                    )?;
-                    Some([a[4] as u16, a[5] as u16])
-                };
-                let dialogue = Dialogue {
-                    operation: self.world.operations.begin()?,
-                    status: crate::dialogue::DialogueStatus::Waiting,
-                    speaker,
-                    body,
-                    anchor,
-                    speaker_actor: matches!(placement, Ok(anchor) if anchor != Anchor::ScreenGrid)
-                        .then_some(if a[3] == crate::CONTROLLED_ACTOR {
-                            self.world.controlled_actor
-                        } else {
-                            a[3]
-                        }),
-                    opening_actor: (placement == Ok(Anchor::Actor)
-                        && a[3] != crate::CONTROLLED_ACTOR
-                        && self
-                            .world
-                            .actors
-                            .get(&a[3])
-                            .is_some_and(|actor| actor.heading != actor.target_heading))
-                    .then_some(a[3]),
-                    flags,
-                    dimensions,
-                    height_offset: if dimensions.is_none() { a[5] as i16 } else { 0 },
-                };
-                // Giving a field actor its own window replaces its walking activity.
-                // A window following the party leader by alias only tracks the leader.
-                if a[2] == -1
+                Some([a[4] as u16, a[5] as u16])
+            };
+            let dialogue = Dialogue {
+                operation: h.world.operations.begin()?,
+                status: crate::dialogue::DialogueStatus::Waiting,
+                speaker,
+                body,
+                anchor,
+                speaker_actor: matches!(placement, Ok(anchor) if anchor != Anchor::ScreenGrid)
+                    .then_some(if a[3] == crate::CONTROLLED_ACTOR {
+                        h.world.controlled_actor
+                    } else {
+                        a[3]
+                    }),
+                opening_actor: (placement == Ok(Anchor::Actor)
                     && a[3] != crate::CONTROLLED_ACTOR
-                    && self.world.battle_event.is_none()
-                    && self.world.skit.is_none()
-                    && let Some(actor) = self.world.actors.get_mut(&a[3])
-                {
-                    actor.interrupt_motion();
-                    if let Some(autonomy) = &mut actor.autonomy {
-                        autonomy.begin_conversation();
-                    }
-                }
-                if let Some(old) = self.world.dialogue.insert(a[0] as u8, dialogue) {
-                    old.operation.cancel();
+                    && h.world
+                        .actors
+                        .get(&a[3])
+                        .is_some_and(|actor| actor.heading != actor.target_heading))
+                .then_some(a[3]),
+                flags,
+                dimensions,
+                height_offset: if dimensions.is_none() { a[5] as i16 } else { 0 },
+            };
+            // Giving a field actor its own window replaces its walking activity.
+            // A window following the party leader by alias only tracks the leader.
+            if a[2] == -1
+                && a[3] != crate::CONTROLLED_ACTOR
+                && h.world.battle_event.is_none()
+                && h.world.skit.is_none()
+                && let Some(actor) = h.world.actors.get_mut(&a[3])
+            {
+                actor.interrupt_motion();
+                if let Some(autonomy) = &mut actor.autonomy {
+                    autonomy.begin_conversation();
                 }
             }
-            ShowChoice => {
-                use crate::dialogue::{ChoiceConfirmation, choice_flags};
-                require((0..3).contains(&a[0]), "invalid choice slot")?;
-                let slot = a[0] as u8;
-                let dialogue = self
-                    .world
-                    .dialogue
-                    .get(&slot)
-                    .ok_or("choice dialogue is missing")?;
-                require(dialogue.operation.is_pending(), "choice dialogue is closed")?;
-                require(
-                    !dialogue.persistent(),
-                    "persistent dialogue cannot own a choice",
-                )?;
-                // Arguments specify first/last lines, timeout, and flags; the low
-                // flag byte encodes the initial one-based line.
-                require(
-                    (0..=128).contains(&a[1]) && (1..=128).contains(&a[2]),
-                    "invalid choice lines",
-                )?;
-                let first = (a[1] - 1).max(0);
-                let last = a[2] - 1;
-                require(
-                    (0..128).contains(&last) && first <= last && last - first < 16,
-                    "invalid choice line range",
-                )?;
-                require((0..=32767).contains(&a[3]), "invalid choice timeout")?;
-                require(a[4] & !choice_flags::ALL == 0, "unsupported choice flags")?;
-                // Script lines span the whole message; the cursor belongs to its final page.
-                let mut line = 0;
-                let mut page_start = 0;
-                for token in &dialogue.body.tokens {
-                    if let crate::dialogue::TextToken::Text { text } = token {
-                        for character in text.chars() {
-                            if matches!(character, '\n' | '\u{c}') {
-                                line += 1;
-                            }
-                            if character == '\u{c}' {
-                                page_start = line;
-                            }
+            if let Some(old) = h.world.dialogue.insert(a[0] as u8, dialogue) {
+                old.operation.cancel();
+            }
+        }
+        ShowChoice(h, a) => {
+            use crate::dialogue::{ChoiceConfirmation, choice_flags};
+            require((0..3).contains(&a[0]), "invalid choice slot")?;
+            let slot = a[0] as u8;
+            let dialogue = h
+                .world
+                .dialogue
+                .get(&slot)
+                .ok_or("choice dialogue is missing")?;
+            require(dialogue.operation.is_pending(), "choice dialogue is closed")?;
+            require(
+                !dialogue.persistent(),
+                "persistent dialogue cannot own a choice",
+            )?;
+            // Arguments specify first/last lines, timeout, and flags; the low
+            // flag byte encodes the initial one-based line.
+            require(
+                (0..=128).contains(&a[1]) && (1..=128).contains(&a[2]),
+                "invalid choice lines",
+            )?;
+            let first = (a[1] - 1).max(0);
+            let last = a[2] - 1;
+            require(
+                (0..128).contains(&last) && first <= last && last - first < 16,
+                "invalid choice line range",
+            )?;
+            require((0..=32767).contains(&a[3]), "invalid choice timeout")?;
+            require(a[4] & !choice_flags::ALL == 0, "unsupported choice flags")?;
+            // Script lines span the whole message; the cursor belongs to its final page.
+            let mut line = 0;
+            let mut page_start = 0;
+            for token in &dialogue.body.tokens {
+                if let crate::dialogue::TextToken::Text { text } = token {
+                    for character in text.chars() {
+                        if matches!(character, '\n' | '\u{c}') {
+                            line += 1;
                         }
-                    }
-                }
-                // A translation can wrap the heading differently or put the
-                // answers on their own page. Anchor displaced choices at the
-                // bottom while keeping the script's original return values.
-                let page_last = line - page_start;
-                let (script_offset, last) = if !(page_start..=line).contains(&first)
-                    || (last > line && last - first <= page_last)
-                {
-                    ((last - page_last).min(first), last)
-                } else {
-                    // Some menus request more rows than their text supplies.
-                    (page_start, last.min(line))
-                };
-                let initial = ((a[4] & choice_flags::INITIAL_LINE) - 1).clamp(first, last);
-                let choice = crate::dialogue::Choice {
-                    operation: self.world.operations.begin()?,
-                    selection: crate::dialogue::Selection::Lines(crate::dialogue::LineSelection {
-                        script_offset,
-                        first_line: (first - script_offset) as u8,
-                        last_line: (last - script_offset) as u8,
-                        selected_line: (initial - script_offset) as u8,
-                    }),
-                    cancel_allowed: a[4] & choice_flags::DISABLE_CANCEL == 0,
-                    confirmation: if a[4] & choice_flags::SHOULDER_CONFIRM != 0 {
-                        ChoiceConfirmation::AcceptOrShoulder
-                    } else {
-                        ChoiceConfirmation::Accept
-                    },
-                    timeout_ticks: (a[3] > 0).then_some(a[3] as u16),
-                };
-                return self.wait_for_choice(slot, choice);
-            }
-            ShowNumberInput => {
-                use crate::dialogue::{
-                    Choice, ChoiceConfirmation, NumberSelection, Selection, TextToken,
-                };
-                require(
-                    (0..i32::from(DIALOGUE_SLOTS)).contains(&a[0]),
-                    "invalid number input slot",
-                )?;
-                let slot = a[0] as u8;
-                let dialogue = self
-                    .world
-                    .dialogue
-                    .get(&slot)
-                    .ok_or("number input dialogue is missing")?;
-                require(
-                    dialogue.operation.is_pending() && !dialogue.persistent(),
-                    "number input needs an open dialogue",
-                )?;
-                let digits = dialogue
-                    .body
-                    .tokens
-                    .iter()
-                    .rev()
-                    .find_map(|token| match token {
-                        TextToken::Control { opcode: 8, value } => Some(*value),
-                        _ => None,
-                    })
-                    .ok_or("number input dialogue has no digit field")?;
-                require((1..=10).contains(&digits), "invalid number input width")?;
-                require(
-                    a[2] >= 0 && a[2] <= a[3] && i64::from(a[3]) < 10_i64.pow(digits as u32),
-                    "invalid number input bounds",
-                )?;
-                let choice = Choice {
-                    operation: self.world.operations.begin()?,
-                    selection: Selection::Number(NumberSelection {
-                        value: a[1].clamp(a[2], a[3]),
-                        minimum: a[2],
-                        maximum: a[3],
-                        digits: digits as u8,
-                        place: 0,
-                        wrap_digits: a[4] != 0,
-                    }),
-                    cancel_allowed: true,
-                    confirmation: ChoiceConfirmation::Accept,
-                    timeout_ticks: None,
-                };
-                return self.wait_for_choice(slot, choice);
-            }
-        }
-    );
-    native_group!(
-        actor_state,
-        register_actor_state,
-        (self, a, _memory, _args, value),
-        match op {
-            #[controlled(0)]
-            SetActorAnimationFlags => {
-                let id = a[0];
-                if let Some(animation) = self
-                    .world
-                    .actors
-                    .get_mut(&id)
-                    .and_then(|actor| actor.animation.as_mut())
-                {
-                    let flags = a[1] as u16;
-                    animation.script_pause(
-                        flags & u16::from(AnimationFlag::Paused.raw()) != 0,
-                        self.world.tick,
-                    );
-                    if flags != 0 && flags != u16::from(AnimationFlag::Paused.raw()) {
-                        animation.repeat = flags & u16::from(AnimationFlag::Once.raw()) == 0;
-                    }
-                }
-            }
-            WaitActorAnimationFrame => {
-                return self.suspend(Wait::ActorAnimationFrame(a[0], a[1]).service());
-            }
-            #[typed(actor_query)]
-            IsActorAnimationFinished => {
-                let id = a[0];
-                value = Some(i32::from(
-                    self.world
-                        .actors
-                        .get(&id)
-                        .and_then(|actor| actor.animation.as_ref())
-                        .is_some_and(|animation| {
-                            !animation.repeat
-                                && animation.elapsed(self.world.tick, 0)
-                                    >= animation.duration_ticks as f32
-                        }),
-                ));
-            }
-            #[typed(actor_query)]
-            ActorExists => {
-                let exists = match &self.world.skit {
-                    Some(skit) => skit.portraits.values().any(|portrait| portrait.id == a[0]),
-                    None => self
-                        .world
-                        .actors
-                        .get(&a[0])
-                        .is_some_and(|actor| !actor.retiring),
-                };
-                value = Some(i32::from(exists));
-            }
-            GetEventActor => {
-                value = Some(i32::from(self.event_actor));
-            }
-            #[typed(actor_query)]
-            GetActorHeading => {
-                value = Some(
-                    self.world
-                        .actors
-                        .get(&a[0])
-                        .map_or(0, |actor| actor.heading as i16 as i32),
-                );
-            }
-            #[typed(actor_query)]
-            IsActorMoving => {
-                value = Some(i32::from(self.world.actor_is_moving(a[0])));
-            }
-            #[controlled(0)]
-            DespawnActorAfterMovement => {
-                let mut wait = Wait::DespawnAfterMotion(a[0]).service();
-                wait.poll(self.world)?;
-                return self.suspend(wait);
-            }
-            #[controlled(0)]
-            SetActorPosition => {
-                // Position updates for absent actors are ignored.
-                if let Some(actor) = self.world.actors.get_mut(&a[0]) {
-                    actor.position = [a[1] as f32, a[2] as f32, a[3] as f32];
-                }
-            }
-        }
-    );
-
-    native_group!(
-        actor_animation,
-        register_actor_animation,
-        (self, a, _memory, args, _void),
-        match op {
-            #[controlled(0)]
-            ConfigureActorAnimation => {
-                use crate::animation::AnimationSource;
-                // Native lookup precedes resource resolution; removed scenery is a no-op.
-                if !self.world.actors.contains_key(&a[0]) {
-                    return Ok(NativeResult::Continue(None));
-                }
-                if args[1] == NativeValue::Scalar(0) {
-                    let selecting = self
-                        .world
-                        .step_field_animation_decision(a[0], self.resolve_motion);
-                    let actor = self.world.actors.get_mut(&a[0]).unwrap();
-                    actor.scripted_animation = false;
-                    if selecting {
-                        return Ok(NativeResult::Continue(None));
-                    }
-                    if let Some(model) = self.resources.actor_model(actor) {
-                        let dialogue = self.world.dialogue.values().any(|d| d.operation.is_pending()
-                            && matches!(d.anchor, crate::dialogue::DialogueAnchor::Actor(speaker) if speaker == a[0]));
-                        actor.select_automatic_animation(
-                            model,
-                            self.world.tick,
-                            crate::animation::Locomotion {
-                                movement_speed: actor.motion.as_ref().map(|m| m.speed),
-                                walking: false,
-                                turn: actor.turn_direction(),
-                                dialogue,
-                                event_controlled: !self.world.input_enabled
-                                    && a[0] == self.world.controlled_actor,
-                                player_controlled: self.world.input_enabled
-                                    && a[0] == self.world.controlled_actor,
-                                stride_scale: self.world.player_size.model_scale(),
-                                release: Some(a[3]),
-                            },
-                        );
-                    }
-                    return Ok(NativeResult::Continue(None));
-                }
-                let resolved = if matches!(&args[1], NativeValue::Asset(asset) if asset.family == "animation")
-                {
-                    Some((
-                        self.scene_resource(&args[1], ResourceKind::Animation)?,
-                        AnimationSource::Resource,
-                    ))
-                } else if matches!(args[1], NativeValue::Asset(_)) {
-                    Some((self.model_argument(&args[1])?, AnimationSource::Model))
-                } else if a[1] == -1 {
-                    None
-                } else {
-                    Some(match self.world.loaded_resources.get(&a[1]) {
-                        Some((ResourceKind::Animation, id)) => (*id, AnimationSource::Resource),
-                        _ => (
-                            self.resolve(a[1], ResourceKind::Model)?,
-                            AnimationSource::Model,
-                        ),
-                    })
-                };
-                let actor = self
-                    .world
-                    .actors
-                    .get_mut(&a[0])
-                    .ok_or("animation actor missing")?;
-                let (resource, source) = resolved.unwrap_or((
-                    actor
-                        .model_resource()
-                        .ok_or("animation actor has no model")?,
-                    AnimationSource::Model,
-                ));
-                let clips = self
-                    .resources
-                    .clips(resource, source)
-                    .ok_or("animation resource missing")?;
-                let slot = if self.world.battle_event.is_some() {
-                    // Battle banks address motion slots directly, including slot zero.
-                    u16::try_from(a[2]).map_err(|_| "invalid battle animation slot")?
-                } else {
-                    let requested = u16::try_from(a[2].max(i32::from(AnimationSlot::Idle)))
-                        .map_err(|_| "invalid animation slot")?;
-                    if clips.contains_key(&requested) {
-                        requested
-                    } else {
-                        AnimationSlot::Idle.raw()
-                    }
-                };
-                let duration = self
-                    .resources
-                    .clip_duration(actor, resource, source, slot)
-                    .ok_or("animation slot is not cooked")?;
-                require(
-                    a[4] & !AnimationFlag::PLAYBACK_MASK == 0,
-                    "animation playback flags are not implemented",
-                )?;
-                actor.animation = Some(Animation {
-                    source,
-                    blend_ticks: if a[3] < 0 { 1 } else { a[3] as u32 },
-                    repeat: a[4] & i32::from(AnimationFlag::Once) == 0,
-                    rate: if a[4] & i32::from(AnimationFlag::Paused) != 0 {
-                        0.
-                    } else {
-                        1.
-                    },
-                    paused_rate: (a[4] & 2 != 0).then_some(1.),
-                    ..Animation::new(resource, slot, duration, self.world.tick)
-                });
-                actor.scripted_animation = true;
-                self.world
-                    .step_field_animation_decision(a[0], self.resolve_motion);
-            }
-        }
-    );
-
-    native_group!(
-        actor_spawn,
-        register_actor_spawn,
-        (self, a, _memory, args, _void),
-        match op {
-            CreateSceneActor | SpawnInteractionActor => {
-                let interaction = op == NativeCall::SpawnInteractionActor;
-                require(self.world.actors.len() < 4096, "actor limit exceeded")?;
-                let position = [a[1] as f32, a[2] as f32, a[3] as f32];
-                let base = self.spawn_body(&args[5], position, 0)?;
-                let locator = base.resource.is_none();
-                let key = self.world.scene_actor_key(a[0])?;
-                if key != a[0] {
-                    self.world.duplicate_actors.insert(key, a[0]);
-                }
-                let model = self.resources.actor_model(&base);
-                self.world.insert_actor(
-                    key,
-                    Actor {
-                        heading: (a[4] as f32).rem_euclid(360.),
-                        target_heading: (a[4] as f32).rem_euclid(360.),
-                        cull_outside_view: false,
-                        // Scene objects retain authored lighting until the script opts out.
-                        culling_flags: [None, (!interaction).then_some(true)],
-                        grounded: false,
-                        collidable: !interaction && !locator,
-                        casts_shadow: false,
-                        visible: !locator,
-                        interaction_anchor: locator,
-                        role: if interaction {
-                            crate::ActorRole::Interaction
-                        } else {
-                            crate::ActorRole::Ordinary
-                        },
-                        interaction_label: if locator { 0 } else { 2 },
-                        ring_contact_disabled: locator && !interaction,
-                        ring_bounds: model
-                            // Keep field-local assemblies on cylinder contacts:
-                            // visual bounds can overlap independent puzzle targets.
-                            .filter(|_| {
-                                !interaction
-                                    && !base.native_resource.is_some_and(|original| {
-                                        resonance_content::field::LOCAL_MODEL_RESOURCES
-                                            .contains(&original)
-                                    })
-                            })
-                            .and_then(|model| model.attachments.mesh_bounds),
-                        autonomy: Some(crate::Autonomy::new(
-                            crate::Behavior::from(a[6] as u8),
-                            a[7] as f32,
-                            [a[1] as f32, a[2] as f32, a[3] as f32],
-                        )),
-                        ..base
-                    },
-                );
-            }
-            #[controlled(0)]
-            FaceActorAfterMovement => {
-                let actor = a[0];
-                return self.suspend(Wait::FaceAfterMotion {
-                    actor,
-                    heading: (a[1] as f32).rem_euclid(360.),
-                });
-            }
-        }
-    );
-
-    native_group!(
-        actor_command,
-        register_actor_command,
-        (self, a, _memory, _args, value),
-        match op {
-            #[controlled(1)]
-            TransformActorNode => {
-                if a[2] == -1 {
-                    return Ok(NativeResult::Continue(None));
-                }
-                let id = a[1];
-                if let Some(actor) = self.world.actors.get_mut(&id) {
-                    require(
-                        matches!(a[0], 0..=3),
-                        "node transform operation is not implemented",
-                    )?;
-                    let model = self
-                        .resources
-                        .actor_model(actor)
-                        .ok_or("node model missing")?;
-                    let Some(name) = usize::try_from(a[2]).ok().and_then(|i| model.names.get(i))
-                    else {
-                        return Ok(NativeResult::Continue(None));
-                    };
-                    let slot =
-                        u8::try_from(a[2]).map_err(|_| "node transform slot exceeds range")?;
-                    let old = if a[0] < 2 {
-                        self.resources
-                            .node_translation(actor, name, self.world.tick)
-                            .map_err(|error| format!("{error:#}"))?
-                    } else {
-                        actor
-                            .appearance
-                            .bone_adjustments
-                            .get(&slot)
-                            .map_or([0.; 3], |v| v.sample(self.world.tick))
-                    };
-                    self.registers[..3]
-                        .clone_from_slice(&old.map(|v| NativeValue::Scalar(v as i32)));
-                    if matches!(a[0], 1 | 3) {
-                        self.world.retain_field_model(id);
-                        let actor = self.world.actors.get_mut(&id).unwrap();
-                        let adjustment = actor
-                            .appearance
-                            .bone_adjustments
-                            .entry(slot)
-                            .or_insert_with(|| crate::BoneAdjustment {
-                                bone: crate::BoneTarget::Name(name.clone()),
-                                absolute_rotation: false,
-                                angles: [0.; 3],
-                                from: [0.; 3],
-                                duration_ticks: 1,
-                                start_tick: self.world.tick,
-                                translation: None,
-                                scale: None,
-                            });
-                        let target = [a[3] as f32, a[4] as f32, a[5] as f32];
-                        adjustment.bone = crate::BoneTarget::Name(name.clone());
-                        if a[0] == 1 {
-                            adjustment.translation = Some(crate::world::BoneTranslation {
-                                absolute: true,
-                                from: old,
-                                to: target,
-                                duration_ticks: 1,
-                                start_tick: self.world.tick,
-                            });
-                        } else {
-                            adjustment.absolute_rotation = true;
-                            adjustment.angles = target;
-                            adjustment.from = old;
-                            adjustment.duration_ticks = 1;
-                            adjustment.start_tick = self.world.tick;
+                        if character == '\u{c}' {
+                            page_start = line;
                         }
                     }
                 }
             }
-            #[controlled(0)]
-            FindActorNode => {
-                let name = self
-                    .program
-                    .string(u16::try_from(a[1]).map_err(|_| "invalid name index")?)
-                    .ok_or("name is missing")?;
-                let result = self.find_actor_node(a[0], &name);
-                value = Some(result.map_or(-1, |i| i as i32));
+            // A translation can wrap the heading differently or put the
+            // answers on their own page. Anchor displaced choices at the
+            // bottom while keeping the script's original return values.
+            let page_last = line - page_start;
+            let (script_offset, last) = if !(page_start..=line).contains(&first)
+                || (last > line && last - first <= page_last)
+            {
+                ((last - page_last).min(first), last)
+            } else {
+                // Some menus request more rows than their text supplies.
+                (page_start, last.min(line))
+            };
+            let initial = ((a[4] & choice_flags::INITIAL_LINE) - 1).clamp(first, last);
+            let choice = crate::dialogue::Choice {
+                operation: h.world.operations.begin()?,
+                selection: crate::dialogue::Selection::Lines(crate::dialogue::LineSelection {
+                    script_offset,
+                    first_line: (first - script_offset) as u8,
+                    last_line: (last - script_offset) as u8,
+                    selected_line: (initial - script_offset) as u8,
+                }),
+                cancel_allowed: a[4] & choice_flags::DISABLE_CANCEL == 0,
+                confirmation: if a[4] & choice_flags::SHOULDER_CONFIRM != 0 {
+                    ChoiceConfirmation::AcceptOrShoulder
+                } else {
+                    ChoiceConfirmation::Accept
+                },
+                timeout_ticks: (a[3] > 0).then_some(a[3] as u16),
+            };
+            h.wait_for_choice(slot, choice)
+        };
+        ShowNumberInput(h, a) => {
+            use crate::dialogue::{
+                Choice, ChoiceConfirmation, NumberSelection, Selection, TextToken,
+            };
+            require(
+                (0..i32::from(DIALOGUE_SLOTS)).contains(&a[0]),
+                "invalid number input slot",
+            )?;
+            let slot = a[0] as u8;
+            let dialogue = h
+                .world
+                .dialogue
+                .get(&slot)
+                .ok_or("number input dialogue is missing")?;
+            require(
+                dialogue.operation.is_pending() && !dialogue.persistent(),
+                "number input needs an open dialogue",
+            )?;
+            let digits = dialogue
+                .body
+                .tokens
+                .iter()
+                .rev()
+                .find_map(|token| match token {
+                    TextToken::Control { opcode: 8, value } => Some(*value),
+                    _ => None,
+                })
+                .ok_or("number input dialogue has no digit field")?;
+            require((1..=10).contains(&digits), "invalid number input width")?;
+            require(
+                a[2] >= 0 && a[2] <= a[3] && i64::from(a[3]) < 10_i64.pow(digits as u32),
+                "invalid number input bounds",
+            )?;
+            let choice = Choice {
+                operation: h.world.operations.begin()?,
+                selection: Selection::Number(NumberSelection {
+                    value: a[1].clamp(a[2], a[3]),
+                    minimum: a[2],
+                    maximum: a[3],
+                    digits: digits as u8,
+                    place: 0,
+                    wrap_digits: a[4] != 0,
+                }),
+                cancel_allowed: true,
+                confirmation: ChoiceConfirmation::Accept,
+                timeout_ticks: None,
+            };
+            h.wait_for_choice(slot, choice)
+        };
+    }
+
+    commands! { register_actor: scalar;
+        #[controlled(0, actor)]
+        SetActorAnimationFlags(h, a) {
+            if let Some(animation) = &mut actor.animation {
+                let flags = a[1] as u16;
+                let paused = u16::from(AnimationFlag::Paused.raw());
+                animation.script_pause(flags & paused != 0, h.world.tick);
+                if flags != 0 && flags != paused {
+                    animation.repeat = flags & u16::from(AnimationFlag::Once.raw()) == 0;
+                }
             }
-            ReadResultRegister => {
-                let value = self
-                    .registers
-                    .get(usize::try_from(a[0]).map_err(|_| "invalid result register")?)
-                    .ok_or("invalid result register")?
-                    .clone();
-                return Ok(NativeResult::Resource(value));
+        }
+        WaitActorAnimationFrame(h, a) => h.suspend(Wait::ActorAnimationFrame(a[0], a[1]).service());
+        #[query]
+        IsActorAnimationFinished(h, id) => {
+            let clip = h.world.actors.get(&id).and_then(|a| a.animation.as_ref());
+            answer(clip.is_some_and(|a| !a.repeat && a.elapsed(h.world.tick, 0) >= a.duration_ticks as f32))
+        };
+        #[query]
+        ActorExists(h, id) => {
+            let exists = match &h.world.skit {
+                Some(skit) => skit.portraits.values().any(|portrait| portrait.id == id),
+                None => h.world.actors.get(&id).is_some_and(|actor| !actor.retiring),
+            };
+            answer(exists)
+        };
+        GetEventActor(h, _) => answer(h.event_actor);
+        #[query]
+        GetActorHeading(h, id) => answer(h.world.actors.get(&id).map_or(0, |a| a.heading as i16));
+        #[query]
+        IsActorMoving(h, id) => answer(h.world.actor_is_moving(id));
+        #[controlled(0)]
+        DespawnActorAfterMovement(h, a) => {
+            let mut wait = Wait::DespawnAfterMotion(a[0]).service();
+            wait.poll(h.world)?;
+            h.suspend(wait)
+        };
+        // Position updates for absent actors are ignored.
+        #[controlled(0, actor)]
+        SetActorPosition(h, a) {
+            actor.position = xyz(a, 1);
+        }
+        #[controlled(0)]
+        ConfigureActorAnimation(h, a, args) {
+            use crate::animation::AnimationSource;
+            // Native lookup precedes resource resolution; removed scenery is a no-op.
+            if !h.world.actors.contains_key(&a[0]) {
+                return DONE;
             }
-            #[controlled(1)]
-            ReadActorLocalOffset => {
+            let id = a[0];
+            if args[1] == NativeValue::Scalar(0) {
+                let selecting = h.world.step_field_animation_decision(id, h.resolve_motion);
+                let actor = h.world.actors.get_mut(&id).unwrap();
+                actor.scripted_animation = false;
+                if !selecting && let Some(model) = h.resources.actor_model(actor) {
+                    let speed = actor.motion.as_ref().map(|m| m.speed);
+                    let turn = actor.turn_direction();
+                    let mut state = h.world.locomotion(id, h.world.speaking(id), speed, turn);
+                    state.release = Some(a[3]);
+                    let actor = h.world.actors.get_mut(&id).unwrap();
+                    actor.select_automatic_animation(model, h.world.tick, state);
+                }
+                return DONE;
+            }
+
+            let resolved = match &args[1] {
+                NativeValue::Asset(asset) if asset.family == "animation" => {
+                    Some((h.scene_resource(&args[1], ResourceKind::Animation)?, AnimationSource::Resource))
+                }
+                NativeValue::Asset(_) => Some((h.model_argument(&args[1])?, AnimationSource::Model)),
+                NativeValue::Scalar(-1) => None,
+                NativeValue::Scalar(handle) => Some(match h.world.loaded_resources.get(handle) {
+                    Some((ResourceKind::Animation, id)) => (*id, AnimationSource::Resource),
+                    _ => (h.resolve(*handle, ResourceKind::Model)?, AnimationSource::Model),
+                }),
+            };
+            let actor = h.world.actors.get_mut(&id).ok_or("animation actor missing")?;
+            let model = actor.model_resource().ok_or("animation actor has no model")?;
+            let (resource, source) = resolved.unwrap_or((model, AnimationSource::Model));
+            let clips = h.resources.clips(resource, source).ok_or("animation resource missing")?;
+            let slot = if h.world.battle_event.is_some() {
+                // Battle banks address motion slots directly, including slot zero.
+                u16::try_from(a[2]).map_err(|_| "invalid battle animation slot")?
+            } else {
+                let requested = u16::try_from(a[2].max(i32::from(AnimationSlot::Idle)))
+                    .map_err(|_| "invalid animation slot")?;
+                if clips.contains_key(&requested) { requested } else { AnimationSlot::Idle.raw() }
+            };
+            let duration = h.resources.clip_duration(actor, resource, source, slot)
+                .ok_or("animation slot is not cooked")?;
+            require(a[4] & !AnimationFlag::PLAYBACK_MASK == 0,
+                "animation playback flags are not implemented")?;
+            let mut animation = Animation::new(resource, slot, duration, h.world.tick);
+            animation.playback(source, 1., a[4]);
+            animation.blend_ticks = u32::try_from(a[3]).unwrap_or(1);
+            actor.animation = Some(animation);
+            actor.scripted_animation = true;
+            h.world.step_field_animation_decision(id, h.resolve_motion);
+        }
+        CreateSceneActor | SpawnInteractionActor(h, a, args, op) => {
+            h.spawn_scene_actor(op, a, &args[5])
+        };
+        #[controlled(0)]
+        FaceActorAfterMovement(h, a) => {
+            let actor = a[0];
+            h.suspend(Wait::FaceAfterMotion {
+                actor,
+                heading: (a[1] as f32).rem_euclid(360.),
+            })
+        };
+        #[controlled(1)]
+        TransformActorNode(h, a) {
+            let id = a[1];
+            let Some(actor) = h.world.actors.get(&id).filter(|_| a[2] != -1) else {
+                return DONE;
+            };
+            require(
+                matches!(a[0], 0..=3),
+                "node transform operation is not implemented",
+            )?;
+            let model = h.resources.actor_model(actor).ok_or("node model missing")?;
+            let Some(name) = usize::try_from(a[2]).ok().and_then(|i| model.names.get(i)) else {
+                return DONE;
+            };
+            let slot = u8::try_from(a[2]).map_err(|_| "node transform slot exceeds range")?;
+            let tick = h.world.tick;
+            let old = if a[0] < 2 {
+                h.resources
+                    .node_translation(actor, name, tick)
+                    .map_err(|e| format!("{e:#}"))?
+            } else {
+                actor
+                    .appearance
+                    .bone_adjustments
+                    .get(&slot)
+                    .map_or([0.; 3], |v| v.sample(tick))
+            };
+            h.write_point(old.map(|v| v as i32));
+            if matches!(a[0], 1 | 3) {
+                let adjustment = h.controller(id, slot, name.clone());
+                let target = xyz(a, 3);
+                if a[0] == 1 {
+                    adjustment.translation = Some(crate::world::BoneTranslation {
+                        absolute: true,
+                        from: old,
+                        to: target,
+                        duration_ticks: 1,
+                        start_tick: tick,
+                    });
+                } else {
+                    adjustment.rotate(old, target, 1, tick, true);
+                }
+            }
+        }
+        #[controlled(0)]
+        FindActorNode(h, a) => {
+            let name = h
+                .program
+                .string(u16::try_from(a[1]).map_err(|_| "invalid name index")?)
+                .ok_or("name is missing")?;
+            let result = h.find_actor_node(a[0], &name);
+            answer(result.map_or(-1, |i| i as i32))
+        };
+        ReadResultRegister(h, a) => {
+            let value = h
+                .registers
+                .get(usize::try_from(a[0]).map_err(|_| "invalid result register")?)
+                .ok_or("invalid result register")?
+                .clone();
+            Ok(NativeResult::Resource(value))
+        };
+        #[controlled(1)]
+        ReadActorLocalOffset | ReadActorOffset(h, a, _, op) {
+            let local = op == NativeCall::ReadActorLocalOffset;
+            if local {
                 require(
                     a[0] == 3000 && a[6..].iter().all(|v| *v == 0),
                     "unsupported local coordinate space",
                 )?;
-                let id = a[1];
-                let actor = self
-                    .world
-                    .actors
-                    .get(&id)
-                    .ok_or("offset actor is missing")?;
-                let (sin, cos) = (actor.model_heading() + a[2] as f32).to_radians().sin_cos();
-                self.registers[..3].clone_from_slice(
-                    &[
-                        (actor.position[0] + cos * a[3] as f32 - sin * a[4] as f32) as i32,
-                        (actor.position[1] + sin * a[3] as f32 + cos * a[4] as f32) as i32,
-                        (actor.position[2] + a[5] as f32) as i32,
-                    ]
-                    .map(NativeValue::Scalar),
-                );
+            } else if a[0] != 2000 {
+                return DONE;
             }
-            #[controlled(1)]
-            ReadActorOffset => {
-                const ACTOR_OFFSET: i32 = 2000;
-                if a[0] == ACTOR_OFFSET {
-                    let id = a[1];
-                    let actor = self
-                        .world
-                        .actors
-                        .get(&id)
-                        .ok_or("offset actor is missing")?;
-                    let (sin, cos) = (actor.model_heading() + a[2] as f32).to_radians().sin_cos();
-                    self.registers[..3].clone_from_slice(
-                        &[
-                            (actor.position[0] + sin * a[3] as f32) as i32,
-                            (actor.position[1] - cos * a[3] as f32) as i32,
-                            actor.position[2] as i32,
-                        ]
-                        .map(NativeValue::Scalar),
-                    );
-                }
-            }
-            #[controlled(0)]
-            ReadActorAttachment => {
-                if a[1] != -1 {
-                    let point = self.attachment(a[0], a[1])?;
-                    self.registers[..3].clone_from_slice(&point.map(NativeValue::Scalar));
-                }
+            let actor = h.world.actors.get(&a[1]).ok_or("offset actor is missing")?;
+            let (sin, cos) = (actor.model_heading() + a[2] as f32).to_radians().sin_cos();
+            let [x, y, z] = actor.position;
+            let d = a[3] as f32;
+            let position = if local {
+                let side = a[4] as f32;
+                [
+                    x + cos * d - sin * side,
+                    y + sin * d + cos * side,
+                    z + a[5] as f32,
+                ]
+            } else {
+                [x + sin * d, y - cos * d, z]
+            };
+            h.write_point(position.map(|v| v as i32));
+        }
+        #[controlled(0)]
+        ReadActorAttachment(h, a) {
+            if a[1] != -1 {
+                let point = h.attachment(a[0], a[1])?;
+                h.write_point(point);
             }
         }
-    );
-    native_group!(
-        system,
-        register_system,
-        (self, a, _memory, _args, value),
-        match op {
-            Atan2Degrees => {
-                let angle = if a[0] == 0 && a[1] == 0 {
+    }
+
+    commands! { register_system: scalar;
+        Atan2Degrees(_, a) => {
+            let angle = if a[0] == 0 && a[1] == 0 {
+                0.
+            } else {
+                (a[0] as f32).atan2(a[1] as f32).to_degrees()
+            };
+            answer(angle as i32)
+        };
+        ScaledSquareRoot(_, a) => {
+            const SCALE: f32 = 1000.;
+            let sample = a[0] as f32 / SCALE;
+            let root = if sample > 0. { sample.sqrt() } else { sample };
+            answer((root * SCALE) as i32)
+        };
+        SinDegrees | CosDegrees(_, a, _, op) => {
+            let angle = (a[0] as f32).to_radians();
+            let unit = if op == NativeCall::SinDegrees {
+                angle.sin()
+            } else {
+                angle.cos()
+            };
+            answer((4096. * unit) as i32)
+        };
+        IsDebugSession(h, _) => answer(h.world.debug_session);
+        ConfigureScreenCopy(h, a) => {
+            require((0..=5).contains(&a[0]), "unknown screen copy command")?;
+            let index = (a[0] & 1) as usize;
+            let previous = h.world.screen_copy_depth[index];
+            if a[0] < 2 {
+                h.world.screen_copy_depth[index] = a[1] as f32 / 100.;
+            } else if a[0] >= 4 {
+                h.world.screen_copy_depth[index] = [174., 190.][index];
+            }
+            answer((previous * 100.) as i32)
+        };
+        StopCameraTrack(h, _) {
+            h.world.camera = None;
+        }
+        SpawnEvent(h, a) => {
+            let key = u32::try_from(a[0]).map_err(|_| "invalid event key")?;
+            // Optional background events return an empty handle when absent.
+            let kind = symphonia_constants::EventKind::Spawned;
+            match h.program.event(kind.into(), key) {
+                Some(entry) => h.queue_background(entry, key),
+                None => answer(0),
+            }
+        };
+        ReleaseEvent(h, a) => h.edit_background(a[0], None);
+        ControlEvent(h, a) => h.edit_background(a[0], Some(a[1]));
+        ConfigureRendering(h, a) {
+            match RenderingCommand::try_from(a[0]) {
+                Ok(setting) if setting <= RenderingCommand::Setting7 => {
+                    h.world.texture_bindings.insert(a[0], a[1]);
+                }
+                Ok(RenderingCommand::Enabled) => {
+                    h.world.texture_animation_enabled = a[1] != 0;
+                }
+                Ok(RenderingCommand::Reinitialize) => {
+                    h.world.texture_animation_tick = 0;
+                    for (animation, state) in h
+                        .resources
+                        .texture_animations
+                        .iter()
+                        .zip(&mut h.world.texture_animation_states)
+                    {
+                        state.reset(animation, h.world.texture_animation_effect_tick);
+                    }
+                }
+                _ => return Err("render configuration command is not implemented".into()),
+            }
+        }
+        CreateOverlay(h, a, args) {
+            let resource = h.scene_resource(&args[1], ResourceKind::Overlay)?;
+            h.world.insert_actor(
+                a[0],
+                Actor {
+                    heading: a[6] as f32,
+                    cull_outside_view: false,
+                    grounded: false,
+                    collidable: false,
+                    casts_shadow: false,
+                    opacity: 0,
+                    ..Actor::empty([a[2] as f32, a[3] as f32, 0.])
+                },
+            );
+            h.world.overlays.insert(
+                a[0],
+                Overlay {
+                    resource,
+                    born: h.world.tick,
+                    size: [a[4], a[5]],
+                    rgba: [a[7] as u8, a[8] as u8, a[9] as u8, a[10] as u8],
+                    duration: a[11].max(0) as u32,
+                    kind: if a[0] == OverlayActorId::LocationCaption.raw() {
+                        OverlayKind::LocationCaption {
+                            hold_ticks: a[12].max(0) as u32,
+                        }
+                    } else {
+                        OverlayKind::Sprite(SpriteOverlay::new(a[12], a[10] as u8, a[11]))
+                    },
+                },
+            );
+        }
+        SetEffectSetting(h, a) {
+            require(
+                (-2..32).contains(&a[0]),
+                "character light selector is out of range",
+            )?;
+            let selector = if a[0] == -1 { 0 } else { a[0] };
+            h.world
+                .character_lights
+                .entry(selector)
+                .or_default()
+                .set(a[1], [a[2], a[3], a[4]])?;
+            h.world
+                .effect_settings
+                .insert((a[0], a[1]), [a[2], a[3], a[4]]);
+        }
+        SetTransitionMode(h, a) {
+            let mode =
+                TransitionMode::try_from(a[0]).map_err(|_| "transition mode is not implemented")?;
+            require(a[1] >= 0, "transition mode is not implemented")?;
+            if mode == TransitionMode::NextSceneClearShade {
+                // This is the next scene's clear color, not a duration.
+                require(
+                    matches!(a[1] as u8, 0 | 255),
+                    "unsupported transition clear shade",
+                )?;
+                h.world.next_transition_white = Some(a[1] as u8 == 255);
+                return DONE;
+            }
+            let from = h
+                .world
+                .fade
+                .as_ref()
+                .map_or(255., |f| f.before_update(h.world.tick));
+            if mode == TransitionMode::Dissolve {
+                let duration = if a[1] == 0 { 10 } else { a[1] as u32 };
+                h.world.scene_dissolve = Some(crate::world::SceneDissolve {
+                    start_tick: h.world.tick,
+                    duration,
+                });
+                // This command shares the ordinary fade's rate variable;
+                // an already-visible color overlay continues increasing.
+                if from >= 1. {
+                    h.world.fade = Some(Fade::new(
+                        h.world.tick,
+                        duration,
+                        from,
+                        from + 256.,
+                        h.world.fade.as_ref().is_some_and(|f| f.white),
+                    ));
+                }
+                return DONE;
+            }
+            h.world.fade = Some(Fade::new(
+                h.world.tick,
+                a[1] as u32,
+                from,
+                if matches!(
+                    mode,
+                    TransitionMode::FadeFromBlack | TransitionMode::FadeFromWhite
+                ) {
                     0.
                 } else {
-                    (a[0] as f32).atan2(a[1] as f32).to_degrees()
-                };
-                value = Some(angle as i32);
-            }
-            ScaledSquareRoot => {
-                const SCALE: f32 = 1000.;
-                let sample = a[0] as f32 / SCALE;
-                let root = if sample > 0. { sample.sqrt() } else { sample };
-                value = Some((root * SCALE) as i32);
-            }
-            SinDegrees | CosDegrees => {
-                let angle = (a[0] as f32).to_radians();
-                value = Some(
-                    (4096.
-                        * if op == NativeCall::SinDegrees {
-                            angle.sin()
-                        } else {
-                            angle.cos()
-                        }) as i32,
-                );
-            }
-            IsDebugSession => {
-                value = Some(i32::from(self.world.debug_session));
-            }
-            ConfigureScreenCopy => {
-                require((0..=5).contains(&a[0]), "unknown screen copy command")?;
-                let index = (a[0] & 1) as usize;
-                let previous = self.world.screen_copy_depth[index];
-                if a[0] < 2 {
-                    self.world.screen_copy_depth[index] = a[1] as f32 / 100.;
-                } else if a[0] >= 4 {
-                    self.world.screen_copy_depth[index] = [174., 190.][index];
-                }
-                value = Some((previous * 100.) as i32);
-            }
-            StopCameraTrack => {
-                self.world.camera = None;
-            }
-            ReleaseEvent | SpawnEvent | ControlEvent => {
-                return self.background(op, a);
-            }
-            ConfigureRendering => {
-                match RenderingCommand::try_from(a[0]) {
-                    Ok(
-                        RenderingCommand::Setting0
-                        | RenderingCommand::Setting1
-                        | RenderingCommand::Setting2
-                        | RenderingCommand::Setting3
-                        | RenderingCommand::Setting4
-                        | RenderingCommand::Setting5
-                        | RenderingCommand::Setting6
-                        | RenderingCommand::Setting7,
-                    ) => {
-                        self.world.texture_bindings.insert(a[0], a[1]);
-                    }
-                    Ok(RenderingCommand::Enabled) => {
-                        self.world.texture_animation_enabled = a[1] != 0;
-                    }
-                    Ok(RenderingCommand::Reinitialize) => {
-                        self.world.texture_animation_tick = 0;
-                        for (animation, state) in self
-                            .resources
-                            .texture_animations
-                            .iter()
-                            .zip(&mut self.world.texture_animation_states)
-                        {
-                            state.reset(animation, self.world.texture_animation_effect_tick);
-                        }
-                    }
-                    _ => return Err("render configuration command is not implemented".into()),
-                }
-            }
+                    256.
+                },
+                matches!(
+                    mode,
+                    TransitionMode::FadeFromWhite | TransitionMode::FadeToWhite
+                ),
+            ));
         }
-    );
-
-    native_group!(
-        overlays,
-        register_overlays,
-        (self, a, _memory, args, _void),
-        match op {
-            CreateOverlay => {
-                let resource = self.scene_resource(&args[1], ResourceKind::Overlay)?;
-                self.world.insert_actor(
-                    a[0],
-                    Actor {
-                        heading: a[6] as f32,
-                        cull_outside_view: false,
-                        grounded: false,
-                        collidable: false,
-                        casts_shadow: false,
-                        opacity: 0,
-                        ..Actor::empty([a[2] as f32, a[3] as f32, 0.])
-                    },
-                );
-                self.world.overlays.insert(
-                    a[0],
-                    Overlay {
-                        resource,
-                        born: self.world.tick,
-                        size: [a[4], a[5]],
-                        rgba: [a[7] as u8, a[8] as u8, a[9] as u8, a[10] as u8],
-                        duration: a[11].max(0) as u32,
-                        kind: if a[0] == OverlayActorId::LocationCaption.raw() {
-                            OverlayKind::LocationCaption {
-                                hold_ticks: a[12].max(0) as u32,
-                            }
-                        } else {
-                            OverlayKind::Sprite(SpriteOverlay::new(a[12], a[10] as u8, a[11]))
-                        },
-                    },
-                );
-            }
-            SetEffectSetting => {
-                require(
-                    (-2..32).contains(&a[0]),
-                    "character light selector is out of range",
-                )?;
-                let selector = if a[0] == -1 { 0 } else { a[0] };
-                self.world
-                    .character_lights
-                    .entry(selector)
-                    .or_default()
-                    .set(a[1], [a[2], a[3], a[4]])?;
-                self.world
-                    .effect_settings
-                    .insert((a[0], a[1]), [a[2], a[3], a[4]]);
-            }
+        // This command only consumes its argument. The VM has already done that.
+        DiscardValue(_, _) => DONE;
+        PlayCameraTrack(h, a, args) {
+            let resource = h.scene_resource(&args[0], ResourceKind::Camera)?;
+            let mut playback = CameraTrack::new(resource, h.world.tick);
+            playback.playing = a[1] == 0;
+            playback.repeat = u8::from(a[2] == 1);
+            h.world.field_camera.get_or_insert_default().stop_path();
+            h.world.camera = Some(playback);
         }
-    );
-
-    native_group!(
-        dispatch,
-        register_dispatch,
-        (self, a, _memory, args, value),
-        match op {
-            SetTransitionMode => {
-                let mode = TransitionMode::try_from(a[0])
-                    .map_err(|_| "transition mode is not implemented")?;
-                require(a[1] >= 0, "transition mode is not implemented")?;
-                if mode == TransitionMode::NextSceneClearShade {
-                    // This is the next scene's clear color, not a duration.
-                    require(
-                        matches!(a[1] as u8, 0 | 255),
-                        "unsupported transition clear shade",
-                    )?;
-                    self.world.next_transition_white = Some(a[1] as u8 == 255);
-                    return Ok(NativeResult::Continue(None));
-                }
-                let from = self
-                    .world
-                    .fade
-                    .as_ref()
-                    .map_or(255., |f| f.before_update(self.world.tick));
-                if mode == TransitionMode::Dissolve {
-                    let duration = if a[1] == 0 { 10 } else { a[1] as u32 };
-                    self.world.scene_dissolve = Some(crate::world::SceneDissolve {
-                        start_tick: self.world.tick,
-                        duration,
-                    });
-                    // This command shares the ordinary fade's rate variable;
-                    // an already-visible color overlay continues increasing.
-                    if from >= 1. {
-                        self.world.fade = Some(Fade::new(
-                            self.world.tick,
-                            duration,
-                            from,
-                            from + 256.,
-                            self.world.fade.as_ref().is_some_and(|f| f.white),
-                        ));
-                    }
-                    return Ok(NativeResult::Continue(None));
-                }
-                self.world.fade = Some(Fade::new(
-                    self.world.tick,
-                    a[1] as u32,
-                    from,
-                    if matches!(
-                        mode,
-                        TransitionMode::FadeFromBlack | TransitionMode::FadeFromWhite
-                    ) {
-                        0.
-                    } else {
-                        256.
-                    },
-                    matches!(
-                        mode,
-                        TransitionMode::FadeFromWhite | TransitionMode::FadeToWhite
-                    ),
-                ));
+        ConfigureCameraTrack | MapCameraTrackPosition(h, a, _, op) => {
+            let playback = h
+                .world
+                .camera
+                .as_mut()
+                .ok_or("camera track is not active")?;
+            let duration = h
+                .resources
+                .camera_tracks
+                .get(&playback.resource)
+                .ok_or("camera track is not cooked")?
+                .duration_frames();
+            if op == NativeCall::MapCameraTrackPosition {
+                playback.map_position(a[1], a[2], a[3], duration);
+                DONE
+            } else {
+                answer(playback.configure(a[0], a[1], duration)?)
             }
-            // This command only consumes its argument; the VM has already done that.
-            DiscardValue => {}
-            PlayCameraTrack => {
-                let resource = self.scene_resource(&args[0], ResourceKind::Camera)?;
-                let mut playback = CameraTrack::new(resource, self.world.tick);
-                playback.playing = a[1] == 0;
-                playback.repeat = u8::from(a[2] == 1);
-                self.world.field_camera.get_or_insert_default().stop_path();
-                self.world.camera = Some(playback);
-            }
-            ConfigureCameraTrack | MapCameraTrackPosition => {
-                let playback = self
-                    .world
-                    .camera
-                    .as_mut()
-                    .ok_or("camera track is not active")?;
-                let duration = self
-                    .resources
-                    .camera_tracks
-                    .get(&playback.resource)
-                    .ok_or("camera track is not cooked")?
-                    .duration_frames();
-                if op == NativeCall::MapCameraTrackPosition {
-                    playback.map_position(a[1], a[2], a[3], duration);
-                } else {
-                    value = Some(playback.configure(a[0], a[1], duration)?);
-                }
-            }
-        }
-    );
+        };
+    }
 }
 impl NativeHost<'_> {
-    fn invoke_scalar_values(
+    fn decode(
         &mut self,
         call: NativeCall,
         arguments: &[NativeValue],
-        memory: &mut Memory,
-        handler: impl FnOnce(
-            &mut Self,
-            NativeCall,
-            &[i32],
-            &mut Memory,
-            &[NativeValue],
-        ) -> Result<NativeResult, String>,
         controlled: Option<usize>,
-    ) -> Result<NativeResult, String> {
+        handler: impl FnOnce(&mut Self, &[i32]) -> Reply,
+    ) -> Reply {
         let mut values = [0; symphonia_script::vm::ARGUMENT_STACK_LIMIT];
         for (index, value) in arguments.iter().enumerate() {
             values[index] = match value {
@@ -1367,8 +1147,6 @@ impl NativeHost<'_> {
                 NativeCall::DespawnActor
                     | NativeCall::SetActorPosition
                     | NativeCall::MoveActor
-                    | NativeCall::PlayVoice
-                    | NativeCall::YieldCommand
                     | NativeCall::SetActorProperty
                     | NativeCall::SetActorPathPoint
                     | NativeCall::GetActorProperty
@@ -1379,9 +1157,9 @@ impl NativeHost<'_> {
             values[i] = self.world.controlled_actor;
         }
         if portrait_call {
-            self.skit(call, values, memory)
+            self.skit(call, values)
         } else {
-            handler(self, call, values, memory, arguments)
+            handler(self, values)
         }
         .map_err(|error| {
             if let Some(i) = aliased {

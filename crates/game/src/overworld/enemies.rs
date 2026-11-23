@@ -1,7 +1,13 @@
 //! Resident world enemy symbols. Native spawning uses three slots, a 60-update
 //! grace period, and the scene's libc random stream (never formation RNG).
-use super::{Position, World, collision, landmarks::Locations, travel::Mount};
+use super::{
+    Position, World, collision,
+    landmarks::Locations,
+    travel::{Mount, stick_divisor},
+};
+use Behavior::*;
 use anyhow::Result;
+use collision::Mode::Ground;
 use resonance_content::overworld::MovementParameters;
 use resonance_events::{ACTOR_CONTACT_HEIGHT, battle::COMBINED_BATTLE_RADIUS};
 use std::f32::consts::{PI, TAU};
@@ -81,19 +87,17 @@ impl Symbols {
         position: Position,
         variant: u8,
     ) -> Vec<(Position, u8)> {
-        let contacting_slot = self.slots.iter().position(|s| {
-            s.as_ref()
-                .is_some_and(|s| s.position == position && s.variant == variant)
-        });
-        self.slots
-            .iter()
-            .enumerate()
-            .filter_map(|(slot, symbol)| {
-                let symbol = symbol.as_ref()?;
-                (Some(slot) != contacting_slot
-                    && (symbol.position.map()[2] - player.map()[2]).abs() <= ACTOR_CONTACT_HEIGHT
-                    && symbol.position.distance_to(player) <= COMBINED_BATTLE_RADIUS)
-                    .then_some((symbol.position, symbol.variant))
+        let mut excluded = false;
+        self.iter()
+            .filter_map(|s| {
+                let pair = (s.position, s.variant);
+                if !excluded && pair == (position, variant) {
+                    excluded = true;
+                    return None;
+                }
+                ((s.position.map()[2] - player.map()[2]).abs() <= ACTOR_CONTACT_HEIGHT
+                    && s.position.distance_to(player) <= COMBINED_BATTLE_RADIUS)
+                    .then_some(pair)
             })
             .collect()
     }
@@ -127,16 +131,13 @@ impl Symbols {
             } else {
                 // Actor/landmark overlap rejects horizontal movement; terrain
                 // resolution and the next wander target still remain valid.
-                symbol.position = Position::from_map([
-                    previous.map()[0],
-                    previous.map()[1],
-                    symbol.position.map()[2],
-                ])?;
+                let [x, z, _] = previous.map();
+                symbol.position = Position::from_map([x, z, symbol.position.map()[2]])?;
                 symbol.blocked = symbol.blocked.saturating_add(1).min(BLOCKED_PURSUIT_LIMIT);
                 if symbol.blocked == BLOCKED_PURSUIT_LIMIT
-                    && matches!(symbol.behavior, Behavior::Patrol | Behavior::Guard)
+                    && matches!(symbol.behavior, Patrol | Guard)
                 {
-                    symbol.behavior = Behavior::Wander;
+                    symbol.behavior = Wander;
                 }
             }
             self.slots[slot] = Some(symbol);
@@ -159,36 +160,31 @@ impl Symbols {
                 continue;
             }
             let query = c.terrain.query(position, c.parameters.collision.radius)?;
-            let Some(surface) = query.surface(collision::Mode::Ground) else {
+            let Some(surface) = query.surface(Ground) else {
                 continue;
             };
-            if surface.height == 0. || !query.has_clearance(collision::Mode::Ground) {
+            if surface.height == 0. || !query.has_clearance(Ground) {
                 continue;
             }
             let position =
                 Position::from_map([position.map()[0], position.map()[1], surface.height])?;
             let variant = (random.draw() & 1) as u8;
             self.spawned = self.spawned.saturating_add(1).min(1000);
-            let mut behavior = random.draw() % 5 + 1;
+            let mut draw = random.draw() % 5;
             if c.modifier == 0 {
-                if behavior <= 2 && self.spawned < 10 {
-                    behavior = random.draw() % 3 + 3;
-                } else if behavior >= 3 && self.spawned > 20 {
-                    behavior = (random.draw() & 1) + 1;
+                if draw < 2 && self.spawned < 10 {
+                    draw = random.draw() % 3 + 2;
+                } else if draw >= 2 && self.spawned > 20 {
+                    draw = random.draw() & 1;
                 }
             }
-            let behavior = match behavior {
-                1 => Behavior::Patrol,
-                2 => Behavior::Guard,
-                3 => Behavior::Wander,
-                4 => Behavior::Watch,
-                _ => Behavior::Avoid,
-            };
+            let behavior = [Patrol, Guard, Wander, Watch, Avoid][draw as usize];
+            let heading = heading(position, c.position);
             self.slots[slot] = Some(Symbol {
                 position,
                 variant,
-                heading: heading(position, c.position),
-                display_heading: heading(position, c.position),
+                heading,
+                display_heading: heading,
                 speed: 0.,
                 animation: 0,
                 home: position,
@@ -205,10 +201,7 @@ impl Symbols {
         !self
             .iter()
             .any(|symbol| symbol.position.distance_to(position) <= CONTACT_RADIUS)
-            && !c.locations.enemy_obstacles(c.world).any(|landmark| {
-                Position::from_map([landmark.position[0], landmark.position[1], 0.])
-                    .is_ok_and(|p| p.distance_to(position) <= landmark.radius + 50.)
-            })
+            && !c.locations.enemy_blocked(c.world, position)
     }
 }
 impl Symbol {
@@ -226,89 +219,77 @@ impl Symbol {
         }
         let distance = self.position.distance_to(c.position);
         self.animation = 0;
-        let divisor = if c.mount == Mount::Noishe {
-            c.parameters.mounted_stick_divisor
-        } else {
-            c.parameters.foot_stick_divisor
+        let base = c.parameters.stick_maximum / stick_divisor(c.mount, c.parameters);
+        let mounted = c.mount == Mount::Noishe;
+        let chase = |near| {
+            if !mounted {
+                2. * base
+            } else if distance < near {
+                0.5 * base
+            } else {
+                ROAM_SPEED
+            }
         };
-        let base = c.parameters.stick_maximum / divisor;
         let mut speed = ROAM_SPEED;
-        let mut moving = true;
-        match self.behavior {
-            Behavior::Patrol => {
-                if self.pause > 0 {
-                    self.pause -= 1;
+        self.heading = heading(self.position, c.position);
+        let mut moving = match behavior {
+            Patrol => {
+                let outside = c.position.distance_to(self.home) > 968.;
+                if self.pause != 0 || (outside && distance <= 968. && !self.returning) {
                     if self.pause == 0 {
-                        moving = self.wander(500., random)?;
-                    } else {
-                        self.heading = heading(self.position, c.position);
-                        self.animation = 3;
-                        moving = false;
-                    }
-                } else if distance > 968. || c.position.distance_to(self.home) > 968. {
-                    if !self.returning && distance <= 968. {
                         self.returning = true;
                         self.pause = 120;
-                        self.heading = heading(self.position, c.position);
+                    } else {
+                        self.pause -= 1;
+                    }
+                    if self.pause == 0 {
+                        self.wander(500., random)?
+                    } else {
                         self.animation = 3;
-                        moving = false;
-                    } else {
-                        moving = self.wander(500., random)?;
+                        false
                     }
+                } else if distance > 968. || outside {
+                    self.wander(500., random)?
                 } else {
                     self.returning = false;
+                    speed = chase(726.);
+                    true
+                }
+            }
+            Guard => {
+                speed = chase(225.);
+                distance <= 300. && c.position.distance_to(self.home) <= 300.
+            }
+            Wander => self.wander(800., random)?,
+            Watch => false,
+            Avoid if distance > 500. => {
+                if std::mem::take(&mut self.returning) {
+                    self.target = random.around(self.home, 800.)?;
+                    self.blocked = 0;
+                }
+                self.wander(800., random)?
+            }
+            Avoid => {
+                self.returning = true;
+                if c.position.distance_to(self.home) <= 500. {
+                    self.heading = (self.heading + PI).rem_euclid(TAU);
+                    true
+                } else if self.position.distance_to(self.home) >= speed {
+                    self.heading = heading(self.position, self.home);
+                    true
+                } else {
+                    self.position = self.home;
                     self.heading = heading(self.position, c.position);
-                    speed = if c.mount == Mount::Noishe {
-                        if distance < 726. { 0.5 * base } else { 4. }
-                    } else {
-                        2. * base
-                    };
+                    false
                 }
             }
-            Behavior::Guard => {
-                self.heading = heading(self.position, c.position);
-                moving = distance <= 300. && c.position.distance_to(self.home) <= 300.;
-                speed = if c.mount == Mount::Noishe {
-                    if distance < 225. { 0.5 * base } else { 4. }
-                } else {
-                    2. * base
-                };
-            }
-            Behavior::Wander => moving = self.wander(800., random)?,
-            Behavior::Watch => {
-                self.heading = heading(self.position, c.position);
-                moving = false;
-            }
-            Behavior::Avoid => {
-                if distance > 500. {
-                    if self.returning {
-                        self.target = random.around(self.home, 800.)?;
-                        self.blocked = 0;
-                    }
-                    self.returning = false;
-                    moving = self.wander(800., random)?;
-                } else {
-                    self.returning = true;
-                    if c.position.distance_to(self.home) > 500. {
-                        moving = self.position.distance_to(self.home) >= speed;
-                        if moving {
-                            self.heading = heading(self.position, self.home);
-                        } else {
-                            self.position = self.home;
-                            self.heading = heading(self.position, c.position);
-                        }
-                    } else {
-                        self.heading = (heading(self.position, c.position) + PI).rem_euclid(TAU);
-                    }
-                }
-            }
-        }
-        if c.mount == Mount::Noishe && c.speed == 0. {
+        };
+        if mounted && c.speed == 0. {
             moving = false;
         }
         if moving {
             self.animation = if speed > 0.5 * base { 2 } else { 1 };
-            if matches!(self.behavior, Behavior::Patrol | Behavior::Guard) {
+            if matches!(self.behavior, Patrol | Guard) {
                 speed = speed.min(self.speed + 0.75);
             }
         } else {
@@ -318,7 +299,7 @@ impl Symbol {
         let motion = c
             .terrain
             .query(self.position, c.parameters.collision.radius)?
-            .motion(speed, self.heading, collision::Mode::Ground)?;
+            .motion(speed, self.heading, Ground)?;
         self.position = self.position.translated(motion.delta)?;
         let current = self.display_heading.to_degrees().trunc();
         let target = self.heading.to_degrees().trunc();
@@ -326,14 +307,12 @@ impl Symbol {
         self.display_heading = if turn <= TURN_DEGREES || turn >= 360. - TURN_DEGREES {
             self.heading
         } else {
-            (current
-                + if turn > 180. {
-                    -TURN_DEGREES
-                } else {
-                    TURN_DEGREES
-                })
-            .rem_euclid(360.)
-            .to_radians()
+            let step = if turn > 180. {
+                -TURN_DEGREES
+            } else {
+                TURN_DEGREES
+            };
+            (current + step).rem_euclid(360.).to_radians()
         };
         Ok(motion.surface.is_some())
     }
@@ -349,8 +328,8 @@ impl Symbol {
 }
 fn modified(behavior: Behavior, modifier: u8) -> Behavior {
     match (modifier, behavior) {
-        (1, Behavior::Patrol | Behavior::Guard) => Behavior::Avoid,
-        (2, Behavior::Wander | Behavior::Watch | Behavior::Avoid) => Behavior::Patrol,
+        (1, Patrol | Guard) => Avoid,
+        (2, Wander | Watch | Avoid) => Patrol,
         _ => behavior,
     }
 }
@@ -361,16 +340,12 @@ fn heading(from: Position, to: Position) -> f32 {
 struct Random(u32);
 impl Random {
     fn draw(&mut self) -> u32 {
-        self.0 = self.0.wrapping_mul(0x41c64e6d).wrapping_add(0x3039);
-        (self.0 >> 16) & 0x7fff
+        resonance_events::libc_random(&mut self.0)
     }
     fn around(&mut self, origin: Position, radius: f32) -> Result<Position> {
         let angle = TAU * (self.draw() & 4095) as f32 / 4096.;
-        origin.translated([
-            radius * collision::sine(angle),
-            radius * collision::cosine(angle),
-            0.,
-        ])
+        let [x, z] = collision::radial(radius, angle);
+        origin.translated([x, z, 0.])
     }
 }
 

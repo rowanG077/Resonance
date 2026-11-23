@@ -14,27 +14,26 @@ impl Technique<'_> {
     pub(super) fn prepare_steal(
         self,
         resources: &mut Resources<'_>,
-        model: Option<&resonance_battle::ModelDefinition>,
         tp_cost: u16,
         mut timeline: Attack,
         recipe: Steal<TechniqueEvent, sound::Key>,
     ) -> Result<PreparedAttack> {
         let mut tail = timeline.clone();
-        let mut definition = self.prepare_track(resources, model, &mut timeline, None)?;
+        let mut definition = self.prepare_track(resources, &mut timeline, None)?;
         let branch = Continuation::at_steal(recipe.attempt_at, &tail, &timeline)?;
         tail.duration = recipe.success_duration;
         tail.chain_at = None;
         tail.events = recipe.success_events;
-        let mut success = self.prepare_track(resources, model, &mut tail, Some(branch))?;
+        let mut success = self.prepare_track(resources, &mut tail, Some(branch))?;
         let end = definition.end_at.min(success.end_at);
         ensure!(
             recipe.attempt_at <= end,
             "steal attempt starts after the final tick {end}"
         );
         // A success rate change can move presentation cues relative to the main track.
-        self.append_callbacks(resources, model, &mut timeline, &mut definition.events)?;
+        self.append_callbacks(resources, &mut timeline, &mut definition.events)?;
         let mut pending = Vec::new();
-        self.append_callbacks(resources, model, &mut tail, &mut pending)?;
+        self.append_callbacks(resources, &mut tail, &mut pending)?;
         if let Some(bonus) = recipe.bonus {
             ensure!(
                 bonus.at <= end,
@@ -58,14 +57,14 @@ impl Technique<'_> {
         }
         append_remaining(&mut success, pending, recipe.attempt_at);
         super::default_notice(&mut definition.events);
-        let source = crate::battle::model::ModelSource::Party(self.owner.clone());
+        let source = self.performer.source;
         let success_voice = resources.voices.absolute_keyed(
             source.clone(),
             recipe.success_voice.as_ref(),
             &mut resources.sound,
         )?;
         let failure_voice = resources.voices.absolute_keyed(
-            source,
+            source.clone(),
             recipe.failure_voice.as_ref(),
             &mut resources.sound,
         )?;

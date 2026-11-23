@@ -1,26 +1,22 @@
-use super::{Births, normalized, particle};
+use super::{normalized, particle};
 use crate::effect::{BillboardController, Blend, Fade, SpriteOrientation};
 use resonance_content::effect::sprite::{
     CYLINDER_RAY_SPRITE, LIGHT_SHEET_SPRITE, STATION_GLOW_SPRITE,
 };
 
-#[derive(Debug, Clone)]
-pub(super) struct Cylinder {
-    pub palette: u16,
-    pub textures: [(u32, u8); 2],
+parameters! {
+    Cylinder {
+        0 => palette: u16 => PALETTE_INDEX,
+    }
+    state {
+        textures: [(u32, u8); 2],
+    }
 }
 impl Cylinder {
-    pub fn emit(
-        &self,
-        phase: &mut u8,
-        center: [f32; 3],
-        born: u32,
-        clock: u32,
-        rng: &mut u32,
-        out: &mut Births,
-    ) {
+    pub fn emit(&self, visit: super::Visit<'_>, phase: &mut u8) {
+        let super::Visit { src, rng, out } = visit;
         let textured = |index, lifetime, size, alpha, growth| {
-            let mut p = particle(center, born, self.palette, lifetime);
+            let mut p = src.particle(self.palette, lifetime);
             p.texture = Some(self.textures[index]);
             p.uv = Some([0., 0., 254. / 256., 254. / 256.]);
             p.blend = Some(Blend::Additive);
@@ -31,17 +27,17 @@ impl Cylinder {
             p
         };
         if *phase == 0 {
-            if clock.is_multiple_of(10) {
+            if src.clock.is_multiple_of(10) {
                 for (index, size, growth) in [(0, 400., 15.), (1, 250., 5.)] {
                     let mut p = textured(index, 16, size, 150, growth);
                     p.orientation = SpriteOrientation::World;
                     out.push(p);
                 }
             }
-            if clock.is_multiple_of(5) {
+            if src.clock.is_multiple_of(5) {
                 let angle = (crate::world::random(rng) % 360) as f32;
                 let (sin, cos) = angle.to_radians().sin_cos();
-                let mut p = particle(center, born, 94, 17);
+                let mut p = src.particle(94, 17);
                 p.recipe = CYLINDER_RAY_SPRITE;
                 p.orientation = SpriteOrientation::World;
                 p.position[0] -= sin * 125.;
@@ -60,41 +56,34 @@ impl Cylinder {
             p.position[2] += 150.;
             p.fade = Fade::Linear(10.);
             out.push(p);
-            let mut glow = particle(center, born, self.palette, 61);
+            let mut glow = src.glow(self.palette, 61, 150., 50, 1. / 16.);
             glow.recipe = STATION_GLOW_SPRITE;
             glow.position[2] += 150.;
-            glow.size = [150.; 2];
             glow.size_delta = 5.;
-            glow.rgba[3] = 50;
-            glow.fade = Fade::Linear(1. / 16.);
             out.push(glow);
             *phase = 2;
         }
     }
 }
 
-#[derive(Debug, Clone, Default)]
-pub(super) struct Sheet {
-    pub burst: bool,
-    pub palette: u16,
-    pub offset: f32,
-    pub lifetime: u32,
-    pub size: [f32; 2],
-    pub alpha: u8,
-    pub fade: f32,
-    pub growth: f32,
-    pub rate: u32,
+parameters! {
+    Sheet {
+        0 => palette: u16 => PALETTE_INDEX,
+        1 => offset: f32,
+        2 => lifetime: u32 => duration,
+        [3, 4] => size: [f32; 2],
+        5 => alpha: u8 => ALPHA,
+        6 => fade: f32,
+        7 => growth: f32,
+        8 => rate: u32 => COUNT,
+    }
+    state {
+        burst: bool,
+    }
 }
 impl Sheet {
-    pub fn emit(
-        &self,
-        phase: &mut u8,
-        center: [f32; 3],
-        born: u32,
-        clock: u32,
-        camera: [f32; 3],
-        out: &mut Births,
-    ) {
+    pub fn emit(&self, visit: super::Visit<'_>, phase: &mut u8) {
+        let super::Visit { src, rng: _, out } = visit;
         let count = if self.burst {
             if *phase != 0 {
                 return;
@@ -102,12 +91,12 @@ impl Sheet {
             *phase = 1;
             self.rate
         } else {
-            u32::from(clock.is_multiple_of(self.rate.max(1)))
+            u32::from(src.clock.is_multiple_of(self.rate.max(1)))
         };
-        let direction = normalized([camera[0], camera[1], 0.]);
-        let position = std::array::from_fn(|i| center[i] - direction[i] * self.offset);
+        let direction = normalized([src.camera[0], src.camera[1], 0.]);
+        let position = std::array::from_fn(|i| src.center[i] - direction[i] * self.offset);
         for _ in 0..count {
-            let mut p = particle(position, born, self.palette, self.lifetime);
+            let mut p = particle(position, src.born, self.palette, self.lifetime);
             p.recipe = LIGHT_SHEET_SPRITE;
             p.size = self.size;
             p.rgba[3] = self.alpha;

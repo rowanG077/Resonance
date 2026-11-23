@@ -24,7 +24,7 @@ use symphonia_script::vm::{
 use symphonia_script::{
     Program,
     authored::{
-        NativeDeclaration, ScriptState, Type,
+        NativeDeclaration, Type,
         Type::{Bool, I32},
     },
 };
@@ -38,11 +38,15 @@ const MUSIC: Type = Type::Asset("game::audio::Music");
 // The VM and the compiler share these declarations. Every world argument
 // occupies one slot, so a handler can destructure the validated slice by name.
 macro_rules! world_natives {
+    (@read $host:ident, I32, $arg:ident) => { $arg.as_scalar()? };
+    (@read $host:ident, LOCATION, $arg:ident) => { $host.key::<Landmark>($arg)? };
+    (@read $host:ident, ITEM, $arg:ident) => { $host.key::<resonance_content::items::Entry>($arg)? };
+    (@read $host:ident, MODEL, $arg:ident) => { $host.key::<WorldModel>($arg)? };
     (@result) => { None };
     (@result $result:ident) => { Some($result) };
     ($(
         $opcode:literal $name:literal($($arg:ident: $kind:ident),*) $(-> $result:ident)?
-            => |$host:ident| { $($body:tt)* };
+            => |$host:ident| $body:expr;
     )+) => {
         AuthoredBindings::<Self>::new()
         $(.register_typed_values(
@@ -57,28 +61,27 @@ macro_rules! world_natives {
                 let [$($arg),*] = args else {
                     return Err(concat!($name, " argument count mismatch").into());
                 };
-                $($body)*
+                $(let $arg = world_natives!(@read $host, $kind, $arg);)*
+                $body
             },
         ))+
     };
 }
 
+// Each hook borrows exactly the state it may read or publish.
 enum RuleHost<'a> {
     Pure(&'a Library),
-    Entry {
-        progress: &'a Progress<'a>,
-        state: &'a mut ScriptState,
-    },
-    Refresh {
-        progress: &'a Progress<'a>,
-        locations: &'a Locations,
-        appearances: &'a mut BTreeMap<LocationKey, Appearance>,
-    },
-    Terrain {
-        progress: &'a Progress<'a>,
-        locations: &'a Locations,
-        alternates: &'a mut BTreeSet<TileCoordinate>,
-    },
+    Entry(&'a mut PersistentState, &'a Library),
+    Refresh(
+        &'a Progress<'a>,
+        &'a Locations,
+        &'a mut BTreeMap<LocationKey, Appearance>,
+    ),
+    Terrain(
+        &'a Progress<'a>,
+        &'a Locations,
+        &'a mut BTreeSet<TileCoordinate>,
+    ),
 }
 
 fn value(value: impl Into<i32>) -> Result<NativeResult, String> {
@@ -90,18 +93,21 @@ fn id(value: i32) -> Result<u16, String> {
         .map_err(|_| "invalid native world selector".into())
 }
 impl RuleHost<'_> {
-    fn progress(&self) -> Result<&Progress<'_>, String> {
+    fn progress(&self) -> Result<Progress<'_>, String> {
         match self {
-            Self::Entry { progress, .. }
-            | Self::Refresh { progress, .. }
-            | Self::Terrain { progress, .. } => Ok(progress),
-            _ => Err("world progress unavailable".into()),
+            Self::Entry(state, library) => Ok(Progress::saved(
+                state,
+                state.party.as_ref().ok_or("world party is missing")?,
+                library,
+            )),
+            Self::Refresh(p, ..) | Self::Terrain(p, ..) => Ok(**p),
+            Self::Pure(_) => Err("world progress unavailable".into()),
         }
     }
-    fn library(&self) -> Result<&Library, String> {
+    fn library(&self) -> &Library {
         match self {
-            Self::Pure(library) => Ok(library),
-            _ => Ok(self.progress()?.library),
+            Self::Pure(lib) | Self::Entry(_, lib) => lib,
+            Self::Refresh(p, ..) | Self::Terrain(p, ..) => p.library,
         }
     }
     fn key<T: Resource>(&self, value: &NativeValue) -> Result<Key<T>, String> {
@@ -112,15 +118,15 @@ impl RuleHost<'_> {
             return Err(format!("expected {}", T::FAMILY));
         }
         let key = Key::new(reference.key.clone()).map_err(|e| e.to_string())?;
-        self.library()?
+        self.library()
             .catalogue::<T>()
             .and_then(|c| c.get(&key))
             .map_err(|e| e.to_string())?;
         Ok(key)
     }
-    fn native_asset<T: Resource>(&self, selector: &NativeValue) -> Result<NativeResult, String> {
-        let library = self.library()?;
-        let id = id(selector.as_scalar()?)?;
+    fn native_asset<T: Resource>(&self, selector: i32) -> Result<NativeResult, String> {
+        let library = self.library();
+        let id = id(selector)?;
         Ok(NativeResult::Resource(NativeValue::Asset(
             library
                 .native_asset(T::FAMILY, id.into())
@@ -129,7 +135,7 @@ impl RuleHost<'_> {
     }
     fn locations(&self) -> Result<&Locations, String> {
         match self {
-            Self::Refresh { locations, .. } | Self::Terrain { locations, .. } => Ok(locations),
+            Self::Refresh(_, locations, _) | Self::Terrain(_, locations, _) => Ok(locations),
             _ => Err("landmarks unavailable".into()),
         }
     }
@@ -138,7 +144,7 @@ impl RuleHost<'_> {
         key: &LocationKey,
         update: impl FnOnce(&mut Appearance),
     ) -> Result<NativeResult, String> {
-        let Self::Refresh { appearances, .. } = self else {
+        let Self::Refresh(_, _, appearances) = self else {
             return Err("landmark writes require a refresh".into());
         };
         update(
@@ -151,24 +157,20 @@ impl RuleHost<'_> {
 }
 impl Host for RuleHost<'_> {
     fn load_state(&self, name: &str) -> Result<Option<NativeValue>, String> {
-        let state = match self {
-            Self::Entry { state, .. } => &**state,
-            _ => self.progress()?.script_state,
-        };
-        Ok(state.get(name).cloned())
+        Ok(self.progress()?.script_state.get(name).cloned())
     }
     fn store_state(&mut self, name: &str, value: NativeValue) -> Result<(), String> {
-        let Self::Entry { state, .. } = self else {
+        let Self::Entry(state, _) = self else {
             return Err("world state writes require an entry hook".into());
         };
-        state.insert(name.into(), value);
+        state.script_state.insert(name.into(), value);
         Ok(())
     }
     fn resolve_asset(
         &self,
         declaration: &symphonia_script::authored::AssetDeclaration,
     ) -> Result<symphonia_script::authored::AssetReference, String> {
-        self.library()?
+        self.library()
             .asset_reference(&declaration.kind, &declaration.path)
             .map_err(|e| e.to_string())
     }
@@ -177,29 +179,21 @@ impl Host for RuleHost<'_> {
         reference: &symphonia_script::authored::AssetReference,
         kind: &str,
     ) -> Result<(), String> {
-        self.library()?
+        self.library()
             .validate_asset_type(kind, reference)
             .map_err(|e| e.to_string())
     }
     const AUTHORED_NATIVES: AuthoredBindings<Self> = world_natives! {
-        64 "game::native::world::global"(index: I32) -> I32 => |h| {
-            let word = resonance_events::script_global(h.progress()?.memory, index.as_scalar()?);
-            value(word.map_err(|e| e.to_string())?)
-        };
-        65 "game::native::world::flag"(flag: I32) -> Bool => |h| {
-            value(h.progress()?.event_flags.contains(&id(flag.as_scalar()?)?))
-        };
-        66 "game::world::item_count"(item: ITEM) -> I32 => |h| {
-            let items = h.progress()?.items;
-            let key = h.key::<resonance_content::items::Entry>(item)?;
-            value(items.get(&key).copied().unwrap_or(0))
-        };
-        67 "game::world::visited"(location: LOCATION) -> Bool => |h| {
-            value(h.progress()?.visited.contains(&h.key::<Landmark>(location)?))
-        };
+        64 "game::native::world::global"(index: I32) -> I32 => |h|
+            value(resonance_events::script_global(h.progress()?.memory, index).map_err(|e| e.to_string())?);
+        65 "game::native::world::flag"(flag: I32) -> Bool => |h|
+            value(h.progress()?.event_flags.contains(&id(flag)?));
+        66 "game::world::item_count"(item: ITEM) -> I32 => |h|
+            value(h.progress()?.items.get(&item).copied().unwrap_or(0));
+        67 "game::world::visited"(location: LOCATION) -> Bool => |h|
+            value(h.progress()?.visited.contains(&location));
         68 "game::world::party_available"(location: LOCATION) -> Bool => |h| {
-            let key = h.key::<Landmark>(location)?;
-            let landmark = h.locations()?.definition(&key).ok_or("unknown world location")?;
+            let landmark = h.locations()?.definition(&location).ok_or("unknown world location")?;
             value(h.progress()?.party_available(landmark))
         };
         69 "game::world::guidepost_count"() -> I32 => |h| {
@@ -207,64 +201,51 @@ impl Host for RuleHost<'_> {
             value(i32::try_from(count).map_err(|_| "guidepost count exceeds range")?)
         };
         70 "game::world::guidepost_location"(index: I32) -> LOCATION => |h| {
-            let key = h.locations()?.guidepost_key(index.as_scalar()?)?;
+            let key = h.locations()?.guidepost_key(index)?;
             Ok(NativeResult::Resource(ResourceLibrary::asset(key)))
         };
         71 "game::world::guidepost_known"(index: I32) -> Bool => |h| {
             let locations = h.locations()?;
-            let key = locations.guidepost_key(index.as_scalar()?)?;
+            let key = locations.guidepost_key(index)?;
             let post = locations.guidepost(key).ok_or("missing guidepost")?;
             value(h.progress()?.event_flags.contains(&post.discovery_flag.get()))
         };
         72 "game::world::set_interaction"(location: LOCATION, mode: I32) => |h| {
-            let key = h.key::<Landmark>(location)?;
-            let raw = u8::try_from(mode.as_scalar()?).map_err(|_| "invalid landmark interaction")?;
+            let raw = u8::try_from(mode).map_err(|_| "invalid landmark interaction")?;
             let interaction = Interaction::try_from(raw).map_err(|e| e.to_string())?;
-            h.set(&key, |a| a.interaction = interaction)
+            h.set(&location, |a| a.interaction = interaction)
         };
-        73 "game::world::hide_marker"(location: LOCATION) => |h| {
-            let key = h.key::<Landmark>(location)?;
-            h.set(&key, |a| a.marker = Marker::None)
-        };
-        74 "game::world::set_model"(location: LOCATION, model: MODEL) => |h| {
-            let key = h.key::<Landmark>(location)?;
-            let model = h.key::<WorldModel>(model)?;
-            h.set(&key, |a| a.marker = Marker::Model(model))
-        };
-        75 "game::world::unmodeled_marker"(location: LOCATION) => |h| {
-            let key = h.key::<Landmark>(location)?;
-            h.set(&key, |a| a.marker = Marker::Unmodeled)
-        };
+        73 "game::world::hide_marker"(location: LOCATION) => |h|
+            h.set(&location, |a| a.marker = Marker::None);
+        74 "game::world::set_model"(location: LOCATION, model: MODEL) => |h|
+            h.set(&location, |a| a.marker = Marker::Model(model));
+        75 "game::world::unmodeled_marker"(location: LOCATION) => |h|
+            h.set(&location, |a| a.marker = Marker::Unmodeled);
         76 "game::world::blocked"(location: LOCATION) -> Bool => |h| {
-            let key = h.key::<Landmark>(location)?;
             let appearance = match h {
-                RuleHost::Refresh { appearances, .. } => appearances.get(&key).cloned(),
-                _ => h.locations()?.appearance(&key),
+                RuleHost::Refresh(_, _, appearances) => appearances.get(&location).cloned(),
+                _ => h.locations()?.appearance(&location),
             };
             value(appearance.is_some_and(|a| a.interaction == Interaction::Blocked))
         };
         77 "game::world::alternate_tile"(column: I32, row: I32) => |h| {
-            let RuleHost::Terrain { alternates, .. } = h else {
+            let RuleHost::Terrain(_, _, alternates) = h else {
                 return Err("terrain writes require terrain selection".into());
             };
-            let column = u8::try_from(column.as_scalar()?).map_err(|_| "invalid terrain column")?;
-            let row = u8::try_from(row.as_scalar()?).map_err(|_| "invalid terrain row")?;
+            let column = u8::try_from(column).map_err(|_| "invalid terrain column")?;
+            let row = u8::try_from(row).map_err(|_| "invalid terrain row")?;
             alternates.insert(TileCoordinate::new(column, row).map_err(|e| e.to_string())?);
             Ok(NativeResult::Continue(None))
         };
-        78 "game::native::world::location"(selector: I32) -> LOCATION => |h| {
-            h.native_asset::<Landmark>(selector)
-        };
-        79 "game::native::world::item"(selector: I32) -> ITEM => |h| {
-            h.native_asset::<resonance_content::items::Entry>(selector)
-        };
+        78 "game::native::world::location"(selector: I32) -> LOCATION => |h|
+            h.native_asset::<Landmark>(selector);
+        79 "game::native::world::item"(selector: I32) -> ITEM => |h|
+            h.native_asset::<resonance_content::items::Entry>(selector);
         80 "game::native::world::marker_model"(world: I32, model: I32) -> MODEL => |h| {
-            let world = world.as_scalar()?;
-            let model = model.as_scalar()?;
             if !(0..2).contains(&world) || !(0..256).contains(&model) {
                 return Err("invalid native marker selector".into());
             }
-            let library = h.library()?;
+            let library = h.library();
             let key = library.document::<ResourceBindings<WorldModel>>(
                 resonance_content::overworld::document::MARKERS,
             ).and_then(|b| b.target((world * 256 + model) as u32)).map_err(|e| e.to_string())?;
@@ -272,17 +253,14 @@ impl Host for RuleHost<'_> {
             Ok(NativeResult::Resource(ResourceLibrary::asset(key)))
         };
         81 "game::native::world::location_in_range"(location: LOCATION, first: I32, last: I32) -> Bool => |h| {
-            let key = h.key::<Landmark>(location)?;
-            let first = u32::from(id(first.as_scalar()?)?);
-            let last = u32::from(id(last.as_scalar()?)?);
-            let bindings = h.library()?.document::<ResourceBindings<Landmark>>(
+            let ids = u32::from(id(first)?)..=u32::from(id(last)?);
+            let bindings = h.library().document::<ResourceBindings<Landmark>>(
                 resonance_content::overworld::document::LOCATIONS,
             ).map_err(|e| e.to_string())?;
-            value(bindings.iter().any(|(id, target)| (first..=last).contains(&id) && target == &key))
+            value(bindings.iter().any(|(id, target)| ids.contains(&id) && target == &location))
         };
-        82 "game::native::world::music"(selector: I32) -> MUSIC => |h| {
-            h.native_asset::<resonance_content::music::Definition>(selector)
-        };
+        82 "game::native::world::music"(selector: I32) -> MUSIC => |h|
+            h.native_asset::<resonance_content::music::Definition>(selector);
     };
 }
 
@@ -310,16 +288,13 @@ impl Programs {
             if let Some(LocationEvent::Task { function }) = &location.event
                 && checked.insert(function)
             {
-                let (module, _) = function
-                    .rsplit_once("::")
-                    .context("missing landmark task module")?;
-                if !landmark_modules.contains_key(module) {
-                    landmark_modules.insert(
-                        module.to_owned(),
-                        crate::authored::compile_field(module, sources)?,
-                    );
-                }
-                crate::authored::check_landmark_task(&landmark_modules[module], function)?;
+                let program = crate::authored::task_module(
+                    &mut landmark_modules,
+                    function,
+                    "landmark",
+                    |module| crate::authored::compile_field(module, sources),
+                )?;
+                crate::authored::check_landmark_task(program, function)?;
             }
         }
         Ok(Self {
@@ -336,37 +311,19 @@ impl Programs {
     }
 }
 
-#[derive(Clone, Copy)]
-enum Rule {
-    Refresh,
-    OnEnter,
-    RecordsVisit,
-    Music,
-    TerrainVariants,
-}
-impl Rule {
-    const ALL: [Self; 5] = [
-        Self::Refresh,
-        Self::OnEnter,
-        Self::RecordsVisit,
-        Self::Music,
-        Self::TerrainVariants,
-    ];
-    fn signature(self) -> (&'static str, u16, u16) {
-        match self {
-            Self::Refresh => ("world::rules::refresh", 0, 0),
-            Self::OnEnter => ("world::rules::on_enter", 1, 0),
-            Self::RecordsVisit => ("world::rules::records_visit", 1, 1),
-            Self::Music => ("world::rules::music", 2, 1),
-            Self::TerrainVariants => ("world::rules::terrain_variants", 1, 0),
-        }
-    }
-}
+// The type fixes the hook's input and return arity at validation and at
+// each invocation. Keeping the resolved name beside the PC preserves errors.
+#[derive(Debug, Clone, Copy)]
+struct Rule<const INPUTS: usize, const OUTPUTS: usize>(&'static str, u32);
 
 #[derive(Debug)]
 pub struct Rules {
     program: Arc<Program>,
-    entries: [u32; Rule::ALL.len()],
+    refresh: Rule<0, 0>,
+    on_enter: Rule<1, 0>,
+    records_visit: Rule<1, 1>,
+    music: Rule<2, 1>,
+    terrain_variants: Rule<1, 0>,
 }
 impl Rules {
     pub fn prepare(sources: &impl SourceResolver) -> Result<Arc<Self>> {
@@ -381,49 +338,52 @@ impl Rules {
             "world rules cannot display messages"
         );
         Vm::validate_bindings::<RuleHost>(&module.program)?;
-        let mut entries = [0; Rule::ALL.len()];
-        for rule in Rule::ALL {
-            let (name, parameters, results) = rule.signature();
-            let function = authored
+        fn bind<const I: usize, const O: usize>(
+            program: &Program,
+            name: &'static str,
+        ) -> Result<Rule<I, O>> {
+            let function = program
+                .authored()
+                .unwrap()
                 .functions
                 .iter()
                 .find(|f| f.name == name)
                 .with_context(|| format!("missing {name}"))?;
             ensure!(
                 !function.is_task
-                    && function.parameters == parameters
-                    && function.results == results,
+                    && usize::from(function.parameters) == I
+                    && usize::from(function.results) == O,
                 "invalid world rule signature: {name}"
             );
-            entries[rule as usize] = function.entry;
+            Ok(Rule(name, function.entry))
         }
+        let program = Arc::new(module.program);
         Ok(Arc::new(Self {
-            program: Arc::new(module.program),
-            entries,
+            refresh: bind(&program, "world::rules::refresh")?,
+            on_enter: bind(&program, "world::rules::on_enter")?,
+            records_visit: bind(&program, "world::rules::records_visit")?,
+            music: bind(&program, "world::rules::music")?,
+            terrain_variants: bind(&program, "world::rules::terrain_variants")?,
+            program,
         }))
     }
-    fn run<const N: usize>(
+    fn run<const I: usize, const N: usize>(
         &self,
-        rule: Rule,
-        args: &[NativeValue],
-        host: &mut RuleHost<'_>,
+        Rule(name, pc): Rule<I, N>,
+        args: [NativeValue; I],
+        mut host: RuleHost<'_>,
     ) -> Result<[NativeValue; N]> {
-        for declaration in &self
-            .program
-            .authored()
-            .context("world rules are not authored")?
-            .assets
-        {
+        for declaration in self.program.assets() {
             let reference = host
                 .resolve_asset(declaration)
                 .map_err(anyhow::Error::msg)?;
             host.validate_asset(&reference, &declaration.kind)
                 .map_err(anyhow::Error::msg)?;
         }
-        let mut vm = Vm::with_values(self.program.clone(), self.entries[rule as usize], args)?;
+        let mut vm = Vm::with_values(self.program.clone(), pc, &args)?;
         let result = vm
-            .run(host, &mut Memory::default(), 32_768)
-            .with_context(|| format!("world rule {}", rule.signature().0))?;
+            .run(&mut host, &mut Memory::default(), 32_768)
+            .with_context(|| format!("world rule {name}"))?;
         ensure!(
             result.event == RunEvent::Halted,
             "world rule unexpectedly suspended"
@@ -439,28 +399,21 @@ impl Rules {
         persistent: &mut PersistentState,
         library: &Library,
     ) -> Result<()> {
-        let party = persistent
-            .party
-            .as_ref()
-            .context("world party is missing")?;
-        let progress = Progress::saved(persistent, party, library);
-        let mut state = persistent.script_state.clone();
-        self.run::<0>(
-            Rule::OnEnter,
-            &[(world.index() as i32).into()],
-            &mut RuleHost::Entry {
-                progress: &progress,
-                state: &mut state,
-            },
-        )?;
-        persistent.script_state = state;
-        Ok(())
+        ensure!(persistent.party.is_some(), "world party is missing");
+        // Entry reads and writes script state directly. On failure the entire
+        // incoming state is dropped, leaving the departing scene untouched.
+        self.run(
+            self.on_enter,
+            [(world.index() as i32).into()],
+            RuleHost::Entry(persistent, library),
+        )
+        .map(drop)
     }
     pub(super) fn records_visit(&self, location: &LocationKey, library: &Library) -> Result<bool> {
         let [value] = self.run(
-            Rule::RecordsVisit,
-            &[ResourceLibrary::asset(location)],
-            &mut RuleHost::Pure(library),
+            self.records_visit,
+            [ResourceLibrary::asset(location)],
+            RuleHost::Pure(library),
         )?;
         Ok(value.as_scalar().map_err(anyhow::Error::msg)? != 0)
     }
@@ -471,9 +424,9 @@ impl Rules {
         resources: &ResourceLibrary,
     ) -> Result<resonance_content::music::Key> {
         let [value] = self.run(
-            Rule::Music,
-            &[(mount as i32).into(), bank.into()],
-            &mut RuleHost::Pure(resources.namespace().map_err(anyhow::Error::msg)?),
+            self.music,
+            [(mount as i32).into(), bank.into()],
+            RuleHost::Pure(resources.namespace().map_err(anyhow::Error::msg)?),
         )?;
         resources.key(&value).map_err(anyhow::Error::msg)
     }
@@ -484,15 +437,8 @@ impl Rules {
     ) -> Result<BTreeMap<LocationKey, Appearance>> {
         let mut appearances =
             Locations::default_appearances(&locations.definitions, Some(progress));
-        self.run::<0>(
-            Rule::Refresh,
-            &[],
-            &mut RuleHost::Refresh {
-                progress,
-                locations,
-                appearances: &mut appearances,
-            },
-        )?;
+        let host = RuleHost::Refresh(progress, locations, &mut appearances);
+        self.run(self.refresh, [], host)?;
         Ok(appearances)
     }
     pub(super) fn terrain_variants(
@@ -502,15 +448,8 @@ impl Rules {
         world: World,
     ) -> Result<BTreeSet<TileCoordinate>> {
         let mut alternates = BTreeSet::new();
-        self.run::<0>(
-            Rule::TerrainVariants,
-            &[(world.index() as i32).into()],
-            &mut RuleHost::Terrain {
-                progress,
-                locations,
-                alternates: &mut alternates,
-            },
-        )?;
+        let host = RuleHost::Terrain(progress, locations, &mut alternates);
+        self.run(self.terrain_variants, [(world.index() as i32).into()], host)?;
         Ok(alternates)
     }
 }

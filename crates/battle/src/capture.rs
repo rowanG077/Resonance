@@ -32,25 +32,39 @@ impl State {
 }
 
 impl Battle {
+    fn capture_running(&self, captor: ActorId, action: ActionId) -> bool {
+        self.runtime[captor.index()]
+            .task()
+            .action()
+            .is_some_and(|(id, sequence)| *id == action && sequence.running())
+    }
+
+    fn capture_link(&self, victim: ActorId) -> Option<Link> {
+        self.runtime[victim.index()].capture.held_by
+    }
+
+    fn held_link_mut(&mut self, captor: ActorId) -> Option<&mut Link> {
+        let victim = self.held_victim(captor)?;
+        self.runtime[victim.index()].capture.held_by.as_mut()
+    }
+
     pub(crate) fn held_victim(&self, captor: ActorId) -> Option<ActorId> {
         self.runtime[captor.index()].capture.held_victim
     }
 
     /// Contact can start a capture after this update's attachment visit.
     pub(crate) fn placed_captor(&self, victim: ActorId) -> Option<ActorId> {
-        let link = self.runtime[victim.index()].capture.held_by?;
+        let link = self.capture_link(victim)?;
         link.placed.then_some(link.captor)
     }
 
     pub(crate) fn is_captured(&self, victim: ActorId) -> bool {
-        self.runtime[victim.index()].capture.held_by.is_some()
+        self.capture_link(victim).is_some()
     }
 
     #[cfg(feature = "test-support")]
     pub fn fixture_capture(&self, victim: ActorId) -> Option<(ActorId, bool)> {
-        self.runtime[victim.index()]
-            .capture
-            .held_by
+        self.capture_link(victim)
             .map(|link| (link.captor, link.hidden))
     }
 
@@ -63,10 +77,7 @@ impl Battle {
     ) -> Result<()> {
         if self.held_victim(captor).is_some()
             || self.is_captured(victim)
-            || !self.runtime[captor.index()]
-                .task()
-                .action()
-                .is_some_and(|(id, sequence)| *id == action && sequence.running())
+            || !self.capture_running(captor, action)
         {
             return Ok(());
         }
@@ -108,7 +119,7 @@ impl Battle {
         victim: ActorId,
         placements: &[Option<resonance_content::animation::Matrix>],
     ) -> Result<bool> {
-        let Some(link) = self.runtime[victim.index()].capture.held_by else {
+        let Some(link) = self.capture_link(victim) else {
             return Ok(false);
         };
         ensure!(
@@ -116,10 +127,7 @@ impl Battle {
             "nonreciprocal capture"
         );
         if !self.actors[link.captor.index()].available()
-            || !self.runtime[link.captor.index()]
-                .task()
-                .action()
-                .is_some_and(|(id, sequence)| *id == link.action && sequence.running())
+            || !self.capture_running(link.captor, link.action)
         {
             self.interrupt_capture(link.captor);
             return Ok(false);
@@ -145,18 +153,13 @@ impl Battle {
     }
 
     pub(crate) fn captured_visibility(&mut self, captor: ActorId, visible: bool) {
-        if let Some(victim) = self.held_victim(captor)
-            && let Some(link) = &mut self.runtime[victim.index()].capture.held_by
-        {
+        if let Some(link) = self.held_link_mut(captor) {
             link.hidden = !visible;
         }
     }
 
     pub(crate) fn capture_hidden(&self, victim: ActorId) -> bool {
-        self.runtime[victim.index()]
-            .capture
-            .held_by
-            .is_some_and(|link| link.hidden)
+        self.capture_link(victim).is_some_and(|link| link.hidden)
     }
 
     pub(crate) fn captured_velocity(
@@ -179,9 +182,7 @@ impl Battle {
 
     /// Finish following this update's attachment before applying the release impulse.
     pub(crate) fn request_capture_release(&mut self, captor: ActorId, hitstun: u16) {
-        if let Some(victim) = self.held_victim(captor)
-            && let Some(link) = &mut self.runtime[victim.index()].capture.held_by
-        {
+        if let Some(link) = self.held_link_mut(captor) {
             link.release_hitstun = Some(hitstun);
         }
     }
@@ -216,7 +217,7 @@ impl Battle {
 
     pub(crate) fn release_capture_links(&mut self, actor: ActorId) {
         self.interrupt_capture(actor);
-        if let Some(link) = self.runtime[actor.index()].capture.held_by {
+        if let Some(link) = self.capture_link(actor) {
             self.interrupt_capture(link.captor);
         }
     }

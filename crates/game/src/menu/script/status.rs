@@ -25,7 +25,7 @@ pub(super) struct Cache {
     effects: BTreeMap<(i32, i32), Vec<DescriptionKey>>,
 }
 
-fn choices(h: &mut impl read::Read, costumes: bool) -> Result<&Choices, String> {
+fn choices(h: &mut impl read::Read, costumes: bool) -> Reply<&Choices> {
     let (menu, cache) = h.cached_service(Service::Status)?;
     let index = member(menu.party(), menu.character)?;
     Ok(cache
@@ -35,7 +35,7 @@ fn choices(h: &mut impl read::Read, costumes: bool) -> Result<&Choices, String> 
         .or_insert_with(|| menu.status_choices_for(&menu.party().members[index], costumes)))
 }
 
-fn effects<'a>(h: &'a mut impl read::Read, actor: &[i32]) -> Result<&'a [DescriptionKey], String> {
+fn effects<'a>(h: &'a mut impl read::Read, actor: &[i32]) -> Reply<&'a [DescriptionKey]> {
     let key = (actor[0], actor[1]);
     if !h.cache().status.effects.contains_key(&key) {
         let captions = gameplay::resolve_actor(h, actor)?
@@ -61,7 +61,7 @@ menu_record! {
     }
 }
 
-fn member(party: &Party, position: usize) -> Result<usize, String> {
+fn member(party: &Party, position: usize) -> Reply<usize> {
     let id = party
         .formation
         .get(position)
@@ -69,7 +69,7 @@ fn member(party: &Party, position: usize) -> Result<usize, String> {
     party.member_index(id)
 }
 
-pub(super) fn selected(h: &Host<'_>) -> Result<usize, String> {
+pub(super) fn selected(h: &Host<'_>) -> Reply<usize> {
     h.require_service(Service::Status)?;
     member(h.live_party()?, h.menu.character)
 }
@@ -138,7 +138,7 @@ menu_reads! {
         let id = effects(h, actor)?.get(row).ok_or("invalid equipment effect")?.clone();
         let caption = h.data()?.status_text().script()?
             .equipment_effects.get(&id).ok_or("equipment effect caption was not prepared")?;
-        scalar(t.insert(caption)?)
+        t.insert(caption)?
     };
     status::choices(costumes: Bool) => |h| {
         let (choices, equipped) = choices(h, costumes)?;
@@ -151,10 +151,10 @@ menu_reads! {
     };
     status::choice(costumes: Bool, row: usize) -> TITLE => |h, t| {
         let (list, _) = choices(h, costumes)?;
-        values(match list.get(row).ok_or("invalid status choice")?.clone() {
+        match list.get(row).ok_or("invalid status choice")?.clone() {
             Choice::Default => [-1, -1, 0, 0, 0, 0, 0, 0, 0],
             Choice::Title(id) => title(h.data()?, &id, t)?,
-        })
+        }
     };
 }
 
@@ -163,16 +163,12 @@ menu_api! {
         h.require_update()?;
         h.require_page(h.menu.page() == Page::Status)?;
         let index = selected(h)?;
-        scalar(if !h.menu.can_rename() { 0 } else if h.menu.open_rename(index) { 1 } else { 2 })
+        if !h.menu.can_rename() { 0 } else if h.menu.open_rename(index) { 1 } else { 2 }
     };
     status::apply_choice(costumes: Bool, row: usize) -> Bool => |h| {
         selected(h)?;
-        h.stage_service(Service::Status)?;
-        let applied = h
-            .menu
-            .apply_status_choice(costumes, row)
-            .is_some();
-        scalar(applied)
+        let menu = h.stage_service(Service::Status)?;
+        menu.apply_status_choice(costumes, row).is_some()
     };
 }
 

@@ -1,66 +1,34 @@
 //! One action hint shared by nearby actors, doors and memory circles.
 use anyhow::Result;
 
-const HOLD_TICKS: u8 = 30;
-const FADE_TICKS: u8 = 20;
+const HOLD_TICKS: u16 = 30;
+const FADE_TICKS: u16 = 20;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[repr(u8)]
-pub enum FieldAction {
-    Enter = 1,
-    Talk = 2,
-    Shop = 4,
-    Examine = 5,
-    Open = 6,
-    Push = 7,
-    Pull = 8,
-    Operate = 9,
-    Switch = 10,
-    Climb = 11,
-    Descend = 12,
-    Jump = 13,
-    Hit = 14,
-    Read = 15,
-    Rest = 16,
-    Eat = 17,
-    Leave = 18,
-    Move = 19,
-    Grab = 20,
-    Question = 21,
-    Exclamation = 22,
-    Save = 23,
-    Warp = 24,
+// The label number is also the texture slot. Legacy slot 3 uses Leave.
+macro_rules! actions {
+    ($($name:ident = $id:literal),+ $(,)?) => {
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        #[repr(u8)]
+        pub enum FieldAction { $($name = $id,)+ }
+
+        impl FieldAction {
+            pub(super) fn from_id(id: u32) -> Result<Option<Self>> {
+                Ok(match id {
+                    0 => None,
+                    3 => Some(Self::Leave),
+                    $($id => Some(Self::$name),)+
+                    _ => anyhow::bail!("unsupported field action hint {id}"),
+                })
+            }
+        }
+    };
 }
-impl FieldAction {
-    pub(super) fn from_id(id: u32) -> Result<Option<Self>> {
-        Ok(match id {
-            0 => None,
-            1 => Some(Self::Enter),
-            2 => Some(Self::Talk),
-            4 => Some(Self::Shop),
-            5 => Some(Self::Examine),
-            6 => Some(Self::Open),
-            7 => Some(Self::Push),
-            8 => Some(Self::Pull),
-            9 => Some(Self::Operate),
-            10 => Some(Self::Switch),
-            11 => Some(Self::Climb),
-            12 => Some(Self::Descend),
-            13 => Some(Self::Jump),
-            14 => Some(Self::Hit),
-            15 => Some(Self::Read),
-            16 => Some(Self::Rest),
-            17 => Some(Self::Eat),
-            3 | 18 => Some(Self::Leave),
-            19 => Some(Self::Move),
-            20 => Some(Self::Grab),
-            21 => Some(Self::Question),
-            22 => Some(Self::Exclamation),
-            23 => Some(Self::Save),
-            24 => Some(Self::Warp),
-            _ => anyhow::bail!("unsupported field action hint {id}"),
-        })
-    }
+
+actions! {
+    Enter = 1, Talk = 2, Shop = 4, Examine = 5, Open = 6, Push = 7, Pull = 8,
+    Operate = 9, Switch = 10, Climb = 11, Descend = 12, Jump = 13, Hit = 14,
+    Read = 15, Rest = 16, Eat = 17, Leave = 18, Move = 19, Grab = 20,
+    Question = 21, Exclamation = 22, Save = 23, Warp = 24,
 }
 
 impl super::FieldSession {
@@ -68,35 +36,33 @@ impl super::FieldSession {
     /// that will run on the first update with player control.
     pub(super) fn has_traversal_exit(&self) -> bool {
         let world = &self.events.world;
-        let traversal = |label| {
-            [FieldAction::Climb, FieldAction::Descend, FieldAction::Jump]
-                .iter()
-                .any(|action| *action as u32 == label)
+        use FieldAction::{Climb, Descend, Jump};
+        let traversal = |label| [Climb, Descend, Jump].iter().any(|a| *a as u32 == label);
+        if let Some(id) = self.interaction_target()
+            && traversal(world.actors[&id].interaction_label as u32)
+        {
+            return true;
+        }
+        let Some(player) = super::player(world) else {
+            return false;
         };
-        self.interaction_target()
-            .is_some_and(|id| traversal(world.actors[&id].interaction_label as u32))
-            || world
-                .actors
-                .get(&world.controlled_actor)
-                .is_some_and(|player| {
-                    world.triggers.iter().any(|trigger| {
-                        let exit = match trigger.transition {
-                            Some([label, _, _]) => traversal(label),
-                            None => trigger.activation_context().is_some(),
-                        };
-                        exit && trigger.touches(player.position, player.radius)
-                    })
-                })
+        world.triggers.iter().any(|trigger| {
+            let exit = match trigger.transition {
+                Some([label, _, _]) => traversal(label),
+                None => trigger.activation_context().is_some(),
+            };
+            exit && trigger.touches(player.position, player.radius)
+        })
     }
 
     pub(super) fn interaction_action(&self) -> Result<Option<FieldAction>> {
-        if super::save_point::SavePoints::sealed_target(&self.events.world).is_some() {
+        let world = &self.events.world;
+        if super::save_point::SavePoints::sealed_target(world).is_some()
+            || super::treasure::Treasures::target(world).is_some()
+        {
             return Ok(Some(FieldAction::Examine));
         }
-        if super::treasure::Treasures::target(&self.events.world).is_some() {
-            return Ok(Some(FieldAction::Examine));
-        }
-        if super::blocks::Blocks::target(&self.events.world).is_some() {
+        if super::blocks::Blocks::target(world).is_some() {
             return Ok(Some(FieldAction::Grab));
         }
         let Some(id) = self.interaction_target() else {
@@ -115,39 +81,55 @@ pub struct ActionPrompt {
     pub text_opacity: u8,
 }
 
+// Action labels and skit titles share the same background and text fades.
+// Hidden actions keep counting down. Skits pause their clock when hidden.
+#[derive(Default, Clone)]
+pub(super) struct Notice {
+    pub remaining: u16,
+    pub opacity: u8,
+    pub text_opacity: u8,
+}
+impl Notice {
+    pub fn step(&mut self, visible: bool) -> bool {
+        if self.remaining == 0 {
+            self.opacity = 0;
+            return false;
+        }
+        if visible {
+            let fading = self.remaining < FADE_TICKS;
+            self.opacity = if fading {
+                self.opacity.saturating_sub(12)
+            } else {
+                self.opacity.saturating_add(8)
+            };
+            self.text_opacity = if fading {
+                (self.remaining * 12) as u8
+            } else {
+                255
+            };
+        }
+        self.remaining -= 1;
+        visible
+    }
+}
+
 #[derive(Default, Clone)]
 pub(super) struct ActionHints {
     pub prompt: Option<ActionPrompt>,
     action: Option<FieldAction>,
-    remaining: u8,
-    opacity: u8,
+    notice: Notice,
 }
 impl ActionHints {
     pub fn step(&mut self, action: Option<FieldAction>, visible: bool) {
-        if let Some(action) = action {
-            self.action = Some(action);
-            self.remaining = HOLD_TICKS;
+        if action.is_some() {
+            self.action = action;
+            self.notice.remaining = HOLD_TICKS;
         }
-        if self.remaining == 0 {
-            self.opacity = 0;
-        }
-        self.prompt = self
-            .action
-            .filter(|_| visible && self.remaining > 0)
-            .map(|action| {
-                let fading = self.remaining < FADE_TICKS;
-                self.opacity = if fading {
-                    self.opacity.saturating_sub(12)
-                } else {
-                    self.opacity.saturating_add(8)
-                };
-                ActionPrompt {
-                    action,
-                    opacity: self.opacity,
-                    text_opacity: if fading { self.remaining * 12 } else { 255 },
-                }
-            });
-        self.remaining = self.remaining.saturating_sub(1);
+        self.prompt = self.notice.step(visible).then(|| ActionPrompt {
+            action: self.action.unwrap(),
+            opacity: self.notice.opacity,
+            text_opacity: self.notice.text_opacity,
+        });
     }
 }
 

@@ -7,12 +7,8 @@ impl Battle {
         combat: bool,
         cues: &mut Vec<Cue>,
     ) {
-        let actor = &self.actors[index];
-        if !combat || !actor.available() {
-            return;
-        }
-        let tick = self.actors[index].tick_conditions(combat);
         let actor = &mut self.actors[index];
+        let tick = actor.tick_conditions(combat);
         let percentages = actor.conditions.gear_regeneration();
         for (enabled, kind, percent) in [
             (tick.regenerate_hp, RecoveryKind::Hp, percentages.hp_percent),

@@ -33,26 +33,20 @@ const TINT: Type = variants!(
 );
 
 fn point(x: i32, y: i32) -> Result<[f32; 2], String> {
-    if !(-8192..=8192).contains(&x) || !(-8192..=8192).contains(&y) {
-        return Err("menu position outside -8192..8192".into());
-    }
+    reject!(
+        !(-8192..=8192).contains(&x) || !(-8192..=8192).contains(&y),
+        "menu position outside -8192..8192"
+    );
     Ok([x as f32, y as f32])
 }
 
 fn rect(x: i32, y: i32, w: i32, h: i32) -> Result<[f32; 4], String> {
     let [x, y] = point(x, y)?;
-    if !(1..=8192).contains(&w) || !(1..=8192).contains(&h) {
-        return Err("menu dimensions outside 1..8192".into());
-    }
+    reject!(
+        !(1..=8192).contains(&w) || !(1..=8192).contains(&h),
+        "menu dimensions outside 1..8192"
+    );
     Ok([x, y, w as f32, h as f32])
-}
-
-fn rgba(args: &[i32]) -> Result<[u8; 4], String> {
-    let mut color = [0; 4];
-    for (channel, &value) in color.iter_mut().zip(args) {
-        *channel = u8::try_from(value).map_err(|_| "menu color outside 0..255")?;
-    }
-    Ok(color)
 }
 
 fn scalars<const N: usize>(args: &[NativeValue]) -> Result<[i32; N], String> {
@@ -70,14 +64,7 @@ pub(super) const fn shared<H: Surface>(api: NativeBindings<H>) -> NativeBindings
                 rect: art::rect(x, y, w, h).script()?,
                 ornament,
                 decorated_left,
-                style: match style[0] {
-                    0 => art::WindowStyle::Normal,
-                    1 => art::WindowStyle::Popup,
-                    2 => art::WindowStyle::Dim,
-                    3 => art::WindowStyle::Rgba(rgba(&style[1..])?),
-                    4 => art::WindowStyle::Backing(u8::try_from(style[1]).map_err(|_| "invalid backing opacity")?),
-                    _ => return Err("invalid window style".into()),
-                },
+                style: art::window(style[0], style[1], style[2], style[3], style[4]).script()?,
             })
         };
         paint::quad(area: art::AREA, brush: art::BRUSH, skew: F32) => packed |h, args| {
@@ -87,13 +74,7 @@ pub(super) const fn shared<H: Surface>(api: NativeBindings<H>) -> NativeBindings
             h.draw(Draw::Sprite(art::Blit::decode(args).script()?))
         };
         paint::cursor(x: Bits, y: Bits, style: [art::CURSOR]) => |h| {
-            let alpha = u8::try_from(style[1]).map_err(|_| "invalid cursor opacity")?;
-            let style = match style[0] {
-                0 => art::Cursor::Animated,
-                1 => art::Cursor::Fixed(alpha),
-                2 => art::Cursor::Trail(alpha),
-                _ => return Err("invalid cursor style".into()),
-            };
+            let style = art::cursor(style[0], style[1]).script()?;
             h.draw(Draw::Cursor(art::at(x, y).script()?, style))
         };
         paint::clip(x: Bits, y: Bits, w: Bits, h: Bits) => |canvas| {
@@ -128,9 +109,10 @@ pub(super) const fn shared<H: Surface>(api: NativeBindings<H>) -> NativeBindings
             h.store(text)
         };
         paint::text(label: TEXT, x: Bits, y: Bits, width: Bits, height: Bits, color) => |h| {
-            if !(0..resonance_content::menu::sprites::COLORS.len() as i32).contains(&color) {
-                return Err("invalid menu text palette index".into());
-            }
+            reject!(
+                !(0..resonance_content::menu::sprites::COLORS.len() as i32).contains(&color),
+                "invalid menu text palette index"
+            );
             h.account_text(label)?;
             let text = h.texts()?.text(label)?.to_owned();
             h.draw(Draw::Text {
@@ -154,9 +136,10 @@ pub(super) const fn shared<H: Surface>(api: NativeBindings<H>) -> NativeBindings
             character: CHARACTER, x, y, width, height, fade_start, fade_end, alpha
         ) => values |h| {
             let who = h.game_key::<characters::Entry>(character)?;
-            if fade_start < 0 || fade_start >= fade_end || fade_end > height {
-                return Err("invalid status portrait fade range".into());
-            }
+            reject!(
+                fade_start < 0 || fade_start >= fade_end || fade_end > height,
+                "invalid status portrait fade range"
+            );
             h.draw(Draw::StatusPortrait {
                 who,
                 rect: rect(x, y, width, height)?,
@@ -172,19 +155,13 @@ pub(super) const fn bind(api: NativeBindings<Host<'_>>) -> NativeBindings<Host<'
     let api = shared(api);
     menu_calls! { update api;
         paint::image(name: Type::String, x, y, width, height, tint: [TINT]) => values |h| {
-            let tint = if tint[0].as_scalar()? == 0 { [255; 4] } else { rgba(&scalars::<4>(&tint[1..])?)? };
+            let tint = if tint[0].as_scalar()? == 0 { [255; 4] } else { art::rgba(scalars(&tint[1..])?).script()? };
             let name = h.string(name)?;
-            if name.len() > IMAGE_NAME_LIMIT {
-                return Err("menu image name too long".into());
-            }
-            if !h
-                .catalog
-                .screens
-                .get(h.key)
-                .is_some_and(|s| s.images.contains_key(name))
-            {
-                return Err(format!("undeclared menu image {name:?} on {}", h.key));
-            }
+            reject!(name.len() > IMAGE_NAME_LIMIT, "menu image name too long");
+            reject!(
+                !h.catalog.screens.get(h.key).is_some_and(|s| s.images.contains_key(name)),
+                format!("undeclared menu image {name:?} on {}", h.key)
+            );
             h.draw(Draw::Image {
                 screen: h.key.clone(),
                 name: name.into(),
@@ -193,51 +170,42 @@ pub(super) const fn bind(api: NativeBindings<Host<'_>>) -> NativeBindings<Host<'
             })
         };
         paint::begin_panel(x, y) => |h| {
-            if h.frame.panel.is_some() || h.scene.is_some() || h.clip_depth != 0 {
-                return Err("party panel must begin once, outside scenes and clips".into());
-            }
+            reject!(
+                h.frame.panel.is_some() || h.scene.is_some() || h.clip_depth != 0,
+                "party panel must begin once, outside scenes and clips"
+            );
             h.frame.panel_offset = point(x, y)?;
             h.frame.panel = Some(Vec::new());
             h.panel = true;
-            Ok(DONE)
         };
         paint::end_panel() => |h| {
-            if !h.panel || h.scene.is_some() || h.clip_depth != 0 {
-                return Err("unmatched end_panel or unfinished panel drawing".into());
-            }
+            reject!(
+                !h.panel || h.scene.is_some() || h.clip_depth != 0,
+                "unmatched end_panel or unfinished panel drawing"
+            );
             h.panel = false;
-            Ok(DONE)
         };
         paint::begin_scene(name: Type::String, x, y, width, height) => values |h| {
-            if h.clip_depth != 0
-                || h.scene.is_some()
-                || h
-                    .frame
-                    .commands
-                    .iter()
-                    .chain(h.frame.panel.iter().flatten())
-                    .any(|c| matches!(c, Draw::Scene(_)))
-            {
-                return Err("one unclipped 3D viewport is supported per menu frame".into());
-            }
+            let commands = h.frame.commands.iter().chain(h.frame.panel.iter().flatten());
+            reject!(
+                h.clip_depth != 0 || h.scene.is_some() || commands.into_iter().any(|c| matches!(c, Draw::Scene(_))),
+                "one unclipped 3D viewport is supported per menu frame"
+            );
             let name = h.string(name)?;
-            if name.is_empty() || name.len() > 128 {
-                return Err("menu viewport name must be 1..128 bytes".into());
-            }
+            reject!(name.is_empty() || name.len() > 128, "menu viewport name must be 1..128 bytes");
             let rect = rect(x, y, width, height)?;
             // Include the widescreen margins outside the centered 4:3 safe area.
-            if rect[2] > (resonance_content::HEIGHT * 16).div_ceil(9) as f32
-                || rect[3] > resonance_content::SCENE_HEIGHT as f32
-            {
-                return Err("viewport dimensions exceed logical menu canvas".into());
-            }
+            reject!(
+                rect[2] > (resonance_content::HEIGHT * 16).div_ceil(9) as f32
+                || rect[3] > resonance_content::SCENE_HEIGHT as f32,
+                "viewport dimensions exceed logical menu canvas"
+            );
             h.scene = Some(Scene {
                 name: name.into(),
                 rect,
                 members: Vec::new(),
                 preload: Vec::new(),
             });
-            Ok(DONE)
         };
         paint::member(character: CHARACTER, x, y, z, pose: [POSE], facing: [FACING]) => values |h| {
             let who = h.game_character(character)?.character.clone();
@@ -267,16 +235,13 @@ pub(super) const fn bind(api: NativeBindings<Host<'_>>) -> NativeBindings<Host<'
             let [x, y] = point(x, y)?;
             let [z, _] = point(z, 0)?;
             let scene = h.scene.as_mut().ok_or("member requires a menu scene")?;
-            if scene.members.iter().any(|a| a.who == who) {
-                return Err(format!("duplicate menu actor {who}"));
-            }
+            reject!(scene.members.iter().any(|a| a.who == who), format!("duplicate menu actor {who}"));
             scene.members.push(Actor {
                 who,
                 position: [x, y, z],
                 yaw: (facing != 0).then(|| angle.rem_euclid(360) as f32),
                 pose,
             });
-            Ok(DONE)
         };
         paint::end_scene() => |h| {
             let scene = h.scene.take().ok_or("no active menu scene")?;
@@ -284,23 +249,19 @@ pub(super) const fn bind(api: NativeBindings<Host<'_>>) -> NativeBindings<Host<'
         };
         paint::preload_member(character: CHARACTER) => values |h| {
             let who = h.game_character(character)?.character.clone();
-            let scene = h
-                .scene
-                .as_mut()
-                .ok_or("preload_member requires a menu scene")?;
+            let scene = h.scene.as_mut().ok_or("preload_member requires a menu scene")?;
             if !scene.preload.contains(&who) {
                 scene.preload.push(who);
             }
-            Ok(DONE)
         };
     }
 }
 
-pub(super) trait Surface: read::Read + symphonia_script::vm::Host {
+pub(super) trait Surface: read::Read {
     fn draw(&mut self, command: Draw) -> Reply;
     fn program(&self) -> &Program;
     fn glyphs(&mut self) -> &mut usize;
-    fn texts(&mut self) -> Result<&mut symphonia_script::stdlib::TextStore, String> {
+    fn texts(&mut self) -> Reply<&mut symphonia_script::stdlib::TextStore> {
         self.text_store()
             .ok_or_else(|| "no canvas text store".into())
     }
@@ -310,13 +271,11 @@ pub(super) trait Surface: read::Read + symphonia_script::vm::Host {
     }
     // A script can reuse the same label many times. Bound work separately
     // from the storage budget, including repeated measurement and clipping.
-    fn account_text(&mut self, id: i32) -> Result<(), String> {
+    fn account_text(&mut self, id: i32) -> Reply<()> {
         let count = self.texts()?.text(id)?.chars().count();
         let used = self.glyphs();
         *used += count;
-        if *used > GLYPH_BUDGET {
-            return Err("menu text budget exhausted".into());
-        }
+        reject!(*used > GLYPH_BUDGET, "menu text budget exhausted");
         Ok(())
     }
     fn measure(&mut self, args: [i32; 2]) -> Reply;
@@ -365,44 +324,35 @@ pub(super) trait Surface: read::Read + symphonia_script::vm::Host {
             _ => anyhow::bail!("unknown caption {path:?}"),
         })
     }
-    fn literal(&self, id: i32) -> Result<&str, String> {
-        self.program()
-            .authored()
-            .and_then(|p| p.strings.get(id as usize))
-            .map(String::as_str)
-            .ok_or_else(|| "invalid string operand".into())
+    fn literal(&self, id: i32) -> Reply<&str> {
+        super::literal(self.program(), id)
     }
 
-    fn display_message(&mut self, args: &[NativeValue]) -> Result<String, String> {
+    fn display_message(&mut self, args: &[NativeValue]) -> Reply<String> {
         let remaining = GLYPH_BUDGET - *self.glyphs();
-        resonance_events::authored::resolve_message(
-            self.program(),
-            args,
-            remaining * 4,
-            |kind, value| {
-                let data = self.text_data()?;
-                match kind {
-                    TextReferenceKind::Character => {
-                        let key = self.game_key::<characters::Entry>(value)?;
-                        if let Some(member) = self.party().ok().and_then(|party| party.member(&key))
-                        {
-                            return member
-                                .rendered_name(data, self.font())
-                                .map(|name| name.into_owned())
-                                .script();
-                        }
-                        data.initial_names
-                            .get(&key)
-                            .cloned()
-                            .ok_or_else(|| format!("unknown character {key}"))
+        let resolve = |kind, value: &NativeValue| {
+            let data = self.text_data()?;
+            match kind {
+                TextReferenceKind::Character => {
+                    let key = self.game_key::<characters::Entry>(value)?;
+                    if let Some(member) = self.party().ok().and_then(|party| party.member(&key)) {
+                        return member
+                            .rendered_name(data, self.font())
+                            .map(|name| name.into_owned())
+                            .script();
                     }
-                    TextReferenceKind::Item => {
-                        let key = self.game_key::<items::Entry>(value)?;
-                        data.item_text(&key).map(|t| t.name.clone()).script()
-                    }
+                    data.initial_names
+                        .get(&key)
+                        .cloned()
+                        .ok_or_else(|| format!("unknown character {key}"))
                 }
-            },
-        )
+                TextReferenceKind::Item => {
+                    let key = self.game_key::<items::Entry>(value)?;
+                    data.item_text(&key).map(|t| t.name.clone()).script()
+                }
+            }
+        };
+        resonance_events::authored::resolve_message(self.program(), args, remaining * 4, resolve)
     }
 }
 
@@ -414,20 +364,17 @@ impl Surface for Host<'_> {
         &mut self.glyphs
     }
     fn measure(&mut self, [label, width]: [i32; 2]) -> Reply {
-        let font = self
-            .catalog
-            .font
-            .as_deref()
-            .ok_or("no menu font to measure")?;
+        let font = read::Read::font(self).ok_or("no menu font to measure")?;
         let width = art::dimension(width).script()?;
         let measured = font.menu_width(self.texts.text(label)?, width).script()?;
         super::scalar(measured.to_bits() as i32)
     }
 
     fn draw(&mut self, command: Draw) -> Reply {
-        if self.scene.is_some() {
-            return Err("finish the menu scene before drawing in 2D".into());
-        }
+        reject!(
+            self.scene.is_some(),
+            "finish the menu scene before drawing in 2D"
+        );
         match command {
             Draw::Clip(_) if self.clip_depth >= MAX_CLIPS => {
                 return Err("menu clip stack limit reached".into());
@@ -442,18 +389,13 @@ impl Surface for Host<'_> {
             _ => {}
         }
         let count = self.frame.commands.len() + self.frame.panel.as_ref().map_or(0, Vec::len);
-        if count >= MAX_COMMANDS {
-            return Err("menu draw command budget exhausted".into());
-        }
-        if self.panel {
-            self.frame
-                .panel
-                .as_mut()
-                .ok_or("missing party panel")?
-                .push(command);
+        reject!(count >= MAX_COMMANDS, "menu draw command budget exhausted");
+        let commands = if self.panel {
+            self.frame.panel.as_mut().ok_or("missing party panel")?
         } else {
-            self.frame.commands.push(command);
-        }
+            &mut self.frame.commands
+        };
+        commands.push(command);
         Ok(DONE)
     }
 }

@@ -1,7 +1,10 @@
 //! Native actor policy and idle scheduling.
-use crate::{ActorId, Battle, Cue, Locomotion, PreparedBattle, Side};
+use crate::{
+    Activity, ActorId, Battle, BattlePhase,
+    Control::{Auto, Enemy},
+    Cue, Locomotion, PreparedBattle, Side, TargetActor, TargetPolicy,
+};
 use anyhow::{Context, Result, ensure};
-use std::collections::BTreeSet;
 
 #[cfg(test)]
 mod entry_target_tests;
@@ -9,7 +12,7 @@ mod entry_target_tests;
 #[derive(Debug, Clone, Copy)]
 pub struct EntryChoice {
     pub actor: ActorId,
-    pub strategy: crate::TargetPolicy,
+    pub strategy: TargetPolicy,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -49,15 +52,15 @@ impl PreparedBattle {
             choices.len() == self.actors.len(),
             "entry choice/actor count differs"
         );
-        let mut seen = BTreeSet::new();
-        for choice in &choices {
+        let mut policies = vec![None; choices.len()];
+        for EntryChoice { actor, strategy } in choices {
+            let i = actor.index();
             ensure!(
-                choice.actor.index() < self.actors.len() && seen.insert(choice.actor),
+                i < policies.len() && policies[i].replace(strategy).is_none(),
                 "invalid entry choice actor"
             );
             ensure!(
-                choice.strategy != crate::TargetPolicy::SelfTarget
-                    || self.actors[choice.actor.index()].side == Side::Enemy,
+                strategy != TargetPolicy::SelfTarget || self.actors[i].side == Side::Enemy,
                 "only enemies can initially target themselves"
             );
         }
@@ -69,37 +72,22 @@ impl PreparedBattle {
         let mut targets: Vec<_> = self
             .actors
             .iter()
-            .enumerate()
-            .map(|(index, actor)| {
-                crate::TargetActor::new(
-                    actor,
-                    crate::Activity::Idle,
-                    self.resources.actor_setup[index].target_excluded,
-                    false,
-                    None,
-                )
+            .zip(&self.resources.actor_setup)
+            .map(|(actor, setup)| {
+                TargetActor::new(actor, Activity::Idle, setup.target_excluded, false, None)
             })
             .collect();
         let mut random = crate::Random::new(self.random_seed);
         // Establish the player leader first so followers observe its actual target.
-        for index in
-            std::iter::once(leader).chain((0..self.actors.len()).filter(|index| *index != leader))
-        {
-            let policy = if index == leader {
-                crate::TargetPolicy::Nearest
-            } else {
-                choices
-                    .iter()
-                    .find(|choice| choice.actor.index() == index)
-                    .unwrap()
-                    .strategy
-            };
-            let target = crate::select_target(&targets, ActorId(index as u8), policy, &mut || {
-                random.next_u16()
-            })?
-            .context("entry actor has no eligible target")?;
-            targets[index].target = Some(target);
-            self.targets[index] = target;
+        policies[leader] = Some(TargetPolicy::Nearest);
+        let others = (0..policies.len()).filter(|&i| i != leader);
+        for i in std::iter::once(leader).chain(others) {
+            let id = ActorId(i as u8);
+            let policy = policies[i].expect("one policy per actor");
+            let target = crate::select_target(&targets, id, policy, &mut || random.next_u16())?
+                .context("entry actor has no eligible target")?;
+            targets[i].target = Some(target);
+            self.targets[i] = target;
         }
         self.random_seed = random.state();
         for index in 0..self.actors.len() {
@@ -118,8 +106,7 @@ fn face_entry_target(owner: &mut crate::Actor, target: [f32; 3]) {
     let direction = crate::distance::normalize(std::array::from_fn(|axis| {
         target[axis] - owner.position[axis]
     }));
-    owner.movement.direction = direction;
-    owner.facing_direction = direction;
+    owner.move_and_face(direction);
     owner.reaction.direction = direction.map(|axis| -axis);
     crate::control::snap_heading(owner, direction);
 }
@@ -179,16 +166,16 @@ impl Battle {
 
     pub(crate) fn advance_ai(&mut self, actor: ActorId, cues: &mut Vec<Cue>) -> Result<()> {
         let index = actor.index();
-        if self.phase() != crate::BattlePhase::Combat || self.actors[index].hit_stop > 0 {
+        let owner = &self.actors[index];
+        if self.phase() != BattlePhase::Combat || owner.hit_stop > 0 {
             return Ok(());
         }
-        let companion = self.actors[index].control == crate::Control::Auto
-            && self.prepared.actor_setup[index].companion.is_some();
-        let enemy = self.actors[index].control == crate::Control::Enemy
-            && self.prepared.actor_setup[index].enemy_decision.is_some();
-        if !companion && !enemy {
-            return Ok(());
-        }
+        let setup = &self.prepared.actor_setup[index];
+        let companion = match owner.control {
+            Auto if setup.companion.is_some() => true,
+            Enemy if setup.enemy_decision.is_some() => false,
+            _ => return Ok(()),
+        };
         if !self.actor_command_ready(actor) {
             return Ok(());
         }
@@ -201,8 +188,8 @@ impl Battle {
             }
             return Ok(());
         }
-        if companion {
-            self.advance_auto_charge(actor, cues);
+        if companion && !self.actors[index].needs_landing() {
+            self.advance_attack_charge(actor, cues);
         }
         if self.runtime[index].idle_timer > 0 {
             self.runtime[index].idle_timer -= 1;
@@ -231,7 +218,7 @@ impl Battle {
             control.run_ticks = 0;
         }
         if !owner.movement.turning_disabled && owner.movement.hover_ready() {
-            let direction = if owner.control == crate::Control::Auto {
+            let direction = if owner.control == Auto {
                 owner.movement.target_direction
             } else {
                 owner.facing_direction
@@ -248,30 +235,22 @@ impl Battle {
 
     /// The actor can accept a new command when idle and free of active work.
     pub(crate) fn actor_command_ready(&self, actor: ActorId) -> bool {
-        self.actors[actor.index()].available() && self.activity(actor) == crate::Activity::Idle
+        self.actors[actor.index()].available() && self.activity(actor) == Activity::Idle
     }
 
     pub(crate) fn complete_ordinary_action(&mut self, actor: ActorId) -> Result<()> {
         self.actors[actor.index()].movement.direction = self.actors[actor.index()].facing_direction;
-        if self.begin_recovery_return(actor)? {
-            return Ok(());
-        }
         // Finishing recovery leaves one non-ready visit before ordinary input resumes.
-        self.set_task(
-            actor.index(),
-            crate::state::ActorTask::Recovering {
-                remaining: 0,
-                after_hit: false,
-                idle_pose: None,
-            },
-        );
+        if !self.begin_recovery_return(actor)? {
+            self.defer_idle(actor.index());
+        }
         Ok(())
     }
 
     pub(crate) fn decision_target(
         &mut self,
         owner: ActorId,
-        policy: crate::TargetPolicy,
+        policy: TargetPolicy,
     ) -> Result<Option<ActorId>> {
         self.decision_target_pool(owner, policy, false)
     }
@@ -279,7 +258,7 @@ impl Battle {
     pub(crate) fn decision_target_pool(
         &mut self,
         owner: ActorId,
-        policy: crate::TargetPolicy,
+        policy: TargetPolicy,
         allies: bool,
     ) -> Result<Option<ActorId>> {
         let actors = self.target_roster();

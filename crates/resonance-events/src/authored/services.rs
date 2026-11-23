@@ -2,40 +2,22 @@
 use super::*;
 use resonance_content::session::MAX_FORMATION_SIZE;
 
+field_types! {
+    SLOT: party::Slot = enum { Empty = 0, Member(CHARACTER) = 1 }
+    VITALS: party::Vitals = PartyVitalsMode {
+        Rest, ReviveIncapacitated, RestoreHp100Percent, RestoreHp50Percent,
+        RestoreHp10Percent, RestoreHp5Percent, RestoreHp1Percent, RestoreTp100Percent,
+        RestoreTp50Percent, RestoreTp10Percent, RestoreTp5Percent, RestoreTp1Percent,
+        DamageHp100Percent, DamageHp50Percent, DamageHp20Percent, DamageHp10Percent,
+        DamageHp5Percent, DamageHp1Percent, DrainTp100Percent, DrainTp50Percent,
+        DrainTp10Percent, DrainTp5Percent, DrainTp1Percent,
+    }
+}
+
 const TEAM: Type = Type::Array {
-    element: &Type::Enum {
-        name: "game::party::Slot",
-        variants: &[variant("Empty", 0, &[]), variant("Member", 1, &[CHARACTER])],
-    },
+    element: &SLOT,
     len: MAX_FORMATION_SIZE as u16,
 };
-const VITALS: Type = field_enum!(
-    "game::party::Vitals",
-    PartyVitalsMode,
-    Rest,
-    ReviveIncapacitated,
-    RestoreHp100Percent,
-    RestoreHp50Percent,
-    RestoreHp10Percent,
-    RestoreHp5Percent,
-    RestoreHp1Percent,
-    RestoreTp100Percent,
-    RestoreTp50Percent,
-    RestoreTp10Percent,
-    RestoreTp5Percent,
-    RestoreTp1Percent,
-    DamageHp100Percent,
-    DamageHp50Percent,
-    DamageHp20Percent,
-    DamageHp10Percent,
-    DamageHp5Percent,
-    DamageHp1Percent,
-    DrainTp100Percent,
-    DrainTp50Percent,
-    DrainTp10Percent,
-    DrainTp5Percent,
-    DrainTp1Percent,
-);
 
 impl NativeHost<'_> {
     pub(super) fn member(&self, character: &NativeValue) -> Result<&crate::party::Member, String> {
@@ -45,7 +27,7 @@ impl NativeHost<'_> {
     }
 }
 
-fn membership(status: NativeResult) -> Result<NativeResult, String> {
+fn membership(status: NativeResult) -> Reply {
     let NativeResult::Continue(Some(code)) = status else {
         return Err("missing party status".into());
     };
@@ -55,7 +37,7 @@ fn membership(status: NativeResult) -> Result<NativeResult, String> {
 field_api! {
     field::release_control() => |h, _, _| {
         h.release_control();
-        Ok(NativeResult::Continue(None))
+        DONE
     };
     #[suspends]
     field::wait_ticks(duration: Type::Ticks) => |h, a, _| h.wait_ticks(a[0].as_scalar()? as u32);
@@ -91,11 +73,11 @@ field_api! {
     // The formation leader and the visible actor can differ during a cutscene.
     actors::show_member(character: CHARACTER) => |h, a, m| {
         h.scenario(NativeCall::SelectPartyMember, a, m)?;
-        Ok(NativeResult::Continue(None))
+        DONE
     };
     actors::show_leader() => |h, _, m| {
         h.scenario(NativeCall::SelectPartyMember, &[crate::CONTROLLED_ACTOR.into()], m)?;
-        Ok(NativeResult::Continue(None))
+        DONE
     };
     party::formation() -> TEAM => |h, _, _| {
         let mut slots = Vec::with_capacity(MAX_FORMATION_SIZE * 2);
@@ -147,7 +129,7 @@ field_api! {
         let party = h.party_mut()?;
         let index = party.member_index(&key)?;
         party.members[index].recover();
-        Ok(NativeResult::Continue(None))
+        DONE
     };
     party::affinity(character: CHARACTER) -> I32 => |h, a, _| {
         answer(h.member(&a[0])?.affinity)
@@ -174,7 +156,7 @@ field_api! {
     story::set_flag(index: I32, enabled: Bool) => |h, a, _| {
         let key = flag(a[0].as_scalar()?)?;
         if a[1].as_scalar()? != 0 { h.world.event_flags.insert(key); } else { h.world.event_flags.remove(&key); }
-        Ok(NativeResult::Continue(None))
+        DONE
     };
     story::global(index: I32) -> I32 => |_, a, m| {
         let address = symphonia_script::scenario::global_address(i64::from(a[0].as_scalar()?)).ok_or("invalid story global index")?;
@@ -189,6 +171,6 @@ field_api! {
         if name.trim().is_empty() { return Err("empty story flag name".into()); }
         let flags = &mut h.party_mut()?.travel.named_flags;
         if a[1].as_scalar()? != 0 { flags.insert(name.to_owned()); } else { flags.remove(name); }
-        Ok(NativeResult::Continue(None))
+        DONE
     };
 }

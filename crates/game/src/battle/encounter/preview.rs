@@ -6,8 +6,9 @@ mod playback;
 
 use super::{
     Common, CommonEquipment, ModelAccessory, RenderEffect, RenderModel,
-    common::BodyInputs,
-    preparation::{COLETTE_WING_CENTER_RISE, CostumeDetails, Handles, PartyArt},
+    common::Body,
+    preparation::{Artwork, COLETTE_WING_CENTER_RISE, CostumeDetails, PartyArt, attachment},
+    resources::Arte,
 };
 use crate::battle::{
     model::{self, MotionRole},
@@ -16,12 +17,12 @@ use crate::battle::{
 use anyhow::{Context, Result, ensure};
 use resonance_battle::{
     Actor, ActorId, Collider, Control, EquipmentAttributes, ModelFrame, ModelSample, ModelSampler,
-    ParticleFrame, Playback, ResourceId, Side, TechniqueTarget, WeaponFrame,
+    ParticleFrame, ResourceId, Side, TechniqueTarget, WeaponFrame,
 };
 use resonance_content::battle_effect::document::{COMMON, TECHNIQUES};
 use resonance_content::{
-    ANIMATION_HZ, animation::FRAME_HZ, appearance, arte, battle_audio, battle_enemy,
-    battle_model::Attachment, characters, costumes, items, library::Library, prepared::Files,
+    ANIMATION_HZ, animation::FRAME_HZ, appearance, arte, battle_audio, battle_enemy, characters,
+    costumes, items, library::Library, prepared::Files,
 };
 use resonance_events::{EventRuntime, SavedProgress, party::Party};
 use std::sync::Arc;
@@ -172,9 +173,13 @@ impl Prepared {
             .files
             .library()
             .context("missing menu preview library")?;
-        let rule = arte
-            .map(|key| common.rules.techniques.definition(key))
+        let arte = arte
+            .map(|key| {
+                Arte::resolve(&common.rules.techniques, key)
+                    .with_context(|| format!("missing arte {key}"))
+            })
             .transpose()?;
+        let rule = arte.map(|arte| &arte.entry.rules);
         let opponent = opponent.filter(|_| {
             rule.is_some_and(|rule| rule.capabilities.target == TechniqueTarget::Enemy)
         });
@@ -185,34 +190,22 @@ impl Prepared {
         let mut snapshot = library.snapshot_with(&common.files)?;
         let member = common.rules.party.member(&appearance.who)?;
         let profile = &member.profile.body;
-        let cached = common.body(&appearance.who, &appearance.costume);
-        let fresh;
-        let source = if let Some(body) = &cached {
-            common.adopt_body(&mut snapshot, body, cancelled)?;
-            &body.source
-        } else {
-            fresh = BodyInputs::capture(
-                &mut snapshot,
-                &appearance.who,
-                &appearance.costume,
-                diagnostics,
-                cancelled,
-            )?;
-            &fresh.source
-        };
-        let mut equipment = Vec::new();
-        for item in [&appearance.weapon, &appearance.shield]
+        let (_, source, cached) = Body::selected(
+            &mut snapshot,
+            Some(common),
+            &appearance.who,
+            &appearance.costume,
+            diagnostics,
+            cancelled,
+        )?;
+        let source = &*source;
+        let equipment = [&appearance.weapon, &appearance.shield]
             .into_iter()
             .flatten()
-        {
-            let attachment = if let Some(equipped) = common.equipment(item) {
-                equipped.adopt(&mut snapshot, cancelled)?;
-                equipped.attachment.clone()
-            } else {
-                CommonEquipment::capture_attachment(&mut snapshot, item, diagnostics, cancelled)?
-            };
-            equipment.push(attachment);
-        }
+            .map(|item| {
+                CommonEquipment::selected(&mut snapshot, Some(common), item, diagnostics, cancelled)
+            })
+            .collect::<Result<Vec<_>>>()?;
         let opponent = opponent
             .map(|key| opponent::Input::capture(&mut snapshot, key, diagnostics, cancelled))
             .transpose()?;
@@ -246,100 +239,61 @@ impl Prepared {
         actor.body.collider = Some(Collider::standing(collider.radius, collider.height));
         actor.effect_scale = profile.effect_scale;
         let art = PartyArt {
-            files: &files,
+            attachment: member.combat.weapon_attachment,
             source,
             profile,
         };
         let (mut definition, mut body) = art.body(
+            &files,
             motions,
             &actor,
-            model::ModelSetup {
-                resource: ResourceId(0),
-                initial: Playback {
-                    clip: idle,
-                    frame: 0.,
-                    rate: FRAME_HZ / ANIMATION_HZ,
-                    repeat: true,
-                },
-                suppress_root_translation: [false; 3],
-            },
+            model::ModelSetup::new(ResourceId(0), model::idle(idle)),
         )?;
         appearance.details.apply(&mut body);
-        let mut models = vec![body];
-        let mut handles = Handles::new(ResourceId(1));
+        let mut output = Artwork::new(&files, &common.effect_models, ResourceId(1));
+        output.models.push(body);
         let binding = Arc::make_mut(&mut definition);
         binding.forced_eye_frame = appearance.eyes;
-        for attachment in &equipment {
-            let (weapon, shield) = match attachment {
-                Attachment::Nonvisual => continue,
-                Attachment::Weapon(weapon) => (weapon, false),
-                Attachment::Shield(weapon) => (weapon, true),
-            };
-            // Equipment trails depend on encounter trail emitters.
-            let parts = art.equipment(
-                member.combat.weapon_attachment,
-                weapon,
-                shield,
-                &mut handles,
-                |_, _| Ok(None),
-            )?;
-            models.extend(parts.models);
-            binding.weapons.extend(parts.weapons);
+        for (weapon, shield) in equipment.iter().filter_map(attachment) {
+            binding
+                .weapons
+                .extend(art.equipment(&mut output, weapon, shield)?);
         }
         ensure!(!cancelled(), "menu preview cancelled");
         let wings = if appearance.winged && source.wings.is_some() {
             actor.body.center_offset[1] += COLETTE_WING_CENTER_RISE;
-            let (accessory, model) = super::render::wings(
-                &files,
-                source,
-                ActorId::from_index(0)?,
-                handles.resource(),
-                common.banks.get(COMMON).context("missing wing effects")?,
-            )?;
-            models.push(model);
-            Some(accessory)
+            let bank = common.banks.get(COMMON).context("missing wing effects")?;
+            Some(output.wings(source, ActorId::from_index(0)?, bank)?)
         } else {
             None
         };
         let mut effects = Vec::new();
-        let (timeline, audio) = if let Some(key) = arte
-            && let Some(mut action) = action::prepare(
+        let (timeline, audio) = if let Some(arte) = arte
+            && let Some(action) = action::prepare(
                 common,
                 appearance,
-                key,
+                arte,
                 &art,
                 &equipment,
                 &mut definition,
-                &mut handles,
+                &mut output,
             )? {
             ensure!(!cancelled(), "menu preview cancelled");
-            for bank in action.resources.effects.values() {
-                if let Some(source) = &bank.bank {
-                    effects.push(super::render::effects(
-                        bank.resource,
-                        source,
-                        &bank.members,
-                        action.tints.as_deref().filter(|_| {
-                            matches!(source.document.as_deref(), Some(COMMON | TECHNIQUES))
-                        }),
-                        diagnostics,
-                    )?);
-                }
-            }
-            models.append(&mut action.models);
+            effects = super::render::selected_effects(
+                &action.resources,
+                action.tints.as_deref(),
+                diagnostics,
+                |_, source| matches!(source.document.as_deref(), Some(COMMON | TECHNIQUES)),
+            )?;
             let target = opponent
-                .map(|input| input.prepare(&files, &mut handles, common))
+                .map(|input| input.prepare(&mut output, common))
                 .transpose()?;
-            let target = target.map(|target| {
-                models.extend(target.models);
-                (target.actor, target.definition)
-            });
             actor.equipment.weapon = appearance.weapon.clone();
             let (timeline, audio) = playback::Timeline::new(
                 common,
                 actor.clone(),
                 definition.clone(),
-                key,
+                arte,
                 action,
                 target,
                 cancelled,
@@ -358,8 +312,8 @@ impl Prepared {
             timeline,
         };
         Ok(Self {
+            models: output.models,
             files,
-            models,
             effects,
             audio,
             wings,

@@ -1,12 +1,14 @@
 //! A paint pass starts from scratch with a snapshot of script state,
 //! read-only gameplay queries and the drawing primitives below.
 use super::{Assets, Draw, Reply, ScriptResult, equip, painting, painting::Surface, read};
-use crate::menu::equipment;
+use super::{QueryCache, Service, ServiceView, tech, ui};
+use crate::menu::stats::Projection;
+use crate::menu::{Menu, Page, equipment, techniques};
 use anyhow::{Context, Result, ensure};
-use resonance_content::font::BitmapFont;
+use resonance_content::{library::Library, menu_data::MenuData, session::SessionData};
 use std::{collections::BTreeMap, fmt::Write, sync::Arc};
 use symphonia_script::vm::{
-    AuthoredBindings as NativeBindings, Host, Memory, NativeResult, RunEvent, Vm,
+    AuthoredBindings as NativeBindings, Host as VmHost, Memory, NativeResult, RunEvent, Vm,
 };
 use symphonia_script::{
     Program,
@@ -55,63 +57,28 @@ pub trait Canvas: query::View {
         None
     }
 
-    fn menu(&self) -> Result<&crate::menu::Menu> {
-        anyhow::bail!("no menu")
-    }
-    fn party(&self) -> Result<&resonance_events::party::Party> {
-        anyhow::bail!("no party")
-    }
-    fn data(&self) -> Result<&resonance_content::menu_data::MenuData> {
-        anyhow::bail!("no menu data")
-    }
-    fn service_view(&self) -> Result<super::ServiceView<'_>> {
-        anyhow::bail!("no field service")
-    }
-    fn library(&self) -> Option<&resonance_content::library::Library> {
+    scene_data!(canvas);
+
+    fn library(&self) -> Option<&Library> {
         None
     }
     fn experience(&self) -> &[u32] {
         self.session().map_or(&[], |s| s.experience.as_slice())
     }
-    fn session(&self) -> Result<&resonance_content::session::SessionData> {
-        Ok(&self
-            .menu()?
-            .resources
-            .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("no session"))?
-            .session)
-    }
-    fn projection(&self) -> crate::menu::stats::Projection<'_> {
-        Default::default()
-    }
-    fn tech_page(&self) -> Result<crate::menu::techniques::Page<'_>> {
-        anyhow::bail!("no techniques")
-    }
-    fn strategy_page(&self) -> Result<crate::menu::strategy::Page<'_>> {
-        anyhow::bail!("no strategy")
-    }
-    fn unison_page(&self) -> Result<crate::menu::unison::Page<'_>> {
-        anyhow::bail!("no unison")
-    }
-    fn battle_items(&self) -> Option<&[crate::menu::items::ItemRow]> {
-        None
+    fn session(&self) -> Result<&SessionData> {
+        let resources = self.menu()?.resources.as_ref().context("no session")?;
+        Ok(&resources.session)
     }
     /// Committed stats and equipped slots can be read even when Equip is locked.
     fn equipment(&self, _require_access: bool) -> Result<equipment::Page<'_>> {
         anyhow::bail!("equipment is unavailable on this canvas")
     }
 
-    fn font(&self) -> Option<&BitmapFont> {
-        None
-    }
     fn draw(&mut self, command: Draw) -> Result<()> {
         anyhow::bail!("unsupported menu command {command:?}")
     }
 
     fn text_store(&mut self) -> Option<&mut TextStore> {
-        None
-    }
-    fn art(&self) -> Option<&resonance_content::menu::MenuArt> {
         None
     }
     fn caption_override(&self, _key: &str) -> Option<String> {
@@ -131,7 +98,7 @@ struct Painter<'a> {
     canvas: &'a mut dyn Canvas,
     calls_left: usize,
     glyphs: usize,
-    cache: read::Cache,
+    cache: QueryCache,
 }
 
 impl painting::Surface for Painter<'_> {
@@ -155,90 +122,7 @@ impl painting::Surface for Painter<'_> {
 }
 
 impl read::Read for Painter<'_> {
-    fn context(&self) -> super::ui::ContextValues {
-        self.context.map(|c| c.values).unwrap_or_default()
-    }
-    fn link(&self, root: bool, index: i32, texts: &mut TextStore) -> Reply {
-        self.context
-            .ok_or("no menu entries")?
-            .link(root, index, texts)
-    }
-    fn cache(&mut self) -> &mut read::Cache {
-        &mut self.cache
-    }
-    fn font(&self) -> Option<&BitmapFont> {
-        self.canvas.font()
-    }
-    fn library(&self) -> Option<&resonance_content::library::Library> {
-        self.canvas
-            .library()
-            .or(self.assets.session)
-            .or(self.assets.menus)
-    }
-    fn art(&self) -> Option<&resonance_content::menu::MenuArt> {
-        self.canvas.art()
-    }
-    fn experience(&self) -> &[u32] {
-        self.canvas.experience()
-    }
-    fn session(&self) -> Result<&resonance_content::session::SessionData, String> {
-        self.canvas.session().script()
-    }
-    fn projection(&self) -> crate::menu::stats::Projection<'_> {
-        self.canvas.projection()
-    }
-    fn roster(&self) -> Result<crate::menu::techniques::Page<'_>, String> {
-        self.canvas.tech_page().script()
-    }
-    fn equipment(
-        &mut self,
-        require_access: bool,
-    ) -> Result<(equipment::Page<'_>, &mut equip::Cache), String> {
-        let page = self.canvas.equipment(require_access).script()?;
-        Ok((page, &mut self.cache.equipment))
-    }
-    fn charge_read(&mut self) -> Result<(), String> {
-        self.charge()
-    }
-    fn menu(&self) -> Result<&crate::menu::Menu, String> {
-        self.canvas.menu().script()
-    }
-    fn party(&self) -> Result<&resonance_events::party::Party, String> {
-        self.canvas.party().script()
-    }
-    fn data(&self) -> Result<&resonance_content::menu_data::MenuData, String> {
-        self.canvas.data().script()
-    }
-    fn service_view(&self) -> Result<super::ServiceView<'_>, String> {
-        self.canvas.service_view().script()
-    }
-    fn tech(
-        &mut self,
-    ) -> Result<(crate::menu::techniques::Page<'_>, &mut super::tech::Cache), String> {
-        Ok((self.canvas.tech_page().script()?, &mut self.cache.tech))
-    }
-    fn unison(&self) -> Result<crate::menu::unison::Page<'_>, String> {
-        self.canvas.unison_page().script()
-    }
-    fn strategy(&self) -> Result<crate::menu::strategy::Page<'_>, String> {
-        self.canvas.strategy_page().script()
-    }
-    fn battle_items(&self) -> Option<&[crate::menu::items::ItemRow]> {
-        self.canvas.battle_items()
-    }
-    fn access(&self) -> Option<super::Page> {
-        self.context.and_then(|c| c.access)
-    }
-    fn service(&self, service: super::Service) -> Result<&crate::menu::Menu, String> {
-        let menu = self.menu()?;
-        if !menu.has_party() || !menu.supports_service(service, None) {
-            return Err("unavailable menu service".into());
-        }
-        Ok(menu)
-    }
-    fn menu_and_cache(&mut self) -> Result<(&crate::menu::Menu, &mut read::Cache), String> {
-        Ok((self.canvas.menu().script()?, &mut self.cache))
-    }
+    scene_data!(painter);
 }
 
 impl Painter<'_> {
@@ -317,25 +201,9 @@ canvas_api! {
     BindingIcons => paint::binding_icons(source: art::BINDING_SOURCE, separator: TEXT, x: F32, y: F32, w: F32, h: F32);
 }
 
-impl Host for Painter<'_> {
-    fn text_store(&mut self) -> Option<&mut TextStore> {
-        self.canvas.text_store()
-    }
-
-    fn load_menu_state(&self, slot: &State) -> Result<Option<i32>, String> {
-        Ok(self.sample().read(slot))
-    }
-
-    fn resolve_asset(&self, declaration: &AssetDeclaration) -> Result<AssetReference, String> {
-        self.assets.resolve(declaration)
-    }
-
-    fn validate_asset(&self, reference: &AssetReference, kind: &str) -> Result<(), String> {
-        self.assets.validate(reference, kind)
-    }
-
+menu_vm! { Painter |h| { ui: h.sample(), assets: h.assets, texts: h.canvas.text_store() }
     const AUTHORED_NATIVES: NativeBindings<Self> = {
-        let api = Self::bindings(painting::shared(read::bindings::<Self>()));
+        let api = Self::bindings(painting::shared(super::queries::<Self>()));
         let api = menu_calls! { update api;
             paint::texture(source: art::TEXTURE, x: F32, y: F32, w: F32, h: F32) => packed |h, a| {
                 let (source, rect) = art::Texture::decode(a).script()?;
@@ -355,16 +223,6 @@ impl Host for Painter<'_> {
         };
         query::bindings(api)
     };
-}
-
-pub fn native_declarations() -> Vec<NativeDeclaration> {
-    Painter::AUTHORED_NATIVES.declarations().collect()
-}
-
-pub fn native_reference() -> String {
-    symphonia_script_compiler::native_reference_with_parameters(
-        Painter::AUTHORED_NATIVES.signatures(),
-    )
 }
 
 pub(super) fn run_with_ui(

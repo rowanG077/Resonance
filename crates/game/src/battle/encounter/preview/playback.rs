@@ -1,7 +1,7 @@
 //! A single action runs against a passive target. Keeping the
 //! simulation local preserves the game's pose, projectile and effect clocks
 //! without access to the encounter, inventory, sound mixer or save data.
-use super::{ARTE_HEIGHT, ArteFrame, Common, action::PreparedAction};
+use super::{ARTE_HEIGHT, Arte, ArteFrame, Common, action::PreparedAction};
 use crate::battle::{contact_audio::ContactAudio, feedback::CastingFeedback};
 use anyhow::{Result, ensure};
 use resonance_battle::{
@@ -11,7 +11,7 @@ use resonance_battle::{
     PreparedTechnique, RegalArteFamily, Side, Sound, TechniqueId, TechniqueTarget,
     VERTICAL_FOV_DEGREES,
 };
-use resonance_content::{arte, battle_audio};
+use resonance_content::battle_audio;
 use std::sync::Arc;
 
 const TARGET_DISTANCE: f32 = 220.;
@@ -62,7 +62,7 @@ impl Timeline {
         common: &Common,
         mut actor: Actor,
         definition: Arc<ModelDefinition>,
-        key: &arte::document::Key,
+        arte: Arte<'_>,
         prepared: PreparedAction,
         opponent: Option<(Actor, Arc<ModelDefinition>)>,
         cancelled: &impl Fn() -> bool,
@@ -79,8 +79,7 @@ impl Timeline {
             diagnostics,
         )?;
         let effects = Effects::new(banks, None, 1, diagnostics.clone())?;
-        let catalogue = &common.rules.techniques;
-        let rule = catalogue.definition(key)?;
+        let rule = &arte.entry.rules;
         let capabilities = rule.capabilities;
         let mut execution = prepared.execution;
         let show_target = opponent.is_some();
@@ -170,7 +169,7 @@ impl Timeline {
         let setup = ActorSetup {
             techniques: vec![PreparedTechnique {
                 action,
-                catalogue: TechniqueId(u16::try_from(catalogue.entries().resolve(key)?)?),
+                catalogue: TechniqueId(arte.id),
                 capabilities,
                 element: rule.element,
                 player_range: [0., range],

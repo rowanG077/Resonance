@@ -46,23 +46,16 @@ impl MonsterKnowledge {
         .fold(0, |flags, (bit, known)| flags | u8::from(known) << bit)
     }
     pub(crate) fn set_script_flags(&mut self, flags: u8) {
-        let [
-            seen,
-            scanned,
-            first_drop,
-            second_drop,
-            steal,
-            location,
-            weakness,
-            resistance,
+        [
+            self.seen,
+            self.scanned,
+            self.drops[0],
+            self.drops[1],
+            self.steal,
+            self.location,
+            self.weakness_known,
+            self.resistance_known,
         ] = std::array::from_fn(|bit| flags & (1 << bit) != 0);
-        self.seen = seen;
-        self.scanned = scanned;
-        self.drops = [first_drop, second_drop];
-        self.steal = steal;
-        self.location = location;
-        self.weakness_known = weakness;
-        self.resistance_known = resistance;
     }
 }
 

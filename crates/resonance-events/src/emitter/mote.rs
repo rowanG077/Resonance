@@ -1,113 +1,113 @@
 //! A colored mote follows a sampled quadratic path for one flight.
-use super::{normalized, particle};
-use crate::{Actor, effect::Fade, world::random};
+use super::{ProjectileColor, arrival_flash, normalized, palette, rays};
+use crate::{Actor, effect::emission::ArcPath, world::random};
 
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Mote {
     pub curvature: i32,
     pub size: f32,
     pub target: [f32; 3],
-    // The scenario can label an active flight; only zero requests a restart.
-    pub script_phase: u8,
-    pub(super) path: Option<Path>,
+    pub(super) path: Option<(ArcPath, u32)>,
+    pub(super) projectile: Option<Projectile>,
 }
 
 #[derive(Debug, Clone)]
-pub(super) struct Path {
-    origin: [f32; 3],
-    velocity: [f32; 3],
-    bend: [f32; 3],
-    duration: u32,
-    age: u32,
-}
-
-impl Path {
-    pub(super) fn new(
-        origin: [f32; 3],
-        target: [f32; 3],
-        launch: [f32; 3],
-        speed: f32,
-        curvature: i32,
-    ) -> Self {
-        let delta = std::array::from_fn(|i| target[i] - origin[i]);
-        let distance = delta.iter().map(|v| v * v).sum::<f32>().sqrt();
-        let velocity = normalized(delta).map(|v| v * speed);
-        let launch = normalized(launch).map(|v| v * speed);
-        let curvature = if curvature == 0 {
-            1.
-        } else {
-            curvature as f32 / 100.
-        };
-        Self {
-            origin,
-            velocity,
-            bend: std::array::from_fn(|i| (launch[i] - velocity[i]) * curvature),
-            // Equal outward and returning halves keep the flight symmetric.
-            duration: (distance / (2. * speed)).max(1.) as u32 * 2,
-            age: 0,
-        }
-    }
-
-    pub(super) fn advance(&mut self) -> [f32; 3] {
-        self.age += 1;
-        let age = self.age as f32;
-        let curve = age * (1. - (age + 1.) / self.duration as f32);
-        std::array::from_fn(|i| self.origin[i] + self.velocity[i] * age + self.bend[i] * curve)
-    }
-
-    pub(super) fn arrived(&self) -> bool {
-        self.age >= self.duration
-    }
-
-    pub(super) fn impact_rotation(&self) -> f32 {
-        if self.bend[..2].iter().any(|v| *v != 0.) {
-            -(-self.bend[0]).atan2(-self.bend[1]).to_degrees()
-        } else {
-            0.
-        }
-    }
+pub(super) struct Projectile {
+    pub color: ProjectileColor,
+    pub completed_phase: Option<u8>,
+    pub launch: [f32; 3],
+    pub texture: Option<(u32, u8)>,
 }
 
 impl Mote {
+    // The scenario can label an active flight; only zero requests a restart.
     pub fn emit(
         &mut self,
+        visit: super::Visit<'_>,
         actor: &mut Actor,
-        born: u32,
-        rng: &mut u32,
-        out: &mut super::Births,
+        phase: &mut u8,
     ) -> Result<(), String> {
-        random(rng);
-        if self.path.is_none() {
-            let speed = actor.movement_speed();
-            if speed <= 0. {
+        let super::Visit { src, rng, out } = visit;
+
+        let projectile = self.projectile.as_ref();
+        if let Some(p) = projectile {
+            if !matches!(p.color, ProjectileColor::White)
+                && p.completed_phase.is_some_and(|done| *phase >= done)
+            {
+                return Ok(());
+            }
+            if src.speed <= 0. {
+                return Err("projectile needs positive speed".into());
+            }
+        } else if self.path.is_none() {
+            if src.speed <= 0. {
                 return Err("travelling mote needs positive speed".into());
             }
-            let launch =
-                std::array::from_fn(|_| (random(rng) % 100) as f32 - (random(rng) % 100) as f32);
-            self.path = Some(Path::new(
-                actor.position,
-                self.target,
-                launch,
-                speed,
-                self.curvature,
-            ));
-            self.script_phase = 1;
+            *phase = 1;
         }
-        let path = self.path.as_mut().unwrap();
-        actor.position = path.advance();
-        if path.age <= path.duration {
-            const FIRST_COLOR: u16 = 33;
-            const COLORS: u32 = 32;
-            let mut mote = particle(
-                actor.position,
-                born,
-                FIRST_COLOR + (random(rng) % COLORS) as u16,
-                2,
-            );
-            mote.size = [self.size; 2];
-            mote.rgba[3] = 255;
-            mote.fade = Fade::Linear(-10.);
-            out.push(mote);
+        let (path, age) = self.path.get_or_insert_with(|| {
+            let (origin, launch) = match projectile {
+                Some(p) => (src.center, p.launch),
+                None => (
+                    actor.position,
+                    std::array::from_fn(|_| {
+                        (random(rng) % 100) as f32 - (random(rng) % 100) as f32
+                    }),
+                ),
+            };
+            let delta = std::array::from_fn(|i| self.target[i] - origin[i]);
+            let launch = normalized(launch).map(|v| v * src.speed);
+            let curvature = if self.curvature == 0 {
+                1.
+            } else {
+                self.curvature as f32 / 100.
+            };
+            let path = ArcPath::new(origin, delta, src.speed, |i, v| {
+                (launch[i] - v * src.speed) * curvature
+            });
+            (path, 0)
+        });
+        let emitting = *age < path.duration;
+        *age += 1;
+        actor.position = path.at(*age);
+        if emitting {
+            use ProjectileColor::*;
+            let (color, fade) = match projectile.map(|p| &p.color) {
+                None => (33 + (random(rng) % 32) as u16, -10.),
+                Some(White) => (33, -10.),
+                Some(Violet) => (65, -10.),
+                Some(Selected(color)) => (*color, -10.),
+                Some(Changing { fade }) => (palette(108, rng), *fade),
+            };
+            let lifetime = if projectile.is_some() { 61 } else { 2 };
+            let mut trail = src.glow(color, lifetime, self.size, 255, fade);
+            trail.position = actor.position;
+            trail.field_fog = projectile.is_none();
+            out.push(trail);
+        }
+        if let Some(p) = projectile {
+            *phase = 1;
+            if *age >= path.duration {
+                if matches!(p.color, ProjectileColor::White) {
+                    if emitting {
+                        rays::impact_spheres(
+                            actor.position,
+                            src.born,
+                            p.texture.unwrap(),
+                            rng,
+                            out,
+                        );
+                    }
+                } else if let Some(texture) = p.texture {
+                    out.push(arrival_flash(
+                        actor.position,
+                        src.born,
+                        path.impact_rotation(),
+                        texture,
+                    ));
+                }
+                *phase = p.completed_phase.unwrap_or(1);
+            }
         }
         Ok(())
     }

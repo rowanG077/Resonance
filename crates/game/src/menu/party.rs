@@ -1,14 +1,29 @@
 use super::*;
+use resonance_events::{SavedProgress, party::Party};
 
 impl Menu {
-    pub fn party(&self) -> &resonance_events::party::Party {
+    pub(super) fn progress(&self) -> Option<&SavedProgress> {
+        self.checkpoint.as_ref().map(Checkpoint::progress)
+    }
+
+    /// Field unlocks are always evaluated against the checkpoint. A battle
+    /// roster is a draft and cannot grant access to new field services.
+    pub(super) fn field_state(&self) -> Option<(&SavedProgress, &menu_data::MenuData)> {
+        Some((self.progress()?, &self.resources.as_ref()?.data))
+    }
+
+    pub(super) fn data(&self) -> &menu_data::MenuData {
+        &self.resources.as_ref().unwrap().data
+    }
+
+    pub fn party(&self) -> &Party {
         self.scripts
             .draft
             .as_deref()
-            .unwrap_or_else(|| &self.checkpoint.as_ref().unwrap().progress().party)
+            .unwrap_or_else(|| &self.progress().unwrap().party)
     }
 
-    pub(crate) fn party_mut(&mut self) -> &mut resonance_events::party::Party {
+    pub(crate) fn party_mut(&mut self) -> &mut Party {
         self.scripts
             .draft
             .as_deref_mut()
@@ -24,15 +39,9 @@ impl Menu {
     }
 
     pub(super) fn clamp_party_view(&mut self) {
-        if let Some(checkpoint) = &self.checkpoint {
-            self.character = self.character.min(
-                checkpoint
-                    .progress()
-                    .party
-                    .formation
-                    .len()
-                    .saturating_sub(1),
-            );
+        if let Some(progress) = self.progress() {
+            let count = progress.party.formation.len();
+            self.character = self.character.min(count.saturating_sub(1));
         }
     }
 }

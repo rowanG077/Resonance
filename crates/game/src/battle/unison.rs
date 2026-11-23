@@ -1,6 +1,6 @@
 //! Prepare combined techniques as ordinary actor actions with recipe-owned placement.
 use crate::battle::encounter::resources::Resources;
-use crate::battle::{ActionDefinition, ActionDefinitions, EffectResource};
+use crate::battle::{ActionDefinition, EffectResource};
 use anyhow::{Context, Result};
 use resonance_battle::{
     ActorId, AttackEvent, ModelDefinition, Sound, UnisonCombination, WeaponDefinition,
@@ -74,12 +74,12 @@ fn ingredients(
         None => artes.learned_by(&owner.character)?,
     };
     for key in repertoire {
-        let entry = artes.entries().get(key)?;
+        let (handle, entry) = artes.entries().lookup(key)?;
         if guard != Some(key)
             && let Some((ingredient, placement)) =
                 catalogue.eligible_ingredient(key, entry, &actions.get(&entry.action)?.execution)
         {
-            let handle = u16::try_from(artes.entries().resolve(key)?)?;
+            let handle = u16::try_from(handle)?;
             keys.insert(handle, (ingredient.clone(), placement.clone()));
         }
     }
@@ -146,32 +146,27 @@ fn pairs<'a>(
 }
 
 /// Bind local motions only to actors that could perform the role.
-pub(crate) fn select<'a>(
+pub(super) fn select(
     unison: &battle_unison::Catalogue,
     artes: &arte::Catalogue,
     library: &resonance_content::library::Library,
-    owners: impl Iterator<
-        Item = (
-            &'a Member,
-            Option<&'a FormTracks>,
-            &'a mut BTreeSet<ActionName>,
-        ),
-    >,
+    members: &[Member],
+    owners: &mut [super::encounter::PartyInput],
 ) -> Result<Plan> {
     let definitions = library.catalogue::<Definition>()?;
-    let mut owners: Vec<_> = owners.collect();
     let mut plan = Plan::default();
-    for (slot, (member, _, actions)) in owners.iter_mut().enumerate() {
-        if let Some(settings) = unison.members.get(&member.character) {
-            actions.insert(settings.opener.clone());
+    for (slot, owner) in owners.iter_mut().enumerate() {
+        if let Some(settings) = unison.members.get(&owner.character) {
+            let member = &members[owner.member];
+            owner.actions.insert(settings.opener.clone());
             let keys = ingredients(unison, artes, definitions, member)?;
             plan.members.insert(slot, keys);
         }
     }
     for row in &unison.combinations {
         let party = plan.slots().map(|slot| {
-            let (member, form, _) = &owners[slot];
-            (slot, &member.character, *form)
+            let actor = &owners[slot];
+            (slot, &actor.character, actor.form_unison.as_ref())
         });
         let performers = pairs(row, party, |slot, key| {
             plan.members[&slot]
@@ -182,8 +177,7 @@ pub(crate) fn select<'a>(
             plan.scenes.insert(row.scene.clone());
             for actor in performers.iter().flatten() {
                 if let Source::Action(key) = &actor.source {
-                    let (_, _, actions) = &mut owners[actor.slot];
-                    actions.insert(key.clone());
+                    owners[actor.slot].actions.insert(key.clone());
                 }
             }
         }

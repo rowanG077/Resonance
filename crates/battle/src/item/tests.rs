@@ -387,10 +387,12 @@ fn recovery_modifiers_bind_single_target_or_group_user_and_tp_ignores_ex21() {
     }
     let mut weak = actor();
     weak.conditions = crate::tests::base_condition(Condition::Weak);
-    weak.hp = 200;
-    assert_eq!(weak.recovered_hp(30), (200, 98));
-    weak.hp = 150;
-    assert_eq!(weak.recovered_hp(30), (164, 98));
+    for (before, after) in [(200, 200), (150, 164)] {
+        weak.hp = before;
+        let cue = weak.recover_percent(USER, crate::RecoveryKind::Hp, 30, true);
+        assert!(matches!(cue, Cue::Recovered { nominal: 98, .. }));
+        assert_eq!(weak.hp, after);
+    }
 }
 
 #[test]

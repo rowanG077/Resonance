@@ -179,41 +179,89 @@ impl ActorSetup {
     }
 }
 
-/// Owned inputs for one battle, validated and activated by `finish`.
-/// This type is deliberately not serializable: executables never enter cooked data.
-#[derive(Debug)]
-pub struct PreparedBattle {
-    pub(crate) unison: Option<crate::UnisonDefinition>,
-    pub(crate) technique_learning_members: Vec<crate::learning::TechniqueLearningMember>,
-    pub(crate) targets: Vec<ActorId>,
-    pub(crate) camera: Option<crate::camera::Camera>,
-    pub(crate) entry_remaining: u8,
-    pub(crate) actors: Vec<Actor>,
-    pub(crate) random_seed: u64,
-    pub(crate) resources: BattleResources,
+state_record! {
+    /// Owned inputs for one battle, validated and activated by `finish`.
+    /// This type is deliberately not serializable: executables never enter cooked data.
+    #[derive(Debug)]
+    pub struct PreparedBattle {
+        pub fn new(
+            participants: Vec<(Actor, ActorSetup)>,
+            actions: ActionDefinitions,
+            random_seed: u64,
+        ) -> Result<Self> {
+            let (mut actors, actor_setup): (Vec<_>, Vec<_>) = participants.into_iter().unzip();
+            let actor_count = actors.len();
+            ensure!(
+                (1..=usize::from(u8::MAX) + 1).contains(&actor_count)
+                    && actors.iter().filter(|a| a.side == Side::Party).count() <= crate::PARTY_CAPACITY,
+                "battle roster exceeds participant limits or is empty"
+            );
+            for actor in &mut actors {
+                actor.reaction.contributor_hits.resize(actor_count, 0);
+                actor.validate()?;
+                ensure!(
+                    actor.reaction.recoil.kind == crate::RecoilKind::Normal,
+                    "initial actor recoil must be neutral"
+                );
+                if actor.hp == 0 && actor.availability != ActorAvailability::Absent {
+                    actor.availability = ActorAvailability::Dead;
+                }
+            }
+            crate::steering::return_position::initialize(&mut actors);
+            let first = |side| actors.iter().position(|actor| actor.side == side);
+            let (party, enemy) = (first(Side::Party), first(Side::Enemy));
+            let mut targets = Vec::with_capacity(actor_count);
+            // Keep formation return positions, but place anchored stages before the
+            // opening camera and models can expose a temporary spawn location.
+            for (index, (actor, setup)) in actors.iter_mut().zip(&actor_setup).enumerate() {
+                if let Some(station) = setup.initial_station() {
+                    actor.position = station.position;
+                    actor.heading = station.heading;
+                }
+                let opponent = match actor.side {
+                    Side::Party => enemy,
+                    Side::Enemy => party,
+                };
+                targets.push(ActorId(opponent.unwrap_or(index) as u8));
+            }
+        }
+
+        pub(crate) unison: Option<crate::UnisonDefinition>,
+        pub(crate) technique_learning_members: Vec<crate::learning::TechniqueLearningMember>,
+        pub(crate) targets: Vec<ActorId> = targets,
+        pub(crate) camera: Option<crate::camera::Camera>,
+        pub(crate) entry_remaining: u8,
+        pub(crate) actors: Vec<Actor> = actors,
+        pub(crate) random_seed: u64 = random_seed,
+        pub(crate) resources: BattleResources = BattleResources::new(actor_setup, actions),
+    }
 }
 
-#[derive(Debug, Clone)]
-pub(crate) struct BattleResources {
-    pub(crate) actor_setup: Vec<ActorSetup>,
-    pub(crate) formation_count: usize,
-    pub(crate) companion_level_advantage: i8,
-    pub(crate) enemy_presentations: Vec<crate::EnemyPresentation>,
-    pub(crate) enemy_conversations: Vec<crate::EnemyConversation>,
-    pub(crate) defense_system: Option<crate::DefenseSystemDefinition>,
-    pub(crate) hosted_participants: Vec<crate::HostedParticipant>,
-    pub(crate) unison_gauge: i16,
-    pub(crate) unison_available: bool,
-    pub(crate) escape: Option<crate::EscapeDefinition>,
-    pub(crate) stun_sound: Option<crate::Sound>,
-    pub(crate) overlimit_boosted_gain: bool,
-    pub(crate) items: Option<crate::item::Definition>,
-    pub(crate) grade_rank: crate::Difficulty,
-    pub(crate) arena_boundary: bool,
-    pub(crate) actions: ActionDefinitions,
-    /// Each variant has one base, but fighters may use different variants for the same element.
-    pub(crate) elemental_variants:
-        std::collections::BTreeMap<crate::TechniqueId, (crate::TechniqueId, crate::Element, u16)>,
+state_record! {
+    #[derive(Debug, Clone)]
+    pub(crate) struct BattleResources {
+        fn new(actor_setup: Vec<ActorSetup>, actions: ActionDefinitions) -> Self {}
+
+        pub(crate) actor_setup: Vec<ActorSetup> = actor_setup,
+        pub(crate) formation_count: usize = 1,
+        pub(crate) companion_level_advantage: i8,
+        pub(crate) enemy_presentations: Vec<crate::EnemyPresentation>,
+        pub(crate) enemy_conversations: Vec<crate::EnemyConversation>,
+        pub(crate) defense_system: Option<crate::DefenseSystemDefinition>,
+        pub(crate) hosted_participants: Vec<crate::HostedParticipant>,
+        pub(crate) unison_gauge: i16,
+        pub(crate) unison_available: bool,
+        pub(crate) escape: Option<crate::EscapeDefinition>,
+        pub(crate) stun_sound: Option<crate::Sound>,
+        pub(crate) overlimit_boosted_gain: bool,
+        pub(crate) items: Option<crate::item::Definition>,
+        pub(crate) grade_rank: crate::Difficulty = crate::Difficulty::Normal,
+        pub(crate) arena_boundary: bool,
+        pub(crate) actions: ActionDefinitions = actions,
+        /// Each variant has one base, but fighters may use different variants for the same element.
+        pub(crate) elemental_variants:
+            std::collections::BTreeMap<crate::TechniqueId, (crate::TechniqueId, crate::Element, u16)>,
+    }
 }
 
 impl PreparedBattle {
@@ -296,27 +344,23 @@ impl PreparedBattle {
                 }
             };
             validation.with_context(|| {
-                let owners = self
-                    .resources
-                    .actor_setup
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, setup)| setup.action_ids().any(|key| key == ActionKey(index)))
-                    .map(|(actor, setup)| {
-                        let catalogues = setup
-                            .techniques
-                            .iter()
-                            .filter(|technique| technique.action == ActionKey(index))
-                            .map(|technique| technique.catalogue.to_string())
-                            .collect::<Vec<_>>()
-                            .join(",");
-                        format!(
-                            "actor {actor} {:?} catalogues [{catalogues}]",
-                            self.actors.get(actor).map(|actor| actor.side)
-                        )
-                    })
-                    .collect::<Vec<_>>()
-                    .join("; ");
+                let key = ActionKey(index);
+                let mut owners = Vec::new();
+                for (actor, setup) in self.resources.actor_setup.iter().enumerate() {
+                    if !setup.action_ids().any(|id| id == key) {
+                        continue;
+                    }
+                    let catalogues = setup
+                        .techniques
+                        .iter()
+                        .filter(|row| row.action == key)
+                        .map(|row| row.catalogue.to_string())
+                        .collect::<Vec<_>>()
+                        .join(",");
+                    let side = self.actors.get(actor).map(|actor| actor.side);
+                    owners.push(format!("actor {actor} {side:?} catalogues [{catalogues}]"));
+                }
+                let owners = owners.join("; ");
                 format!(
                     "validate prepared action {index}, normal {:?}, owners [{owners}]",
                     action.normal
@@ -422,78 +466,8 @@ impl PreparedBattle {
         self
     }
 
-    pub fn new(
-        participants: Vec<(Actor, ActorSetup)>,
-        actions: ActionDefinitions,
-        random_seed: u64,
-    ) -> Result<Self> {
-        let (mut actors, actor_setup): (Vec<_>, Vec<_>) = participants.into_iter().unzip();
-        let actor_count = actors.len();
-        ensure!(
-            (1..=usize::from(u8::MAX) + 1).contains(&actor_count)
-                && actors.iter().filter(|a| a.side == Side::Party).count() <= crate::PARTY_CAPACITY,
-            "battle roster exceeds participant limits or is empty"
-        );
-        for actor in &mut actors {
-            actor.reaction.contributor_hits.resize(actor_count, 0);
-            actor.validate()?;
-            ensure!(
-                actor.reaction.recoil.kind == crate::RecoilKind::Normal,
-                "initial actor recoil must be neutral"
-            );
-            if actor.hp == 0 && actor.availability != ActorAvailability::Absent {
-                actor.availability = ActorAvailability::Dead;
-            }
-        }
-        crate::steering::return_position::initialize(&mut actors);
-        let first = |side| actors.iter().position(|actor| actor.side == side);
-        let (party, enemy) = (first(Side::Party), first(Side::Enemy));
-        let mut targets = Vec::with_capacity(actor_count);
-        // Keep formation return positions, but place anchored stages before the
-        // opening camera and models can expose a temporary spawn location.
-        for (index, (actor, setup)) in actors.iter_mut().zip(&actor_setup).enumerate() {
-            if let Some(station) = setup.initial_station() {
-                actor.position = station.position;
-                actor.heading = station.heading;
-            }
-            let opponent = match actor.side {
-                Side::Party => enemy,
-                Side::Enemy => party,
-            };
-            targets.push(ActorId(opponent.unwrap_or(index) as u8));
-        }
-        Ok(Self {
-            unison: None,
-            targets,
-            technique_learning_members: Vec::new(),
-            camera: None,
-            entry_remaining: 0,
-            actors,
-            random_seed,
-            resources: BattleResources {
-                actor_setup,
-                formation_count: 1,
-                companion_level_advantage: 0,
-                enemy_presentations: Vec::new(),
-                enemy_conversations: Vec::new(),
-                defense_system: None,
-                hosted_participants: Vec::new(),
-                items: None,
-                grade_rank: crate::Difficulty::Normal,
-                overlimit_boosted_gain: false,
-                escape: None,
-                stun_sound: None,
-                unison_gauge: 0,
-                unison_available: false,
-                arena_boundary: false,
-                actions,
-                elemental_variants: Default::default(),
-            },
-        })
-    }
-
     /// Handles remain valid for the life of this encounter; actor slots are never reused.
-    pub fn actor_ids(&self) -> impl Iterator<Item = ActorId> + '_ {
+    pub fn actor_ids(&self) -> impl Iterator<Item = ActorId> + use<> {
         (0..self.actors.len()).map(|index| ActorId(index as u8))
     }
 }

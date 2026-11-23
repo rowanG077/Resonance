@@ -2,15 +2,18 @@
 use super::travel::is_airborne;
 use super::{Position, World, travel::Mount};
 use anyhow::Result;
+use resonance_content::library::Library;
 use resonance_content::overworld::{
     FlightZone, Guidepost, Interaction, Landmarks, Marker,
     landmarks::{AirborneContact, Key, Located},
 };
+use resonance_events::{PersistentState, party::Party};
 use std::{
     collections::{BTreeMap, BTreeSet},
     f32::consts::TAU,
     sync::Arc,
 };
+use symphonia_script::{authored::ScriptState, vm::Memory};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Appearance {
@@ -18,14 +21,62 @@ pub struct Appearance {
     pub marker: Marker,
 }
 
-pub struct Progress<'a> {
-    pub memory: &'a symphonia_script::vm::Memory,
-    pub items: &'a BTreeMap<resonance_content::items::Key, u8>,
-    pub script_state: &'a symphonia_script::authored::ScriptState,
-    pub visited: &'a BTreeSet<Key>,
-    pub event_flags: &'a BTreeSet<u16>,
-    pub formation: &'a [resonance_content::characters::Key],
-    pub library: &'a resonance_content::library::Library,
+// Every borrowed rule input belongs in the invalidation check and the owned
+// snapshot. Only the story-global window of memory is visible to world rules.
+macro_rules! progress_inputs {
+    ($($field:ident: $ty:ty,)+) => {
+        #[derive(Clone, Copy)]
+        pub struct Progress<'a> {
+            pub memory: &'a Memory,
+            pub library: &'a Library,
+            $(pub $field: &'a $ty,)+
+        }
+        struct RefreshInputs {
+            definitions: Arc<Landmarks>,
+            rules: Arc<super::scripts::Rules>,
+            globals: Vec<u8>,
+            assets: Vec<symphonia_script::vm::AssetCell>,
+            library: Library,
+            $($field: <$ty as ToOwned>::Owned,)+
+        }
+        impl Locations {
+            /// Evaluate the prepared script against the current progress, publishing
+            /// appearances only after the entire refresh succeeds.
+            pub fn refresh(&mut self, p: &Progress<'_>) -> Result<()> {
+                use symphonia_script::scenario::STORY_GLOBALS;
+                let globals = p.memory.scalar_bytes(STORY_GLOBALS)?;
+                let assets = || p.memory.asset_cells(STORY_GLOBALS);
+                if let Some(last) = &self.last_refresh
+                    && Arc::ptr_eq(&last.definitions, &self.definitions)
+                    && Arc::ptr_eq(&last.rules, &self.story_rules)
+                    && last.library.same_namespace(p.library)
+                    && last.globals == globals
+                    $(&& std::borrow::Borrow::<$ty>::borrow(&last.$field) == p.$field)*
+                    && last.assets.iter().eq(assets()?)
+                {
+                    return Ok(());
+                }
+                let inputs = RefreshInputs {
+                    definitions: self.definitions.clone(),
+                    rules: self.story_rules.clone(),
+                    globals: globals.to_vec(),
+                    assets: assets()?.cloned().collect(),
+                    $($field: p.$field.to_owned(),)*
+                    library: p.library.clone(),
+                };
+                self.appearances = self.story_rules.refresh(self, p)?;
+                self.last_refresh = Some(Arc::new(inputs));
+                Ok(())
+            }
+        }
+    };
+}
+progress_inputs! {
+    items: BTreeMap<resonance_content::items::Key, u8>,
+    script_state: ScriptState,
+    visited: BTreeSet<Key>,
+    event_flags: BTreeSet<u16>,
+    formation: [resonance_content::characters::Key],
 }
 
 impl<'a> Progress<'a> {
@@ -37,9 +88,9 @@ impl<'a> Progress<'a> {
     }
 
     pub(super) fn saved(
-        state: &'a resonance_events::PersistentState,
-        party: &'a resonance_events::party::Party,
-        library: &'a resonance_content::library::Library,
+        state: &'a PersistentState,
+        party: &'a Party,
+        library: &'a Library,
     ) -> Self {
         Self::new(
             &state.memory,
@@ -51,11 +102,11 @@ impl<'a> Progress<'a> {
     }
 
     pub(super) fn new(
-        memory: &'a symphonia_script::vm::Memory,
-        party: &'a resonance_events::party::Party,
+        memory: &'a Memory,
+        party: &'a Party,
         event_flags: &'a BTreeSet<u16>,
-        script_state: &'a symphonia_script::authored::ScriptState,
-        library: &'a resonance_content::library::Library,
+        script_state: &'a ScriptState,
+        library: &'a Library,
     ) -> Self {
         Self {
             memory,
@@ -69,6 +120,11 @@ impl<'a> Progress<'a> {
     }
 }
 
+pub(super) fn center(landmark: &Located, height: f32) -> Result<Position> {
+    let [x, z] = landmark.position;
+    Position::from_map([x, z, height])
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Contact {
     pub key: Key,
@@ -76,28 +132,12 @@ pub struct Contact {
     pub blocked: bool,
 }
 
-// Landmark rules are pure for a given prepared world and progress. Compare
-// every input a mod can read, including named state and resource-valued globals.
-#[derive(Clone)]
-struct RefreshInputs {
-    definitions: Arc<Landmarks>,
-    rules: Arc<super::scripts::Rules>,
-    globals: Vec<u8>,
-    assets: Vec<symphonia_script::vm::AssetCell>,
-    items: BTreeMap<resonance_content::items::Key, u8>,
-    script_state: symphonia_script::authored::ScriptState,
-    visited: BTreeSet<Key>,
-    event_flags: BTreeSet<u16>,
-    formation: Vec<resonance_content::characters::Key>,
-    library: resonance_content::library::Library,
-}
-
 #[derive(Clone)]
 pub struct Locations {
     last_refresh: Option<Arc<RefreshInputs>>,
     pub(super) definitions: Arc<Landmarks>,
     pub(super) guideposts: Vec<Key>,
-    indices: BTreeMap<Key, (usize, usize)>,
+    indices: Arc<BTreeMap<Key, (usize, usize)>>,
     pub(super) appearances: BTreeMap<Key, Appearance>,
     pub(super) story_rules: Arc<super::scripts::Rules>,
 }
@@ -107,30 +147,22 @@ impl Locations {
         story_rules: Arc<super::scripts::Rules>,
     ) -> Result<Self> {
         definitions.validate()?;
-        let indices = definitions
-            .worlds
-            .iter()
-            .enumerate()
-            .flat_map(|(world, entries)| {
-                entries
-                    .iter()
-                    .enumerate()
-                    .map(move |(index, entry)| (entry.key.clone(), (world, index)))
-            })
-            .collect();
-        let guideposts = definitions
-            .worlds
-            .iter()
-            .flatten()
-            .filter(|entry| entry.guidepost.is_some())
-            .map(|entry| entry.key.clone())
-            .collect();
+        let mut indices = BTreeMap::new();
+        let mut guideposts = Vec::new();
+        for entries in &definitions.worlds {
+            for (index, location) in entries.iter().enumerate() {
+                indices.insert(location.key.clone(), (location.world.index(), index));
+                if location.guidepost.is_some() {
+                    guideposts.push(location.key.clone());
+                }
+            }
+        }
         let appearances = Self::default_appearances(&definitions, None);
         Ok(Self {
             last_refresh: None,
             definitions,
             guideposts,
-            indices,
+            indices: Arc::new(indices),
             appearances,
             story_rules,
         })
@@ -139,28 +171,48 @@ impl Locations {
         definitions: &Landmarks,
         progress: Option<&Progress<'_>>,
     ) -> BTreeMap<Key, Appearance> {
-        definitions
-            .worlds
+        let mut appearances = BTreeMap::new();
+        for l in definitions.worlds.iter().flatten() {
+            // Keyed pickups share discovery defaults. The world script may override them.
+            let unavailable = l.reward_item.is_some()
+                && progress.is_some_and(|p| p.visited.contains(&l.key) || !p.party_available(l));
+            let interaction = if unavailable {
+                Interaction::Disabled
+            } else {
+                l.interaction
+            };
+            let marker = l.marker.clone();
+            appearances.insert(
+                l.key.clone(),
+                Appearance {
+                    interaction,
+                    marker,
+                },
+            );
+        }
+        appearances
+    }
+    fn entries(&self, world: World) -> impl Iterator<Item = (&Located, &Appearance)> {
+        self.definitions.worlds[world.index()]
             .iter()
-            .flatten()
-            .map(|l| {
-                // Keyed pickups share discovery defaults. The world script may override them.
-                let unavailable = l.reward_item.is_some()
-                    && progress
-                        .is_some_and(|p| p.visited.contains(&l.key) || !p.party_available(l));
-                (
-                    l.key.clone(),
-                    Appearance {
-                        interaction: if unavailable {
-                            Interaction::Disabled
-                        } else {
-                            l.interaction
-                        },
-                        marker: l.marker.clone(),
-                    },
-                )
-            })
-            .collect()
+            .map(|l| (l, &self.appearances[&l.key]))
+    }
+    pub(super) fn portal(&self, world: World) -> Option<&Located> {
+        self.definitions.worlds[world.index()]
+            .iter()
+            .find(|l| l.portal_to.is_some())
+    }
+    // Both arrival clearance and walking use the catalogue marker, even when
+    // the script has changed the displayed model.
+    fn entrances(
+        &self,
+        world: World,
+        mount: Mount,
+    ) -> impl Iterator<Item = (&Located, &Appearance)> {
+        self.entries(world).filter(move |(l, a)| {
+            a.interaction != Interaction::Disabled
+                && (mount != Mount::Noishe || l.marker != Marker::FieldPoint)
+        })
     }
     pub fn definition(&self, key: &Key) -> Option<&Located> {
         let &(world, index) = self.indices.get(key)?;
@@ -170,22 +222,19 @@ impl Locations {
         self.appearances.get(key).cloned()
     }
     pub fn visible(&self, world: World) -> impl Iterator<Item = (&Located, Appearance)> {
-        self.definitions.worlds[world.index()]
-            .iter()
-            .filter_map(|l| {
-                let state = self.appearances[&l.key].clone();
-                (state.marker != Marker::None
-                    && (state.marker != Marker::FieldPoint
-                        || state.interaction != Interaction::Disabled))
-                    .then_some((l, state))
-            })
+        self.entries(world).filter_map(|(l, a)| {
+            (a.marker != Marker::None
+                && (a.marker != Marker::FieldPoint || a.interaction != Interaction::Disabled))
+                .then(|| (l, a.clone()))
+        })
     }
     /// Landmarks keep enemies outside their footprint even after their entrance
     /// or discovery is disabled. Removing the marker removes the obstacle.
-    pub(super) fn enemy_obstacles(&self, world: World) -> impl Iterator<Item = &Located> {
-        self.definitions.worlds[world.index()]
-            .iter()
-            .filter(|landmark| self.appearances[&landmark.key].marker != Marker::None)
+    pub(super) fn enemy_blocked(&self, world: World, position: Position) -> bool {
+        self.entries(world).any(|(l, a)| {
+            a.marker != Marker::None
+                && center(l, 0.).is_ok_and(|p| p.distance_to(position) <= l.radius + 50.)
+        })
     }
     pub(super) fn camera_angle_bound(
         &self,
@@ -196,15 +245,10 @@ impl Locations {
         if mount != Mount::Ship {
             return None;
         }
-        self.definitions.worlds[world.index()]
-            .iter()
-            .filter_map(|landmark| {
+        self.entrances(world, mount)
+            .filter_map(|(landmark, _)| {
                 let clearance = landmark.ship_camera_clearance?;
-                if self.appearances[&landmark.key].interaction == Interaction::Disabled {
-                    return None;
-                }
-                let center = Position::from_map([landmark.position[0], landmark.position[1], 0.])
-                    .expect("validated landmark");
+                let center = center(landmark, 0.).expect("validated landmark");
                 let distance = position.distance_to(center) - landmark.radius;
                 if distance <= clearance.near_margin {
                     Some(super::camera::MINIMUM_ANGLE)
@@ -235,29 +279,21 @@ impl Locations {
         zones: &[FlightZone],
     ) -> Result<f32> {
         let mut floor = position.map()[2];
-        let landmarks = self.definitions.worlds[world.index()]
-            .iter()
-            .filter_map(|landmark| {
-                let rule = landmark.flight_floor?;
-                if rule.active_only
-                    && self.appearances[&landmark.key].interaction == Interaction::Disabled
-                {
-                    return None;
-                }
-                Some((
-                    landmark.position,
-                    landmark.radius + rule.margin,
-                    rule.height,
-                ))
-            });
-        for (center, radius, height) in landmarks.chain(
-            zones
-                .iter()
-                .map(|zone| (zone.position, zone.radius, zone.height)),
-        ) {
-            if Position::from_map([center[0], center[1], 0.])?.distance_to(position) <= radius {
+        let mut raise = |[x, z]: [f32; 2], radius: f32, height: f32| -> Result<()> {
+            if Position::from_map([x, z, 0.])?.distance_to(position) <= radius {
                 floor = floor.max(height);
             }
+            Ok(())
+        };
+        for (l, a) in self.entries(world) {
+            if let Some(rule) = l.flight_floor
+                && (!rule.active_only || a.interaction != Interaction::Disabled)
+            {
+                raise(l.position, l.radius + rule.margin, rule.height)?;
+            }
+        }
+        for zone in zones {
+            raise(zone.position, zone.radius, zone.height)?;
         }
         Ok(floor)
     }
@@ -273,66 +309,15 @@ impl Locations {
         if !matches!(mount, Mount::Foot | Mount::Noishe) {
             return Ok(position);
         }
-        for landmark in &self.definitions.worlds[world.index()] {
-            if self.appearances[&landmark.key].interaction == Interaction::Disabled
-                || (mount == Mount::Noishe && landmark.marker == Marker::FieldPoint)
-            {
-                continue;
-            }
-            let center = Position::from_map([
-                landmark.position[0],
-                landmark.position[1],
-                position.map()[2],
-            ])?;
+        for (landmark, _) in self.entrances(world, mount) {
+            let center = center(landmark, position.map()[2])?;
             let [dx, dz] = center.displacement_to(position);
             if dx.hypot(dz) <= landmark.radius + 50. {
-                let angle = dx.atan2(-dz);
-                let radius = landmark.radius + 60.;
-                position = center.translated([
-                    radius * super::collision::sine(angle),
-                    -radius * super::collision::cosine(angle),
-                    0.,
-                ])?;
+                let [x, z] = super::collision::radial(landmark.radius + 60., dx.atan2(-dz));
+                position = center.translated([x, -z, 0.])?;
             }
         }
         Ok(position)
-    }
-
-    /// Evaluate the prepared script against the current progress, publishing
-    /// appearances only after the entire refresh succeeds.
-    pub fn refresh(&mut self, p: &Progress<'_>) -> Result<()> {
-        use symphonia_script::scenario::STORY_GLOBALS;
-        let globals = p.memory.scalar_bytes(STORY_GLOBALS)?;
-        let assets = || p.memory.asset_cells(STORY_GLOBALS);
-        if let Some(last) = &self.last_refresh
-            && Arc::ptr_eq(&last.definitions, &self.definitions)
-            && Arc::ptr_eq(&last.rules, &self.story_rules)
-            && last.library.same_namespace(p.library)
-            && last.globals == globals
-            && &last.items == p.items
-            && &last.script_state == p.script_state
-            && &last.visited == p.visited
-            && &last.event_flags == p.event_flags
-            && last.formation == p.formation
-            && last.assets.iter().eq(assets()?)
-        {
-            return Ok(());
-        }
-        let inputs = RefreshInputs {
-            definitions: self.definitions.clone(),
-            rules: self.story_rules.clone(),
-            globals: globals.to_vec(),
-            assets: assets()?.cloned().collect(),
-            items: p.items.clone(),
-            script_state: p.script_state.clone(),
-            visited: p.visited.clone(),
-            event_flags: p.event_flags.clone(),
-            formation: p.formation.to_vec(),
-            library: p.library.clone(),
-        };
-        self.appearances = self.story_rules.refresh(self, p)?;
-        self.last_refresh = Some(Arc::new(inputs));
-        Ok(())
     }
 
     /// Probes the proposed position before movement commits. Airborne contact
@@ -347,13 +332,8 @@ impl Locations {
         if mount == Mount::Ship {
             return None;
         }
-        self.definitions.worlds[world.index()]
-            .iter()
-            .find_map(|landmark| {
-                let appearance = &self.appearances[&landmark.key];
-                if appearance.interaction == Interaction::Disabled {
-                    return None;
-                }
+        self.entrances(world, mount)
+            .find_map(|(landmark, appearance)| {
                 if is_airborne(mount) {
                     match landmark.airborne {
                         Some(AirborneContact::Always) => {}
@@ -361,11 +341,8 @@ impl Locations {
                             if (landmark.height.unwrap_or(0.) - altitude).abs() < tolerance => {}
                         _ => return None,
                     }
-                } else if mount != Mount::Foot && landmark.marker == Marker::FieldPoint {
-                    return None;
                 }
-                let center = Position::from_map([landmark.position[0], landmark.position[1], 0.])
-                    .expect("validated landmark");
+                let center = center(landmark, 0.).expect("validated landmark");
                 let [dx, dz] = position.displacement_to(center);
                 if dx.hypot(dz) > 50. + landmark.radius {
                     return None;
@@ -373,16 +350,8 @@ impl Locations {
                 // Measure displacement from the landmark to the player.
                 let angle = (-dx).atan2(dz);
                 let sector = ((TAU + angle) * 16. / TAU) as u32 & 15;
-                let direction = match sector {
-                    0 | 15 => 2,
-                    1 | 2 => 1,
-                    3 | 4 => 0,
-                    5 | 6 => 7,
-                    7 | 8 => 6,
-                    9 | 10 => 5,
-                    11 | 12 => 4,
-                    _ => 3,
-                };
+                // Round pairs of sectors to the clockwise octant starting at east.
+                let direction = ((10 - sector.div_ceil(2)) % 8) as u8;
                 Some(Contact {
                     key: landmark.key.clone(),
                     direction,

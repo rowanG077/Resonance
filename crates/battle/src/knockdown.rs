@@ -1,6 +1,10 @@
 //! Stagger buildup and knockdown recovery.
 use crate::state::ActorTask;
-use crate::{Activity, Actor, ActorId, Battle, Side};
+use crate::{
+    Activity, Actor, ActorId, Battle, CommonPose, Cue, MotionBinding, Pose, RecoilKind, Side,
+    mobility::Mobility,
+};
+use Recovery::{Down, Rising};
 use anyhow::Result;
 
 /// Minimum get-up delay; control also waits for the pose to finish.
@@ -127,7 +131,7 @@ pub(crate) fn threshold_reached(actor: &Actor) -> bool {
 /// Automatic breakfall is offered once when grounded or descending from a launch.
 pub(crate) fn automatic_breakfall_ready(actor: &Actor, activity: Activity) -> bool {
     actor.reaction.recoil.kind.launching() && actor.movement.vertical <= 0.
-        || actor.reaction.recoil.kind == crate::RecoilKind::Down
+        || actor.reaction.recoil.kind == RecoilKind::Down
             && activity == Activity::KnockedDown
             && !actor.airborne()
 }
@@ -166,25 +170,24 @@ pub(crate) fn sample_contact_recovery(
 }
 
 impl Battle {
-    pub(crate) fn enter_knockdown(&mut self, id: ActorId, cues: &mut Vec<crate::Cue>) {
+    fn recovery(&mut self, id: ActorId, state: Recovery) {
+        self.set_task(id.index(), ActorTask::Knockdown(state));
+    }
+    pub(crate) fn enter_knockdown(&mut self, id: ActorId, cues: &mut Vec<Cue>) {
         self.interrupt_actor(id, cues);
-        let actor = &mut self.actors[id.index()];
-
-        actor.reaction.protection.mode = ProtectionMode::Down;
-        actor.reaction.stagger.get_up_held_by = None;
-        let remaining = u32::from(actor.reaction.stagger.duration);
-        self.set_task(
-            id.index(),
-            ActorTask::Knockdown(Recovery::Down { remaining }),
-        );
+        let reaction = &mut self.actors[id.index()].reaction;
+        reaction.protection.mode = ProtectionMode::Down;
+        reaction.stagger.get_up_held_by = None;
+        let remaining = u32::from(reaction.stagger.duration);
+        self.recovery(id, Down { remaining });
     }
 
     pub(crate) fn enter_get_up(&mut self, id: ActorId) {
-        self.set_task(
-            id.index(),
-            ActorTask::Knockdown(Recovery::Rising {
+        self.recovery(
+            id,
+            Rising {
                 remaining: GET_UP_DURATION,
-            }),
+            },
         );
     }
 
@@ -194,95 +197,77 @@ impl Battle {
         recovery: Recovery,
         outgoing_finished: bool,
         contacts: &crate::contact::Contacts,
-        cues: &mut Vec<crate::Cue>,
+        cues: &mut Vec<Cue>,
     ) -> Result<bool> {
-        let index = id.index();
+        let i = id.index();
+        let contact = self.actors[i].reaction.recoil.kind.contact();
+        let models = self.models.as_ref();
+        let model = models.and_then(|m| m.definition(id));
         match recovery {
-            Recovery::Rising { remaining } => {
-                if remaining <= 1
-                    && self
-                        .models
-                        .as_ref()
-                        .and_then(|models| {
-                            let reactions = models.definition(id)?.reactions;
-                            if self.actors[index].reaction.recoil.kind.contact() {
-                                reactions.get_up?
-                            } else {
-                                reactions.stagger_get_up?
-                            };
-                            models.main_motion_observation(id)
-                        })
-                        .is_none_or(|motion| motion.finished)
-                {
-                    self.actors[index].reaction.protection.recover();
+            Rising { remaining } => {
+                let pose = model.and_then(|m| {
+                    let r = m.reactions;
+                    if contact { r.get_up } else { r.stagger_get_up }
+                });
+                let finished = || {
+                    pose.and_then(|_| models?.main_motion_observation(id))
+                        .is_none_or(|m| m.finished)
+                };
+                if remaining <= 1 && finished() {
+                    self.actors[i].reaction.protection.recover();
                     self.enter_idle(id);
-                    // Control recovers now; the next visit selects the idle pose.
+                    // Control recovers now. The next visit selects the idle pose.
                     if let Some(models) = &mut self.models {
                         models.preserve_pose_through(id, self.update + 1);
                     }
                 } else {
-                    self.set_task(
-                        index,
-                        ActorTask::Knockdown(Recovery::Rising {
-                            remaining: remaining.saturating_sub(1),
-                        }),
-                    );
+                    let remaining = remaining.saturating_sub(1);
+                    self.recovery(id, Rising { remaining });
                 }
             }
-            Recovery::Down { remaining } if !self.actors[index].airborne() => {
-                if !self.actors[index].reaction.recoil.kind.contact()
-                    && let Some(model) = self
-                        .models
-                        .as_ref()
-                        .and_then(|models| models.definition(id))
+            Down { remaining } if !self.actors[i].airborne() => {
+                if !contact
+                    && let Some(model) = model
+                    && let Some(clip) = model.reactions.stagger_down
                 {
-                    let motion = model
-                        .reactions
-                        .stagger_down
-                        .map(|clip| crate::MotionBinding {
-                            model: model.resource,
-                            clip,
-                        });
-                    self.request_pose(
-                        id,
-                        motion,
-                        crate::Pose {
-                            blend: 12,
-                            restart: false,
-                            ..Default::default()
-                        },
-                    );
+                    let motion = MotionBinding {
+                        model: model.resource,
+                        clip,
+                    };
+                    let pose = Pose {
+                        blend: 12,
+                        restart: false,
+                        ..Default::default()
+                    };
+                    self.request_pose(id, Some(motion), pose);
                 }
-                self.initialize_knockdown_window(index, cues);
+                self.initialize_knockdown_window(i, cues);
                 self.apply_knockdown_impact(id, cues);
-                // Stagger can bypass Hurt. Keep its ordinary countdown but
-                // defer breakfall and get-up while the same combo continues.
+                // Stagger can bypass Hurt. Keep the countdown but defer breakfall
+                // and get-up while the same combo continues.
                 let hold = self.pending_mystic_combo(id, contacts);
                 if remaining == 0 {
-                    self.actors[index].reaction.stagger.get_up_held_by = hold;
+                    self.actors[i].reaction.stagger.get_up_held_by = hold;
                     if hold.is_none() {
                         self.enter_get_up(id);
                     }
                 } else if outgoing_finished {
-                    self.set_task(
-                        index,
-                        ActorTask::Knockdown(Recovery::Down {
+                    self.recovery(
+                        id,
+                        Down {
                             remaining: remaining - 1,
-                        }),
+                        },
                     );
                 }
                 if hold.is_none() {
                     self.begin_contact_recovery(id, false, cues);
                 }
             }
-            Recovery::Down { .. } => {}
+            Down { .. } => {}
         }
         let activity = self.activity(id);
-        let actor = &mut self.actors[index];
-        actor
-            .movement
-            .integrate_along(&mut actor.position, actor.reaction.direction);
-        actor.movement.brake(actor.position[1], activity);
+        let actor = &mut self.actors[i];
+        actor.recoil_step(activity);
         crate::movement::floor(actor);
         Ok(true)
     }
@@ -297,88 +282,67 @@ impl Battle {
         &mut self,
         id: ActorId,
         from_hurt: bool,
-        cues: &mut Vec<crate::Cue>,
+        cues: &mut Vec<Cue>,
     ) -> bool {
-        let index = id.index();
-        if !self.actors[index].reaction.contact_recovery_command
-            || if from_hurt {
-                !self.actors[index].reaction.recoil.kind.contact()
-            } else {
-                !self.actors[index].reaction.recoil.kind.breakfall_allowed()
-            }
+        let i = id.index();
+        let actor = &mut self.actors[i];
+        let reaction = &mut actor.reaction;
+        let recoil = reaction.recoil.kind;
+        let ready = if from_hurt {
+            recoil.contact()
+        } else {
+            recoil.breakfall_allowed()
+        };
+        if !reaction.contact_recovery_command
+            || !ready
+            || !self.prepared.actor_setup[i].contact_recovery
         {
             return false;
         }
-        if !self.prepared.actor_setup[index].contact_recovery {
-            return false;
-        }
-        let actor = &mut self.actors[index];
-        // Reset combo without ordinary recovery accounting.
+        // Reset the combo without ordinary recovery accounting.
         actor.guard.pressure = 0;
-        actor.reaction.combo_hits = 0;
-        actor.reaction.combo_damage = 0;
-        actor.movement.airborne_action = true;
-        actor.reaction.contact_recovery_sampled = false;
-        actor.reaction.contact_recovery_command = false;
-        actor.movement.vertical = 16.5;
-        actor.movement.forward = 5.5;
-        actor.movement.direction = actor.reaction.direction;
-        actor.reaction.recoil.kind = crate::RecoilKind::Normal;
-        actor.reaction.protection = Default::default();
-        cues.push(crate::Cue::Breakfall {
-            actor: ActorId(index as u8),
-        });
-        self.set_task(
-            index,
-            ActorTask::Mobility(crate::mobility::Mobility::Breakfall),
-        );
-        self.model_requests.push(crate::ModelRequest::Common {
-            actor: id,
-            pose: crate::CommonPose::Breakfall,
-        });
+        reaction.combo_hits = 0;
+        reaction.combo_damage = 0;
+        reaction.contact_recovery_sampled = false;
+        reaction.contact_recovery_command = false;
+        reaction.recoil.kind = RecoilKind::Normal;
+        reaction.protection = Default::default();
+        let m = &mut actor.movement;
+        m.airborne_action = true;
+        m.vertical = 16.5;
+        m.forward = 5.5;
+        m.direction = reaction.direction;
+        cues.push(Cue::Breakfall { actor: id });
+        self.set_task(i, ActorTask::Mobility(Mobility::Breakfall));
+        self.request_common(id, CommonPose::Breakfall);
         true
     }
-}
-
-impl Battle {
     /// Run after impact and before get-up, countdown, and recovery.
-    pub(crate) fn apply_knockdown_impact(&mut self, id: ActorId, cues: &mut Vec<crate::Cue>) {
-        let index = id.index();
-        let actor = &self.actors[index];
+    pub(crate) fn apply_knockdown_impact(&mut self, id: ActorId, cues: &mut Vec<Cue>) {
+        let i = id.index();
+        let actor = &mut self.actors[i];
         if actor.airborne()
             || !actor.reaction.recoil.kind.launching()
-            || self
-                .models
-                .as_ref()
-                .is_some_and(|models| !models.down_pose_ready(id))
+            || self.models.as_ref().is_some_and(|m| !m.down_pose_ready(id))
         {
             return;
         }
-        self.actors[index].reaction.recoil.kind.finish_impact();
-        let count = &mut self.ledger.achievements[index].knockdowns;
+        actor.reaction.recoil.kind.finish_impact();
+        let count = &mut self.ledger.achievements[i].knockdowns;
         *count = count.saturating_add(1);
-        let mut damage =
-            (i64::from(self.runtime[index].recovery.last_hit_damage) * 25 / 100) as i32;
-        if self.actors[index].equipment.control_ex.roll {
-            damage >>= 1;
+        let recovery = &mut self.runtime[i].recovery;
+        let mut amount = (i64::from(recovery.last_hit_damage) * 25 / 100) as i32;
+        if actor.equipment.control_ex.roll {
+            amount >>= 1;
         }
-        self.apply_knockdown_incidental(id, damage, cues);
-        cues.push(crate::Cue::KnockdownImpact { actor: id });
-    }
-
-    fn apply_knockdown_incidental(&mut self, id: ActorId, damage: i32, cues: &mut Vec<crate::Cue>) {
-        let index = id.index();
-        let actor = &mut self.actors[index];
-        if damage != 0 {
-            actor.hp = actor.hp.saturating_sub(damage.max(0)).max(1);
-            self.runtime[index].recovery.last_hit_damage = damage;
-            self.runtime[index].recovery.last_hit_recovery = damage >> 1;
-            cues.push(crate::Cue::IncidentalDamage {
-                actor: id,
-                amount: damage,
-            });
+        if amount != 0 {
+            actor.hp = actor.hp.saturating_sub(amount.max(0));
+            recovery.last_hit_damage = amount;
+            recovery.last_hit_recovery = amount >> 1;
+            cues.push(Cue::IncidentalDamage { actor: id, amount });
         }
         // Apply the recovery finish flag even when the nominal amount is zero.
         actor.hp = actor.hp.max(1);
+        cues.push(Cue::KnockdownImpact { actor: id });
     }
 }

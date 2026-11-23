@@ -26,45 +26,19 @@ impl FixtureParticle {
                 && template.periodic_effect.is_none(),
             "observed particle requires independent finite motion"
         );
-        let fade = template.fade;
-        let orbit_velocity = template.orbit_velocity;
-        let element_tint = template.element_tint;
-        Ok(Self(Particle {
-            jerk: template.jerk,
-            definition: Arc::new(ParticleDefinition {
-                member: 0,
-                model: None,
-                data: template,
-            }),
-            frame: ParticleFrame {
-                id: ParticleId(0),
-                owner: ActorId(0),
-                owner_bone: None,
-                draw_after: None,
-                resource: crate::ResourceId(0),
-                member: 0,
-                origin,
-                origin_attachment: None,
-                heading: 0.,
-                state,
-                scroll: None,
-                uv_offset: [0.; 2],
-                model: None,
-            },
-            follow: None,
-            orientation_origin: origin,
-            target: ActorId(0),
+        let definition = Arc::new(ParticleDefinition {
+            member: 0,
             model: None,
-            model_secondary: Vec::new(),
-            model_parent: None,
-            orbit_velocity,
-            element_tint,
-            age: 1,
-            fade,
-            uv_frame: 0,
-            uv_elapsed: 0,
-            floor_effect_emitted: false,
-        }))
+            data: template,
+        });
+        let appearance = crate::EffectAppearance {
+            resource: crate::ResourceId(0),
+            member: 0,
+        };
+        let request = appearance.at(ActorId(0), ActorId(0), origin, 0.);
+        let mut particle = Particle::new(ParticleId(0), definition, &request, state, None);
+        particle.age = 1;
+        Ok(Self(particle))
     }
 
     pub fn state(&self) -> &ParticleState {
@@ -73,11 +47,7 @@ impl FixtureParticle {
 
     pub fn advance(&mut self) -> Result<()> {
         ensure!(
-            self.0
-                .definition
-                .data
-                .lifetime
-                .is_some_and(|life| self.0.age < life),
+            self.0.lifetime.is_some_and(|life| self.0.age < life),
             "observed particle outlived its declaration"
         );
         ensure!(

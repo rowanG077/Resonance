@@ -3,17 +3,13 @@ const POOL_CAPACITY: usize = 512;
 const PERCENT: f32 = 100.;
 const GRAVITY: f32 = 0.98;
 
-use crate::effect::Blend;
+use crate::effect::{Blend, NEUTRAL_TINT};
+use symphonia_constants::ModelParticleProperty as Key;
 
 fn native_lifetime(value: i32) -> Option<u32> {
     (value != i32::from(i16::MAX)).then_some(value.max(0) as u32)
 }
 
-#[derive(Debug, Clone, Copy)]
-pub(crate) enum Motion {
-    Velocity,
-    Direction,
-}
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum Fade {
     Tail,
@@ -36,7 +32,7 @@ pub struct ModelParticle {
     velocity: [f32; 3],
     angular_velocity: [f32; 3],
     scale_delta: [f32; 3],
-    motion: Motion,
+    normalize_velocity: bool,
     speed: f32,
     gravity: f32,
     fade: Fade,
@@ -51,19 +47,14 @@ impl ModelParticle {
             rotation: [0.; 3],
             orientation: crate::effect::SpriteOrientation::World,
             scale: [1.; 3],
-            rgba: [
-                super::effect::NEUTRAL_TINT,
-                super::effect::NEUTRAL_TINT,
-                super::effect::NEUTRAL_TINT,
-                255,
-            ],
+            rgba: [NEUTRAL_TINT, NEUTRAL_TINT, NEUTRAL_TINT, 255],
             blend: Blend::Alpha,
             born: 0,
             remaining: None,
             velocity: [0.; 3],
             angular_velocity: [0.; 3],
             scale_delta: [0.; 3],
-            motion: Motion::Velocity,
+            normalize_velocity: false,
             speed: 0.,
             gravity: 0.,
             fade: Fade::Tail,
@@ -105,12 +96,7 @@ impl ModelParticle {
             position: std::array::from_fn(|i| a[2 + i] as f32),
             rotation: std::array::from_fn(|i| a[5 + i] as f32),
             scale: [a[8] as f32 / PERCENT; 3],
-            rgba: [
-                super::effect::NEUTRAL_TINT,
-                super::effect::NEUTRAL_TINT,
-                super::effect::NEUTRAL_TINT,
-                a[9] as u8,
-            ],
+            rgba: [NEUTRAL_TINT, NEUTRAL_TINT, NEUTRAL_TINT, a[9] as u8],
             remaining: native_lifetime(a[1]),
             alpha_delta: a[10],
             ..Self::new(resource)
@@ -150,12 +136,11 @@ impl ModelParticle {
         if let Some(ticks) = &mut self.remaining {
             *ticks -= 1;
         }
-        let factor = match self.motion {
-            Motion::Velocity => 1.,
-            Motion::Direction => {
-                let length = self.velocity.iter().map(|v| v * v).sum::<f32>().sqrt();
-                if length > 0. { self.speed / length } else { 0. }
-            }
+        let factor = if self.normalize_velocity {
+            let length = self.velocity.iter().map(|v| v * v).sum::<f32>().sqrt();
+            if length > 0. { self.speed / length } else { 0. }
+        } else {
+            1.
         };
         for axis in 0..3 {
             self.position[axis] += self.velocity[axis] * factor;
@@ -166,87 +151,58 @@ impl ModelParticle {
         self.scale.iter().all(|scale| *scale >= 0.)
     }
 }
+
+/// Validate commands before queuing them. Keep their native selector so
+/// component, unit and destination are defined together at assignment.
 #[derive(Debug, Clone)]
-pub(crate) enum Property {
-    Position(usize, f32),
-    Velocity(usize, f32),
-    Rotation(usize, f32),
-    Spin(usize, f32),
-    Scale(usize, f32),
-    Growth(usize, f32),
-    Color(usize, u8),
-    Speed(f32),
-    Motion(Motion),
-    Blend(Blend),
-    GravityAndFade(f32, Fade),
-    Lifetime(Option<u32>),
-}
+pub(crate) struct Property(Key, i32);
+
 impl Property {
     fn decode(property: i32, value: i32) -> Result<Option<Self>, String> {
+        let key = Key::try_from(property)
+            .map_err(|_| format!("unsupported model-particle property {property}"))?;
+        match key {
+            // Particle shading uses its explicit tint; this flag does not change it.
+            Key::Shading => return Ok(None),
+            Key::Blend => {
+                Blend::try_from(value)?;
+            }
+            _ => {}
+        }
+        Ok(Some(Self(key, value)))
+    }
+
+    pub(crate) fn apply(self, p: &mut ModelParticle) {
+        use Key::*;
+        let Self(key, value) = self;
+        let axis = |first: Key| (key.raw() - first.raw()) as usize;
         let scaled = value as f32 / PERCENT;
-        use symphonia_constants::ModelParticleProperty as Key;
-        let index = |first: Key| (property - i32::from(first)) as usize;
-        Ok(Some(match Key::try_from(property) {
-            Ok(Key::PositionX | Key::PositionY | Key::PositionZ) => {
-                Self::Position(index(Key::PositionX), value as f32)
+        match key {
+            PositionX | PositionY | PositionZ => p.position[axis(PositionX)] = value as f32,
+            VelocityX | VelocityY | VelocityZ => p.velocity[axis(VelocityX)] = value as f32,
+            VelocityXPercent | VelocityYPercent | VelocityZPercent => {
+                p.velocity[axis(VelocityXPercent)] = scaled
             }
-            Ok(Key::VelocityXPercent | Key::VelocityYPercent | Key::VelocityZPercent) => {
-                Self::Velocity(index(Key::VelocityXPercent), scaled)
-            }
-            Ok(Key::RotationX | Key::RotationY | Key::RotationZ) => {
-                Self::Rotation(index(Key::RotationX), scaled)
-            }
-            Ok(Key::SpinX | Key::SpinY | Key::SpinZ) => Self::Spin(index(Key::SpinX), scaled),
-            Ok(Key::ScaleX | Key::ScaleY | Key::ScaleZ) => Self::Scale(index(Key::ScaleX), scaled),
-            Ok(Key::GrowthX | Key::GrowthY | Key::GrowthZ) => {
-                Self::Growth(index(Key::GrowthX), scaled)
-            }
-            Ok(Key::Red | Key::Green | Key::Blue | Key::Alpha) => {
-                Self::Color(index(Key::Red), value as u8)
-            }
-            Ok(Key::Speed) => Self::Speed(scaled),
-            Ok(Key::Motion) => Self::Motion(if value & 1 == 0 {
-                Motion::Velocity
-            } else {
-                Motion::Direction
-            }),
-            Ok(Key::VelocityX | Key::VelocityY | Key::VelocityZ) => {
-                Self::Velocity(index(Key::VelocityX), value as f32)
-            }
-            Ok(Key::Blend) => Self::Blend(value.try_into()?),
-            Ok(Key::GravityAndFade) => Self::GravityAndFade(
-                (f32::from(value & 4 != 0) - f32::from(value & 1 != 0)) * GRAVITY,
-                if value & 8 != 0 {
+            RotationX | RotationY | RotationZ => p.rotation[axis(RotationX)] = scaled,
+            SpinX | SpinY | SpinZ => p.angular_velocity[axis(SpinX)] = scaled,
+            ScaleX | ScaleY | ScaleZ => p.scale[axis(ScaleX)] = scaled,
+            GrowthX | GrowthY | GrowthZ => p.scale_delta[axis(GrowthX)] = scaled,
+            Red | Green | Blue | Alpha => p.rgba[axis(Red)] = value as u8,
+            Speed => p.speed = scaled,
+            Motion => p.normalize_velocity = value & 1 != 0,
+            Blend => p.blend = crate::effect::Blend::ALL[(value & 3) as usize],
+            Lifetime => p.remaining = native_lifetime(value),
+            GravityAndFade => {
+                p.gravity = (f32::from(value & 4 != 0) - f32::from(value & 1 != 0)) * GRAVITY;
+                p.fade = if value & 8 != 0 {
                     Fade::Proportional
                 } else if value & 2 != 0 {
                     Fade::Linear
                 } else {
                     Fade::Tail
-                },
-            ),
-            // Particle shading uses its explicit tint; this flag does not change it.
-            Ok(Key::Shading) => return Ok(None),
-            Ok(Key::Lifetime) => Self::Lifetime(native_lifetime(value)),
-            _ => return Err(format!("unsupported model-particle property {property}")),
-        }))
-    }
-    pub(crate) fn apply(self, particle: &mut ModelParticle) {
-        match self {
-            Self::Position(axis, value) => particle.position[axis] = value,
-            Self::Velocity(axis, value) => particle.velocity[axis] = value,
-            Self::Rotation(axis, value) => particle.rotation[axis] = value,
-            Self::Spin(axis, value) => particle.angular_velocity[axis] = value,
-            Self::Scale(axis, value) => particle.scale[axis] = value,
-            Self::Growth(axis, value) => particle.scale_delta[axis] = value,
-            Self::Color(channel, value) => particle.rgba[channel] = value,
-            Self::Speed(value) => particle.speed = value,
-            Self::Motion(value) => particle.motion = value,
-            Self::Blend(value) => particle.blend = value,
-            Self::Lifetime(value) => particle.remaining = value,
-            Self::GravityAndFade(gravity, fade) => {
-                particle.gravity = gravity;
-                particle.fade = fade;
+                };
             }
+            Shading => {}
         }
     }
 }

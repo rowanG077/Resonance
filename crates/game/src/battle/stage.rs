@@ -1,6 +1,10 @@
 //! Verify a selected arena's complete dependency closure before activation.
 use anyhow::{Result, ensure};
 use resonance_content::{
+    animation::{
+        Motion, Skeleton,
+        pose::{self, Palette},
+    },
     battle_stage::{self, Stage},
     prepared::Files,
 };
@@ -27,63 +31,55 @@ pub fn prepare_named(
 
 /// Scene-owned animation uses the same indexed, affine-capable poses as actors.
 pub struct Model {
-    pub skeleton: resonance_content::animation::Skeleton,
-    motion: Option<resonance_content::animation::Motion>,
+    pub skeleton: Skeleton,
+    motion: Option<Motion>,
     rate: f32,
 }
 impl Model {
     pub fn load(files: &Files, stage: &Stage) -> Result<BTreeMap<u8, Self>> {
-        stage
-            .layers
-            .iter()
-            .enumerate()
-            .map(|(index, layer)| {
-                let slot = u8::try_from(index)?;
-                let skeleton = resonance_content::animation::Skeleton::from_glb(
-                    &files.read(&layer.model.scene.mesh)?,
-                )?;
-                ensure!(
-                    skeleton
-                        .bones
-                        .iter()
-                        .map(|b| &b.name)
-                        .eq(layer.model.scene.bone_names.iter()),
-                    "stage bone indices differ from its mesh"
-                );
-                let motion = layer
-                    .model
-                    .selected_clip()?
-                    .map(|(_, clip)| {
-                        let motion = clip.read_for_skeleton(files, &skeleton)?;
-                        motion.validate(&skeleton)?;
-                        Ok::<_, anyhow::Error>(motion)
-                    })
-                    .transpose()?;
-                Ok((
-                    slot,
-                    Self {
-                        skeleton,
-                        motion,
-                        rate: layer.animation_rate.unwrap_or(0.5),
-                    },
-                ))
-            })
-            .collect()
+        let mut models = BTreeMap::new();
+        for (index, layer) in stage.layers.iter().enumerate() {
+            let slot = u8::try_from(index)?;
+            let scene = &layer.model.scene;
+            let skeleton = Skeleton::from_glb(&files.read(&scene.mesh)?)?;
+            let bones = skeleton.bones.iter().map(|bone| &bone.name);
+            ensure!(
+                bones.eq(&scene.bone_names),
+                "stage bone indices differ from its mesh"
+            );
+            let motion = if let Some((_, clip)) = layer.model.selected_clip()? {
+                let motion = clip.read_for_skeleton(files, &skeleton)?;
+                motion.validate(&skeleton)?;
+                Some(motion)
+            } else {
+                None
+            };
+            let rate = layer.animation_rate.unwrap_or(0.5);
+            models.insert(
+                slot,
+                Self {
+                    skeleton,
+                    motion,
+                    rate,
+                },
+            );
+        }
+        Ok(models)
     }
-    pub fn pose(&self, tick: u64) -> Result<resonance_content::animation::pose::Palette> {
+    pub fn pose(&self, tick: u64) -> Result<Palette> {
         let Some(motion) = &self.motion else {
-            return resonance_content::animation::pose::Palette::bind(&self.skeleton);
+            return Palette::bind(&self.skeleton);
         };
         let time = if motion.duration_frames > 0. {
             (tick as f32 * self.rate).rem_euclid(motion.duration_frames)
         } else {
             0.
         };
-        let local = resonance_content::animation::pose::sample(&self.skeleton, motion, time)?
+        let local = pose::sample(&self.skeleton, motion, time)?
             .into_iter()
             .map(|bone| bone.value())
             .collect();
-        resonance_content::animation::pose::Palette::new(&self.skeleton, local)
+        Palette::new(&self.skeleton, local)
     }
 }
 

@@ -120,13 +120,8 @@ impl Slots {
             [489, 401, 128, 64, 64, 48, 32, 32],
         ][self.machine];
         if self.bonus_spins > 0 {
-            let boosted = if self.bonus == 0 {
-                [128, 256, 64]
-            } else {
-                [80, 128, 48]
-            };
-            odds[0] = boosted[self.machine];
-            odds[1] = boosted[self.machine];
+            let boosted = [[128, 256, 64], [80, 128, 48]];
+            odds[..2].fill(boosted[self.bonus as usize][self.machine]);
             if self.bonus == 1 && self.machine == 0 {
                 odds[2] = 64;
             }
@@ -179,16 +174,15 @@ impl Slots {
             random.next_u32() as usize % self.lines
         };
         for (column, row) in LINES[line].into_iter().enumerate() {
-            let strip = &self.strips[column];
             let matches = |&center: &usize| {
-                let symbol = |row: usize| strip[(center + row + 20) % 21];
+                let symbol = |row| self.symbol(column, center, row);
                 match prize {
                     8 if column == 0 => (0..3).all(|row| symbol(row) != GEL),
                     // For a blank or single gel, the last reel avoids matching
                     // the middle horizontally and the first diagonally.
                     7 | 8 if column == 2 => LINES.iter().all(|&[a, b, c]| {
                         let (reel, row) = if a == c { (1, b) } else { (0, a) };
-                        self.strips[reel][(self.target[reel] + row + 20) % 21] != symbol(c)
+                        self.symbol(reel, self.target[reel], row) != symbol(c)
                     }),
                     7 | 8 if column == 1 => true,
                     _ => symbol(row) == prize.min(6) as u8,
@@ -264,10 +258,14 @@ impl Slots {
         }
     }
 
+    fn symbol(&self, column: usize, center: usize, row: usize) -> u8 {
+        self.strips[column][(center + row + 20) % 21]
+    }
+
     fn score(&mut self) {
         for (i, rows) in LINES.iter().take(self.lines).enumerate() {
             let [left, middle, right] = std::array::from_fn(|column| {
-                self.strips[column][(self.target[column] + rows[column] + 20) % 21]
+                self.symbol(column, self.target[column], rows[column])
             });
             let multiplier = if left == middle && left == right {
                 PAYOUT[left as usize]
@@ -327,21 +325,11 @@ impl Slots {
             } else {
                 Cue::Error
             }),
-            (Bet, Stake(lines)) if lines <= self.max_lines(*chips) => {
-                let lines = lines as usize;
-                if self.lines == lines {
-                    return None;
-                }
-                let cue = if lines > self.lines {
-                    Cue::SlotBet
-                } else {
-                    Cue::Refund
-                };
-                self.lines = lines;
-                *chips += self.bet;
-                self.bet = lines as u32 * self.unit;
-                *chips -= self.bet;
-                Some(cue)
+            (Bet, Stake(lines)) => {
+                let limit = self.max_lines(*chips);
+                let raised = super::stake(chips, &mut self.bet, lines, limit, self.unit)?;
+                self.lines = lines as usize;
+                Some(if raised { Cue::SlotBet } else { Cue::Refund })
             }
             _ => None,
         }

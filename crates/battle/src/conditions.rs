@@ -7,14 +7,8 @@ use resonance_content::battle_conditions::MAGIC_ATTACK_UP_PERCENT;
 pub use resonance_content::battle_conditions::{Condition, ConditionSet};
 
 pub const POISON: ConditionSet = ConditionSet::of(&[PoisonMild, PoisonSevere]);
-pub const STAT_CONDITIONS: ConditionSet = ConditionSet::of(&[
-    ShortChant,
+const STAT_PENALTIES: ConditionSet = ConditionSet::of(&[
     LongChant,
-    AttackUp,
-    DefenseUp,
-    AccuracyUp,
-    MagicAttackUp,
-    MagicDefenseUp,
     AttackDown,
     DefenseDown,
     AccuracyDown,
@@ -22,6 +16,14 @@ pub const STAT_CONDITIONS: ConditionSet = ConditionSet::of(&[
     MagicDefenseDown,
     EvasionDown,
 ]);
+pub const STAT_CONDITIONS: ConditionSet = STAT_PENALTIES.union(ConditionSet::of(&[
+    ShortChant,
+    AttackUp,
+    DefenseUp,
+    AccuracyUp,
+    MagicAttackUp,
+    MagicDefenseUp,
+]));
 pub const PHYSICAL_AILMENTS: ConditionSet = ConditionSet::of(&[
     PoisonMild,
     PoisonSevere,
@@ -31,18 +33,8 @@ pub const PHYSICAL_AILMENTS: ConditionSet = ConditionSet::of(&[
     Curse,
     PhysicalAffliction,
 ]);
-pub const MAGICAL_AILMENTS: ConditionSet = ConditionSet::of(&[
-    LongChant,
-    Weak,
-    ReduceItemEffect,
-    Heavy,
-    AttackDown,
-    DefenseDown,
-    AccuracyDown,
-    MagicAttackDown,
-    MagicDefenseDown,
-    EvasionDown,
-]);
+pub const MAGICAL_AILMENTS: ConditionSet =
+    STAT_PENALTIES.union(ConditionSet::of(&[Weak, ReduceItemEffect, Heavy]));
 // Anti-Magic also clears buffs, but only magical ailments qualify an item target.
 const ANTI_MAGIC_REMOVALS: ConditionSet =
     MAGICAL_AILMENTS.union(ConditionSet::of(&[Flare, Guard, Acuity]));
@@ -164,6 +156,20 @@ pub(crate) enum AilmentRoll {
     Miss,
 }
 
+impl Actor {
+    pub(crate) fn condition_label(
+        &self,
+        actor: crate::ActorId,
+        kind: ConditionLabel,
+    ) -> crate::Cue {
+        crate::Cue::ConditionLabel {
+            actor,
+            kind,
+            position: self.condition_label_origin(),
+        }
+    }
+}
+
 impl crate::Battle {
     /// Mithos and Acid Rain use a fixed chance. Check EX guards before
     /// the roll and ordinary immunity afterward.
@@ -260,26 +266,14 @@ pub(crate) struct PreparedBuff {
     element: Option<Element>,
 }
 
-fn stat_sign(condition: Condition) -> Option<i16> {
-    match condition {
-        ShortChant | AttackUp | DefenseUp | AccuracyUp | MagicAttackUp | MagicDefenseUp => Some(1),
-        AttackDown | DefenseDown | AccuracyDown | MagicAttackDown | MagicDefenseDown
-        | EvasionDown | LongChant => Some(-1),
-        _ => None,
-    }
-}
-
-fn opposing_stat_condition(condition: Condition) -> Option<Condition> {
-    Some(match condition {
-        AttackUp => AttackDown,
-        AttackDown => AttackUp,
-        DefenseUp => DefenseDown,
-        DefenseDown => DefenseUp,
-        ShortChant => LongChant,
-        LongChant => ShortChant,
-        _ => return None,
-    })
-}
+// Cancelling pairs consume the existing effect instead of applying the opposite.
+// Accuracy keeps both lifetimes. Magic modifiers stack independently.
+const OPPOSING_STATS: [ConditionSet; 3] = [
+    ConditionSet::of(&[AttackUp, AttackDown]),
+    ConditionSet::of(&[DefenseUp, DefenseDown]),
+    ConditionSet::of(&[ShortChant, LongChant]),
+];
+const ENCHANTMENT: ConditionSet = ConditionSet::of(&[Quartz, Enchanted]);
 
 impl Conditions {
     fn initial_effect(&self, condition: Condition) -> ActiveEffect {
@@ -288,20 +282,21 @@ impl Conditions {
             Paralysis | Heavy => Some(600),
             Flare | Guard | Acuity | Quartz => Some(1200),
             PhysicalBarrier | MagicalBarrier | RecoveryDown => Some(900),
-            HolySong => Some(DEFAULT_STAT_CONDITION_DURATION),
-            condition if STAT_CONDITIONS.contains(condition) => {
+            c if c == HolySong || STAT_CONDITIONS.contains(c) => {
                 Some(DEFAULT_STAT_CONDITION_DURATION)
             }
             _ => None,
         };
+        let magnitude = match condition {
+            MagicAttackUp => i16::from(MAGIC_ATTACK_UP_PERCENT),
+            c if STAT_PENALTIES.contains(c) => -DEFAULT_STAT_PERCENT,
+            c if c == HolySong || STAT_CONDITIONS.contains(c) => DEFAULT_STAT_PERCENT,
+            _ => 0,
+        };
         ActiveEffect {
             condition,
             remaining: remaining.map(|ticks| self.duration(ticks)),
-            magnitude: match condition {
-                HolySong => DEFAULT_STAT_PERCENT,
-                MagicAttackUp => i16::from(MAGIC_ATTACK_UP_PERCENT),
-                _ => stat_sign(condition).unwrap_or(0) * DEFAULT_STAT_PERCENT,
-            },
+            magnitude,
         }
     }
     pub fn new(layers: Layers) -> Self {
@@ -323,17 +318,16 @@ impl Conditions {
     pub fn periodic_effects(&self) -> &[PeriodicEffect] {
         &self.periodic
     }
-    pub fn remaining(&self, condition: Condition) -> Option<u32> {
+    fn effect(&self, conditions: ConditionSet) -> Option<&ActiveEffect> {
         self.effects
             .iter()
-            .find(|effect| effect.condition == condition)
-            .and_then(|effect| effect.remaining)
+            .find(|e| conditions.contains(e.condition))
+    }
+    pub fn remaining(&self, condition: Condition) -> Option<u32> {
+        self.effect(condition.into())?.remaining
     }
     pub fn magnitude(&self, condition: Condition) -> i16 {
-        self.effects
-            .iter()
-            .find(|effect| effect.condition == condition)
-            .map_or(0, |effect| effect.magnitude)
+        self.effect(condition.into()).map_or(0, |e| e.magnitude)
     }
     pub fn base(&self) -> ConditionSet {
         self.effects.iter().map(|effect| effect.condition).collect()
@@ -347,11 +341,13 @@ impl Conditions {
             .effect
             .is_some_and(|effect| !self.effective().contains(effect.condition))
     }
-    pub fn effective(&self) -> ConditionSet {
-        self.base()
-            .union(self.profile_intrinsic)
+    fn permanent(&self) -> ConditionSet {
+        self.profile_intrinsic
             .union(self.intrinsic)
             .union(self.equipment_overlay)
+    }
+    pub fn effective(&self) -> ConditionSet {
+        self.base().union(self.permanent())
     }
     pub fn immunity(&self) -> ConditionSet {
         self.profile_immunity.union(self.immunity)
@@ -399,7 +395,6 @@ impl Conditions {
         for condition in layers.base.without(self.base()).iter() {
             self.set_effect(self.initial_effect(condition));
         }
-        self.effects.sort_by_key(|effect| effect.condition);
         self.intrinsic = layers.intrinsic;
         self.equipment_overlay = layers.equipment_overlay;
         self.immunity = layers.immunity;
@@ -409,47 +404,38 @@ impl Conditions {
         self.reload(layers);
     }
 
-    fn set_effect(&mut self, mut effect: ActiveEffect) {
-        if let Some(current) = self
-            .effects
-            .iter_mut()
-            .find(|current| current.condition == effect.condition)
-        {
-            // A timed refresh cannot end a blessing or persistent ailment.
-            if current.remaining.is_none() {
-                effect.remaining = None;
-            }
-            *current = effect;
-        } else {
-            self.effects.push(effect);
-            self.effects.sort_by_key(|effect| effect.condition);
-        }
-        // Accuracy's two flags have independent lifetimes but one signed amount.
-        if ACCURACY_CONDITIONS.contains(effect.condition) {
-            for current in &mut self.effects {
-                if ACCURACY_CONDITIONS.contains(current.condition) {
-                    current.magnitude = effect.magnitude;
-                }
-            }
-        }
-        self.sync_periodic();
-    }
-    fn remove(&mut self, removed_conditions: ConditionSet) -> bool {
-        let removed = self.base().intersection(removed_conditions);
-        self.effects
-            .retain(|effect| !removed_conditions.contains(effect.condition));
-        if removed.intersects(ACCURACY_CONDITIONS) {
+    // Accuracy's two flags have independent lifetimes but one signed amount.
+    fn share_accuracy(&mut self, changed: ConditionSet, value: i16) {
+        if changed.intersects(ACCURACY_CONDITIONS) {
             for effect in &mut self.effects {
                 if ACCURACY_CONDITIONS.contains(effect.condition) {
-                    effect.magnitude = 0;
+                    effect.magnitude = value;
                 }
             }
         }
+    }
+
+    fn set_effect(&mut self, mut effect: ActiveEffect) {
+        match self
+            .effects
+            .binary_search_by_key(&effect.condition, |e| e.condition)
+        {
+            Ok(index) => {
+                // A timed refresh cannot end a blessing or persistent ailment.
+                effect.remaining = self.effects[index].remaining.and(effect.remaining);
+                self.effects[index] = effect;
+            }
+            Err(index) => self.effects.insert(index, effect),
+        }
+        self.share_accuracy(effect.condition.into(), effect.magnitude);
         self.sync_periodic();
-        removed.intersects(ConditionSet::of(&[Quartz, Enchanted]))
-            && !self
-                .effective()
-                .intersects(ConditionSet::of(&[Quartz, Enchanted]))
+    }
+    fn remove(&mut self, conditions: ConditionSet) -> bool {
+        let removed = self.base().intersection(conditions);
+        self.effects.retain(|e| !removed.contains(e.condition));
+        self.share_accuracy(removed, 0);
+        self.sync_periodic();
+        removed.intersects(ENCHANTMENT) && !self.effective().intersects(ENCHANTMENT)
     }
     pub(crate) fn clear_stat_changes(&mut self) {
         self.remove(STAT_CONDITIONS);
@@ -462,13 +448,13 @@ impl Conditions {
             self.remove(Sleep.into());
         }
     }
-    pub(crate) fn clear_base(&mut self) -> bool {
+    pub(crate) fn clear_base(&mut self, keep_petrified: bool) -> bool {
         self.persistent_poison = ConditionSet::EMPTY;
-        self.remove(self.base())
-    }
-    pub(crate) fn retain_petrified(&mut self) -> bool {
-        self.persistent_poison = ConditionSet::EMPTY;
-        self.remove(self.base().without(Petrified.into()))
+        let mut removed = self.base();
+        if keep_petrified {
+            removed = removed.without(Petrified.into());
+        }
+        self.remove(removed)
     }
     pub(crate) fn consume_revive(&mut self) {
         self.remove(Revive.into());
@@ -571,48 +557,50 @@ impl Conditions {
         duration: Option<u32>,
         strength_boost: bool,
     ) -> bool {
-        let Some(sign) = stat_sign(condition) else {
-            return false;
-        };
-        if self.rejects(condition) {
+        if !STAT_CONDITIONS.contains(condition) || self.rejects(condition) {
             return false;
         }
-        if let Some(opposite) = opposing_stat_condition(condition)
-            && self.effective().contains(opposite)
+        if let Some(pair) = OPPOSING_STATS
+            .into_iter()
+            .find(|pair| pair.contains(condition))
         {
-            self.remove(opposite.into());
-            return false;
+            let opposite = pair.without(condition.into());
+            if self.effective().intersects(opposite) {
+                self.remove(opposite);
+                return false;
+            }
         }
+        let sign = if STAT_PENALTIES.contains(condition) {
+            -1
+        } else {
+            1
+        };
         let strength = i32::from(value).abs();
-        let requested = (strength.min(i32::from(i16::MAX)) as i16) * sign;
-        let strength = if strength_boost {
+        let limit = i32::from(i16::MAX);
+        let boosted = if strength_boost {
             strength * 120 / 100
         } else {
             strength
         };
-        let magnitude = (strength.min(i32::from(i16::MAX)) as i16) * sign;
-        let accuracy = ACCURACY_CONDITIONS.contains(condition);
-        let retained = if accuracy {
-            self.effects
-                .iter()
-                .find(|effect| ACCURACY_CONDITIONS.contains(effect.condition))
-                .map_or(0, |effect| effect.magnitude)
-        } else {
-            self.magnitude(condition)
-        };
-        let keep_retained = if accuracy {
-            if sign > 0 {
-                retained >= requested
-            } else {
-                retained <= requested
+        let mut magnitude = sign * boosted.min(limit);
+        if ACCURACY_CONDITIONS.contains(condition) {
+            // Compare the signed, unboosted request against the shared amount.
+            let previous = self
+                .effect(ACCURACY_CONDITIONS)
+                .map_or(0, |e| i32::from(e.magnitude));
+            if previous * sign >= strength.min(limit) {
+                magnitude = previous;
             }
         } else {
-            retained.unsigned_abs() > magnitude.unsigned_abs()
-        };
+            let previous = i32::from(self.magnitude(condition));
+            if previous.abs() > magnitude.abs() {
+                magnitude = previous;
+            }
+        }
         self.set_effect(ActiveEffect {
             condition,
             remaining: duration.map(|ticks| self.duration(ticks)),
-            magnitude: if keep_retained { retained } else { magnitude },
+            magnitude: magnitude as i16,
         });
         true
     }
@@ -631,51 +619,35 @@ impl Conditions {
         }
     }
 
-    fn stat_with_conditions(
-        &self,
-        base: i32,
-        positive: Option<Condition>,
-        negative: Condition,
-    ) -> i32 {
-        let percent = i32::from(positive.map_or(0, |condition| self.magnitude(condition)))
-            + i32::from(self.magnitude(negative));
-        let value = (i64::from(base) + i64::from(base) * i64::from(percent) / 100).max(0);
-        let value = if matches!(positive, Some(AttackUp | DefenseUp))
-            && self.effective().contains(HolySong)
-        {
+    fn adjusted_stat(&self, base: i32, percent: i32, physical: bool) -> i32 {
+        let base = i64::from(base);
+        let mut value = (base + base * i64::from(percent) / 100).max(0);
+        if physical && self.effective().contains(HolySong) {
             // Equipment and intrinsic status bits have no timed effect carrying a magnitude.
-            let percent = self
-                .effects
-                .iter()
-                .find(|e| e.condition == HolySong)
+            let bonus = self
+                .effect(HolySong.into())
                 .map_or(DEFAULT_STAT_PERCENT, |effect| effect.magnitude);
-            value + value * i64::from(percent) / 100
-        } else {
-            value
-        };
+            value += value * i64::from(bonus) / 100;
+        }
         value.min(i64::from(i32::MAX)) as i32
     }
+    fn physical_stat(&self, base: i32, up: Condition, down: Condition) -> i32 {
+        let percent = i32::from(self.magnitude(up)) + i32::from(self.magnitude(down));
+        self.adjusted_stat(base, percent, true)
+    }
     pub(crate) fn attack_with_conditions(&self, base: i32) -> i32 {
-        self.stat_with_conditions(base, Some(AttackUp), AttackDown)
+        self.physical_stat(base, AttackUp, AttackDown)
     }
     pub(crate) fn defense_with_conditions(&self, base: i32) -> i32 {
-        let base = if self.effective().contains(DefenseHalved) {
-            base >> 1
-        } else {
-            base
-        };
-        self.stat_with_conditions(base, Some(DefenseUp), DefenseDown)
+        let halved = self.effective().contains(DefenseHalved);
+        self.physical_stat(base >> i32::from(halved), DefenseUp, DefenseDown)
     }
     pub(crate) fn accuracy_with_conditions(&self, base: i32) -> i32 {
-        let condition = if self.base().contains(AccuracyUp) {
-            AccuracyUp
-        } else {
-            AccuracyDown
-        };
-        self.stat_with_conditions(base, None, condition)
+        let change = self.effect(ACCURACY_CONDITIONS).map_or(0, |e| e.magnitude);
+        self.adjusted_stat(base, i32::from(change), false)
     }
     pub(crate) fn evasion_with_conditions(&self, base: i32) -> i32 {
-        self.stat_with_conditions(base, None, EvasionDown)
+        self.adjusted_stat(base, i32::from(self.magnitude(EvasionDown)), false)
     }
     pub(crate) fn prepare_buff(&self, buff: Buff, prolong: bool) -> PreparedBuff {
         let (condition, duration, element) = match buff {
@@ -732,32 +704,28 @@ impl Conditions {
 
     fn sync_periodic(&mut self) {
         let ticking = self.effective().union(self.persistent_poison);
-        self.periodic
-            .retain(|effect| ticking.contains(effect.condition));
-        for (condition, period) in [
-            (PoisonMild, POISON_INTERVAL),
-            (PoisonSevere, POISON_INTERVAL),
-            (RegenerateHp, REGENERATION_INTERVAL),
-            (RegenerateTp, REGENERATION_INTERVAL),
-        ] {
+        self.periodic.retain(|e| ticking.contains(e.condition));
+        for condition in [PoisonMild, PoisonSevere, RegenerateHp, RegenerateTp] {
             if ticking.contains(condition)
-                && !self
+                && let Err(i) = self
                     .periodic
-                    .iter()
-                    .any(|effect| effect.condition == condition)
+                    .binary_search_by_key(&condition, |e| e.condition)
             {
-                self.periodic.push(PeriodicEffect {
-                    condition,
-                    remaining: if POISON.contains(condition) {
-                        0
-                    } else {
-                        period
+                let (remaining, period) = if POISON.contains(condition) {
+                    (0, POISON_INTERVAL)
+                } else {
+                    (REGENERATION_INTERVAL, REGENERATION_INTERVAL)
+                };
+                self.periodic.insert(
+                    i,
+                    PeriodicEffect {
+                        condition,
+                        remaining,
+                        period,
                     },
-                    period,
-                });
+                );
             }
         }
-        self.periodic.sort_by_key(|effect| effect.condition);
     }
     fn advance(&mut self, enchantment: &mut Option<Element>) -> ConditionTick {
         let mut expired = ConditionSet::EMPTY;
@@ -773,38 +741,28 @@ impl Conditions {
         if expired.contains(Quartz) {
             expired = expired.union(Enchanted.into());
         }
-        if self.remove(expired) {
+        if !expired.is_empty() && self.remove(expired) {
             *enchantment = None;
         }
         let active = self.effective();
-        let persistent = self
-            .intrinsic
-            .union(self.profile_intrinsic)
-            .union(self.equipment_overlay)
-            .union(self.persistent_poison);
+        let persistent = self.permanent().union(self.persistent_poison);
         let mut tick = ConditionTick::default();
         for effect in &mut self.periodic {
-            if POISON.contains(effect.condition) {
-                // Starting and rearming a poison cycle each take one actor visit.
-                if effect.remaining == 0 {
-                    effect.remaining = if persistent.contains(effect.condition) {
-                        PERSISTENT_POISON_CYCLE
-                    } else {
-                        POISON_CYCLE
-                    };
-                    continue;
-                }
-                effect.remaining -= 1;
-                if !effect.remaining.is_multiple_of(effect.period)
-                    || !active.contains(effect.condition)
-                {
-                    continue;
-                }
-            } else {
-                effect.remaining -= 1;
-                if effect.remaining != 0 {
-                    continue;
-                }
+            // Starting and rearming a poison cycle each take one actor visit.
+            if effect.remaining == 0 {
+                effect.remaining = if persistent.contains(effect.condition) {
+                    PERSISTENT_POISON_CYCLE
+                } else {
+                    POISON_CYCLE
+                };
+                continue;
+            }
+            effect.remaining -= 1;
+            if !effect.remaining.is_multiple_of(effect.period) || !active.contains(effect.condition)
+            {
+                continue;
+            }
+            if !POISON.contains(effect.condition) {
                 effect.remaining = effect.period;
             }
             match effect.condition {

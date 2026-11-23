@@ -9,6 +9,7 @@ pub use common::{
     Body as CommonBody, Common, Equipment as CommonEquipment, ModelKind as CommonModelKind,
 };
 pub(crate) mod event_assets;
+pub(in crate::battle) use assets::PartyInput;
 pub use assets::{Assets, Capture, EncounterScene};
 mod placement;
 mod preparation;

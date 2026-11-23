@@ -5,7 +5,7 @@ impl Menu {
     pub fn learned_chapters(
         &self,
     ) -> impl Iterator<Item = (&ManualChapter, impl Iterator<Item = &ManualTopic>)> {
-        let flags = self.checkpoint.as_ref().map(|c| &c.progress().event_flags);
+        let flags = self.progress().map(|p| &p.event_flags);
         self.optional
             .manual_data
             .iter()

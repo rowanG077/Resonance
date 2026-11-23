@@ -84,11 +84,11 @@ impl Frame {
             .map(|slot| (slot.name.as_str(), slot.initial))
     }
     pub fn value(&self, key: &str) -> Option<i32> {
-        self.ui.value(key).or_else(|| {
+        let initial = || {
             self.defaults()
-                .find(|(name, _)| *name == key)
-                .map(|(_, v)| v)
-        })
+                .find_map(|(name, v)| (name == key).then_some(v))
+        };
+        self.ui.value(key).or_else(initial)
     }
     pub fn snapshot(&self) -> std::collections::BTreeMap<&str, i32> {
         self.defaults().chain(self.ui.snapshot()).collect()
@@ -109,19 +109,20 @@ impl Frame {
     /// panel or in the controller's inline commands.
     pub fn viewport(&self) -> Option<SceneSelection<'_>> {
         let panel = self.panel.as_deref().filter(|_| self.themed());
-        for (panel, list) in [
+        for (in_panel, commands) in [
             (true, panel.unwrap_or_default()),
             (false, &self.commands[..]),
         ] {
-            for (command, draw) in list.iter().enumerate() {
+            for (command, draw) in commands.iter().enumerate() {
                 if let Draw::Scene(scene) = draw
                     && !scene.members.is_empty()
                 {
+                    let offset = if in_panel { self.panel_offset } else { [0.; 2] };
                     return Some(SceneSelection {
                         scene,
-                        panel,
-                        offset: if panel { self.panel_offset } else { [0.; 2] },
                         command,
+                        panel: in_panel,
+                        offset,
                     });
                 }
             }

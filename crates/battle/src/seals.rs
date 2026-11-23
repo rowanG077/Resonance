@@ -48,17 +48,12 @@ impl Battle {
         {
             return Ok(());
         }
-        let position = actor.condition_label_origin();
         cues.push(Cue::DeferredFlash {
             actor: target,
             color,
             fade_first: false,
         });
-        cues.push(Cue::ConditionLabel {
-            actor: target,
-            position,
-            kind: crate::conditions::ConditionLabel::RecoverDown,
-        });
+        cues.push(actor.condition_label(target, crate::conditions::ConditionLabel::RecoverDown));
         Ok(())
     }
 
@@ -146,7 +141,6 @@ impl Battle {
             .conditions
             .apply_stat_condition(seal.condition, seal.percent, duration, false);
         let origin = recipient.effect_origin();
-        let label_position = recipient.condition_label_origin();
         let effect = crate::EffectRequest {
             owner,
             target,
@@ -171,11 +165,7 @@ impl Battle {
                 color: seal.tint,
             });
         }
-        cues.push(Cue::ConditionLabel {
-            actor: target,
-            kind: crate::conditions::ConditionLabel::StatusDown,
-            position: label_position,
-        });
+        cues.push(recipient.condition_label(target, crate::conditions::ConditionLabel::StatusDown));
         Ok(true)
     }
 }

@@ -1,17 +1,10 @@
 //! Scene-owned portrait actors, with names local to their declared resource.
 use super::*;
-use resonance_content::skit::{SkitCatalog, document::portraits::Document};
+use resonance_content::skit::document::portraits::Document;
 
 const ACTOR: Type = Type::Handle("game::portraits::Actor");
 
-impl<'a> NativeHost<'a> {
-    fn portrait_catalogue(&self) -> Result<&'a SkitCatalog, String> {
-        self.resources
-            .skits
-            .as_deref()
-            .ok_or_else(|| "skit catalogue missing".into())
-    }
-
+impl NativeHost<'_> {
     fn portrait(&mut self, handle: i32) -> Result<&mut crate::skit::Portrait, String> {
         self.world
             .skit
@@ -36,7 +29,7 @@ field_api! {
     #[values]
     portraits::create(Type::Asset("game::portraits::Portrait"), Type::F32, Type::F32) -> ACTOR => |host, args, _| {
         let key = host.key::<Document>(&args[0])?;
-        let catalogue = host.portrait_catalogue()?;
+        let catalogue = host.resources.skit_catalogue()?;
         let resource = catalogue.portrait_handle(&key).map_err(|e| e.to_string())?;
         let asset = catalogue
             .portraits
@@ -78,23 +71,23 @@ field_api! {
             .unwrap()
             .portraits
             .retain(|_, p| p.authored_handle != Some(args[0]));
-        Ok(NativeResult::Continue(None))
+        DONE
     };
     #[scalar]
     portraits::talking(ACTOR, Bool) => |host, args, _| {
         host.portrait(args[0])?.set_talking(args[1] != 0);
-        Ok(NativeResult::Continue(None))
+        DONE
     };
     #[scalar]
     portraits::track(ACTOR, Type::String) => |host, args, _| {
         let name = host.script_string(args[1])?;
-        let catalogue = host.portrait_catalogue()?;
+        let catalogue = host.resources.skit_catalogue()?;
         let portrait = host.portrait(args[0])?;
         let (asset, _) = portrait.source(catalogue).map_err(|e| e.to_string())?;
         portrait
             .play_track(asset, name)
             .map_err(|e| e.to_string())?;
-        Ok(NativeResult::Continue(None))
+        DONE
     };
     #[scalar]
     portraits::layer(ACTOR, Type::String, I32, I32) => |host, args, _| {
@@ -105,13 +98,13 @@ field_api! {
             i16::try_from(args[3])
                 .map_err(|_| "portrait layer Y exceeds signed coordinates")?,
         ];
-        let catalogue = host.portrait_catalogue()?;
+        let catalogue = host.resources.skit_catalogue()?;
         let portrait = host.portrait(args[0])?;
         let (asset, recipe) = portrait.source(catalogue).map_err(|e| e.to_string())?;
         portrait
             .copy_layer(asset, recipe, name, position)
             .map_err(|e| e.to_string())?;
-        Ok(NativeResult::Continue(None))
+        DONE
     };
     #[scalar]
     portraits::position(ACTOR, Type::F32, Type::F32) => |host, args, _| {
@@ -119,6 +112,6 @@ field_api! {
         let portrait = host.portrait(args[0])?;
         portrait.position[..2].copy_from_slice(&position);
         portrait.drawn_position = position;
-        Ok(NativeResult::Continue(None))
+        DONE
     };
 }
