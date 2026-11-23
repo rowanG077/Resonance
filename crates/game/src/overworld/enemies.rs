@@ -550,7 +550,11 @@ mod tests {
         let mut locations = Locations::new(Arc::new(data), crate::overworld::scripts::fixture())?;
         let mut seed = 7;
         for marker in [Marker::FieldPoint, Marker::Unmodeled] {
-            locations.appearances.get_mut(&1).unwrap().marker = marker;
+            locations
+                .appearances
+                .get_mut(&crate::overworld::landmarks::tests::location(1))
+                .unwrap()
+                .marker = marker;
             let player = context(&ground, &locations, &parameters).position;
             let start = player.translated([150., 0., 0.])?;
             let mut symbols = Symbols {
@@ -561,7 +565,11 @@ mod tests {
             symbols.step(context(&ground, &locations, &parameters), &mut seed)?;
             assert_eq!(symbols.get(0).unwrap().position, start);
 
-            locations.appearances.get_mut(&1).unwrap().marker = Marker::None;
+            locations
+                .appearances
+                .get_mut(&crate::overworld::landmarks::tests::location(1))
+                .unwrap()
+                .marker = Marker::None;
             assert!(symbols.clear_position(player, &context(&ground, &locations, &parameters)));
             symbols.step(context(&ground, &locations, &parameters), &mut seed)?;
             assert!(symbols.get(0).unwrap().position.distance_to(player) < 150.);

@@ -1,4 +1,5 @@
 //! Overworld simulation. Rendering and original executable layouts stay outside gameplay.
+use symphonia_constants::StoryFlagBase;
 pub mod camera;
 pub mod cinematic;
 pub mod collision;
@@ -11,35 +12,37 @@ pub mod scripts;
 mod session;
 pub use package::Prepared;
 pub use portal::Portal;
-pub use session::{Assets, Checkpoint, Input, Prompt, Session, SpecialEncounter};
+pub use session::{Assets, Checkpoint, Input, Prompt, Session};
 pub mod travel;
 use anyhow::Result;
-use resonance_content::overworld::{EncounterTables, Terrain, TerrainSurface};
+use resonance_content::overworld::{
+    EncounterTables, Terrain, TerrainSurface,
+    encounters::{Dock, Endpoint},
+};
 pub use resonance_content::overworld::{Position, TileCoordinate, World};
 
 /// The battle owner resolves this group through its weighted formation table.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Encounter {
-    pub group: u16,
-    pub arena: u8,
+    pub group: resonance_content::battle_rules::PoolKey,
+    pub arena: resonance_content::battle_stage::document::Key,
     pub terrain: Terrain,
     pub area: u8,
 }
 
 pub struct Rules(EncounterTables);
 impl Rules {
-    pub fn new(tables: EncounterTables) -> Result<Self> {
-        tables.validate()?;
-        Ok(Self(tables))
+    pub fn new(tables: impl TryInto<EncounterTables, Error: Into<anyhow::Error>>) -> Result<Self> {
+        tables.try_into().map(Self).map_err(Into::into)
     }
 
     pub fn area(&self, world: World, position: Position) -> u8 {
         let [column, row] = position.area_cell();
-        self.0.area_grids[world.index()][row][column]
+        self.0.definition().continent(world).grid[row][column]
     }
 
     pub fn terrain(&self, world: World, surface: Option<TerrainSurface>) -> Option<Terrain> {
-        *self.0.surface_terrain[world.index()].get(surface?.index())?
+        self.0.terrain(world, surface?)
     }
 
     /// Guidepost flags unlock Noishe independently for each travel region.
@@ -49,8 +52,11 @@ impl Rules {
         position: Position,
         event_flags: &std::collections::BTreeSet<u16>,
     ) -> bool {
-        let region = u16::from(self.area(world, position)) + world.index() as u16 * 11;
-        event_flags.contains(&(900 + region))
+        let base = match world {
+            World::Sylvarant => StoryFlagBase::LongRangeSylvarantBank,
+            World::TetheAlla => StoryFlagBase::LongRangeTetheallaBank,
+        };
+        event_flags.contains(&(base.raw() + u16::from(self.area(world, position))))
     }
 
     /// Rheaird landing requires a ground surface with a mapped terrain. The
@@ -69,27 +75,34 @@ impl Rules {
         if surface != Some(TerrainSurface::Pier) {
             return None;
         }
-        let index = self.last_dock(position, 0, 2000).unwrap_or(0);
-        self.endpoint(index, 1)
+        let dock = self
+            .last_dock(position, 2000, |dock| &dock.land)
+            .or_else(|| self.0.definition().docks.first())?;
+        Self::endpoint(&dock.sea)
     }
 
     /// Sailing cannot disembark along an arbitrary coast: only an authored sea
     /// endpoint within the strict 200-unit box offers the paired land position.
     pub fn disembark_destination(&self, position: Position) -> Option<Position> {
-        self.endpoint(self.last_dock(position, 1, 200)?, 0)
+        Self::endpoint(&self.last_dock(position, 200, |dock| &dock.sea)?.land)
     }
 
-    fn last_dock(&self, position: Position, side: usize, radius: i32) -> Option<usize> {
+    fn last_dock(
+        &self,
+        position: Position,
+        radius: i32,
+        endpoint: impl Fn(&Dock) -> &Endpoint,
+    ) -> Option<&Dock> {
         let [x, z, _] = position.map();
-        self.0.travel_points.iter().rposition(|pair| {
-            (pair[side].map_x - x as i32).abs() < radius
-                && (pair[side].map_z - z as i32).abs() < radius
+        self.0.definition().docks.iter().rfind(|dock| {
+            let [dx, dz] = endpoint(dock).position;
+            (dx - x as i32).abs() < radius && (dz - z as i32).abs() < radius
         })
     }
 
-    fn endpoint(&self, pair: usize, side: usize) -> Option<Position> {
-        let point = &self.0.travel_points.get(pair)?[side];
-        Position::from_map([point.map_x as f32, point.map_z as f32, point.height]).ok()
+    fn endpoint(point: &Endpoint) -> Option<Position> {
+        let [x, z] = point.position;
+        Position::from_map([x as f32, z as f32, point.height]).ok()
     }
 
     /// The player's named collision surface selects battle terrain. The enemy symbol
@@ -107,17 +120,13 @@ impl Rules {
         }
         let terrain = self.terrain(world, surface)?;
         let area = self.area(world, position);
-        let table = if world == World::TetheAlla && story >= self.0.later_story {
-            2
-        } else {
-            world.index()
-        };
+        let definition = self.0.definition();
+        let later = world == World::TetheAlla && story >= definition.later_story;
+        let groups = self.0.groups(world, later, area, terrain)?;
         Some(Encounter {
-            group: self.0.worlds[table].areas[usize::from(area)]
-                .as_ref()?
-                .encounter_groups[terrain.index()][usize::from(symbol_variant)],
+            group: groups.pair()[usize::from(symbol_variant)].clone(),
             // The later encounter set does not replace the world's arena table.
-            arena: self.0.worlds[world.index()].arena_by_terrain[terrain.index()],
+            arena: definition.continent(world).arenas[&terrain].clone(),
             terrain,
             area,
         })
@@ -126,61 +135,77 @@ impl Rules {
 
 #[cfg(test)]
 mod tests {
+    use super::landmarks::tests::{arena, pool};
     use super::*;
-    use resonance_content::overworld::{EncounterArea, EncounterWorld, TravelEndpoint, WorldKind};
+    use resonance_content::overworld::encounters::{
+        Continent, Definition, Groups, Region, RegionGroups,
+    };
 
-    pub(super) fn tables() -> EncounterTables {
-        let mut tables = EncounterTables {
-            worlds: [
-                WorldKind::Sylvarant,
-                WorldKind::TetheAlla,
-                WorldKind::TetheAllaLate,
-            ]
-            .into_iter()
-            .enumerate()
-            .map(|(index, kind)| EncounterWorld {
-                kind,
-                area_names: (0..21)
-                    .map(|id| (id < 12).then(|| format!("region-{id}")))
+    pub(super) fn tables() -> Definition {
+        let continent = |world: u16| {
+            let regions = (0..12)
+                .map(|id| {
+                    let groups = |period: u16| {
+                        let group = 1000 + period * 100 + u16::from(id) * 2;
+                        RegionGroups::Inline(
+                            Terrain::ALL
+                                .into_iter()
+                                .map(|terrain| {
+                                    (terrain, Groups::Symbols([pool(group), pool(group + 1)]))
+                                })
+                                .collect::<std::collections::BTreeMap<_, _>>()
+                                .into(),
+                        )
+                    };
+                    (
+                        format!("region-{id}"),
+                        Region {
+                            id,
+                            groups: groups(world),
+                            later: (world == 1).then(|| groups(2)),
+                        },
+                    )
+                })
+                .collect();
+            Continent {
+                regions,
+                arenas: Terrain::ALL
+                    .into_iter()
+                    .map(|terrain| (terrain, arena(world)))
                     .collect(),
-                areas: (0..21)
-                    .map(|area| {
-                        (area < 12).then_some(EncounterArea {
-                            encounter_groups: [[
-                                1000 + index as u16 * 100 + area * 2,
-                                1001 + index as u16 * 100 + area * 2,
-                            ]; 10],
-                        })
-                    })
-                    .collect(),
-                arena_by_terrain: [index as u8; 10],
-            })
-            .collect(),
-            surface_terrain: vec![
-                [Some(Terrain::Grassland); resonance_content::overworld::SURFACES];
-                2
-            ],
-            area_grids: vec![vec![[0; 24]; 18]; 2],
-            travel_points: vec![
-                [
-                    TravelEndpoint {
-                        map_x: 0,
-                        map_z: 0,
-                        height: 0.,
+                grid: vec![[0; 24]; 18],
+                surface_terrain: Default::default(),
+            }
+        };
+        let mut definition = Definition {
+            default_group: Groups::Both(pool(1000)),
+            surface_terrain: TerrainSurface::ALL
+                .into_iter()
+                .map(|surface| (surface, Some(Terrain::Grassland)))
+                .collect(),
+            sylvarant: continent(0),
+            tethe_alla: continent(1),
+            docks: vec![
+                Dock {
+                    land: Endpoint {
+                        position: [0, 0],
+                        height: 0.
                     },
-                    TravelEndpoint {
-                        map_x: 200,
-                        map_z: 0,
-                        height: 0.,
+                    sea: Endpoint {
+                        position: [200, 0],
+                        height: 0.
                     }
-                ];
+                };
                 8
             ],
             later_story: 10_405_000,
         };
-        tables.surface_terrain[0][TerrainSurface::Water.index()] = None;
-        tables.area_grids[0][1][1] = 3;
-        tables
+        definition
+            .sylvarant
+            .surface_terrain
+            .insert(TerrainSurface::Water, None);
+        definition.sylvarant.grid[1][1] = 3;
+        definition
     }
 
     #[test]
@@ -199,7 +224,7 @@ mod tests {
                 )
                 .unwrap()
                 .group,
-            1000
+            pool(1000)
         );
         assert_eq!(
             encounters
@@ -212,7 +237,7 @@ mod tests {
                 )
                 .unwrap()
                 .group,
-            1007
+            pool(1007)
         );
         assert!(
             encounters
@@ -257,7 +282,7 @@ mod tests {
                 )
                 .unwrap()
                 .group,
-            1100
+            pool(1100)
         );
         let late = encounters
             .lookup(
@@ -268,7 +293,7 @@ mod tests {
                 10_405_000,
             )
             .unwrap();
-        assert_eq!((late.group, late.arena), (1201, 1));
+        assert_eq!((late.group, late.arena), (pool(1201), arena(1)));
         assert_eq!(
             encounters
                 .lookup(
@@ -280,7 +305,7 @@ mod tests {
                 )
                 .unwrap()
                 .group,
-            1006
+            pool(1006)
         );
         Ok(())
     }
@@ -288,10 +313,10 @@ mod tests {
     #[test]
     fn mount_permissions_and_docks_follow_region_and_surface_rules() -> Result<()> {
         let mut data = tables();
-        for (index, pair) in data.travel_points.iter_mut().enumerate() {
-            pair[0].map_x = 1000 + index as i32 * 5000;
-            pair[0].height = 75.;
-            pair[1].map_x = pair[0].map_x + 300;
+        for (index, pair) in data.docks.iter_mut().enumerate() {
+            pair.land.position[0] = 1000 + index as i32 * 5000;
+            pair.land.height = 75.;
+            pair.sea.position[0] = pair.land.position[0] + 300;
         }
         let rules = Rules::new(data)?;
         let pier = Position::from_map([1000., 0., 75.])?;
@@ -327,7 +352,7 @@ mod tests {
     #[test]
     fn overlapping_docks_choose_the_last_pair_and_piers_keep_the_native_fallback() -> Result<()> {
         let mut data = tables();
-        data.travel_points[7][1].map_x = 250;
+        data.docks[7].sea.position[0] = 250;
         let rules = Rules::new(data)?;
         assert_eq!(
             rules
@@ -357,13 +382,13 @@ mod tests {
     #[test]
     fn preparation_rejects_incomplete_and_dangling_encounter_data() {
         let mut invalid = tables();
-        invalid.area_grids[0][0][0] = 20;
+        invalid.sylvarant.grid[0][0] = 20;
         assert!(Rules::new(invalid).is_err());
         let mut invalid = tables();
-        invalid.area_grids[1].pop();
+        invalid.tethe_alla.grid.pop();
         assert!(Rules::new(invalid).is_err());
         let mut invalid = tables();
-        invalid.worlds.swap(1, 2);
+        std::mem::swap(&mut invalid.sylvarant, &mut invalid.tethe_alla);
         assert!(Rules::new(invalid).is_err());
     }
 }
