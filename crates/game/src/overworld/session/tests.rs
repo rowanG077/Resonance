@@ -1,6 +1,9 @@
 use super::*;
+use crate::menu_fixture;
 use crate::overworld::{
-    landmarks::tests::definitions,
+    landmarks::tests::{
+        arena, character, definitions, formation, item, library, library_with, location, pool,
+    },
     travel::tests::{parameters, state, terrain, terrain_at_height},
 };
 use resonance_content::overworld::TerrainSurface;
@@ -10,15 +13,11 @@ use resonance_content::{
 };
 use resonance_events::input::Button;
 use resonance_events::party::Party;
-
-#[path = "../../../tests/common/menu_fixture.rs"]
-mod menu_fixture;
+use symphonia_constants::{ItemId, StoryFlag};
 
 #[test]
 fn item_statistics_survives_world_menu_reopening_and_host_transfer() -> Result<()> {
     let mut session = start(definitions(), vec![])?;
-    Arc::make_mut(&mut Arc::make_mut(&mut session.assets).resources).menu_data =
-        Some(Arc::new(menu_fixture::fixture().1));
     session.set_item_statistics(true);
     session.open_menu()?;
     assert!(session.menu.as_ref().unwrap().item_statistics);
@@ -33,30 +32,27 @@ fn item_statistics_survives_world_menu_reopening_and_host_transfer() -> Result<(
     Ok(())
 }
 
-fn data() -> Arc<SessionData> {
-    // Small valid party data; no original files are needed for scene ownership.
-    Arc::new(serde_json::from_value(serde_json::json!({
-        "version":1,"experience":[0,0,10],
-        "items":vec![serde_json::json!({"equipment_kind":null,"allowed_characters":511,"stack_limit":20});usize::from(ItemId::SoulEater.raw())+1],
-        "characters":vec![serde_json::json!({"level":1,"experience":0,"affinity":0,
-            "base_stats":[100,20,30,40,50,60,70],"luck":10,"overlimit":0,
-                "equipment":vec![0;6],"techniques":[],"allowed_techniques":[],"shortcuts":vec![0;4],
-            "growth":vec![serde_json::json!({"base":1,"random":1,"title_bonus":0});7],"level_techniques":{}});9]
-    })).unwrap())
+fn start(landmarks: Landmarks, guideposts: Vec<(u16, Guidepost)>) -> Result<Session> {
+    start_in(landmarks, guideposts, &library())
 }
-fn start(mut landmarks: Landmarks, guideposts: Vec<(u16, Guidepost)>) -> Result<Session> {
+fn start_in(
+    mut landmarks: Landmarks,
+    guideposts: Vec<(u16, Guidepost)>,
+    namespace: &resonance_content::library::Library,
+) -> Result<Session> {
     for (id, post) in guideposts {
         landmarks
             .worlds
             .iter_mut()
             .flatten()
-            .find(|entry| entry.id == id)
+            .find(|entry| entry.key == location(id))
             .unwrap()
             .guidepost = Some(post);
     }
-    let data = data();
+    let files = menu_fixture::files(namespace)?;
+    let data = Arc::new(SessionData::load(&files)?);
     let mut party = Party::new(&data, Default::default())?;
-    party.travel.saved_formation = vec![1];
+    party.travel.saved_formation = vec![character(1)];
     landmarks.worlds[0][0].position = [3200., 3200.];
     landmarks.worlds[0][0].interaction = Interaction::Active;
     // Main ends. Landmark 1 requests field 100 at [10,20,30], heading 90.
@@ -74,12 +70,17 @@ fn start(mut landmarks: Landmarks, guideposts: Vec<(u16, Guidepost)>) -> Result<
             .collect::<Vec<_>>(),
     )?);
     let resources = Arc::new(ResourceLibrary {
+        library: Some(namespace.clone()),
+        menu_data: data.rules.clone(),
+        skits: Some(Arc::new(resonance_content::skit::document::read(&files)?)),
         session_data: Some(data),
-        fields: [100].into(),
+        fields: namespace
+            .catalogue()?
+            .select([resonance_content::field::document::Key::new("fields/test")?])?,
         ..Default::default()
     });
     let assets = Arc::new(Assets {
-        files: Default::default(),
+        files,
         world: crate::overworld::World::Sylvarant,
         terrain: Arc::new(terrain(TerrainSurface::Grassland)),
         rules: Arc::new(Rules::new(crate::overworld::tests::tables())?),
@@ -88,7 +89,7 @@ fn start(mut landmarks: Landmarks, guideposts: Vec<(u16, Guidepost)>) -> Result<
         program,
         story_rules: crate::overworld::scripts::fixture(),
         resources,
-        skits: Default::default(),
+        rheairds_item: None,
     });
     Session::enter(
         assets,
@@ -101,15 +102,19 @@ fn start(mut landmarks: Landmarks, guideposts: Vec<(u16, Guidepost)>) -> Result<
     )
 }
 
+fn restore(assets: Arc<Assets>, checkpoint: Checkpoint) -> Result<Session> {
+    checkpoint.restore(&assets.resources, |_, _| Ok(assets.clone()))
+}
+
 fn visible_camps(session: &Session) -> Vec<u16> {
-    session
+    let keys: std::collections::BTreeSet<_> = session
         .locations
         .visible(crate::overworld::World::Sylvarant)
-        .filter_map(|(location, _)| {
-            [53, 54, 55, 57, 58, 60]
-                .contains(&location.id)
-                .then_some(location.id)
-        })
+        .map(|(location, _)| location.key.clone())
+        .collect();
+    [53, 54, 55, 57, 58, 60]
+        .into_iter()
+        .filter(|id| keys.contains(&location(*id)))
         .collect()
 }
 
@@ -189,9 +194,15 @@ fn flying_clears_landmarks_on_entry_movement_and_restore() -> Result<()> {
         assert_eq!(session.travel.state().altitude, floor + 300.);
 
         let mut checkpoint = session.checkpoint()?;
-        checkpoint.state.altitude = 300.;
-        checkpoint.progress.party.travel.overworld = Some(checkpoint.state.clone());
-        session = Session::restore(assets, checkpoint)?;
+        checkpoint
+            .progress
+            .party
+            .travel
+            .overworld
+            .as_mut()
+            .unwrap()
+            .altitude = 300.;
+        session = restore(assets, checkpoint)?;
         assert_eq!(session.travel.state().altitude, floor + 300.);
         input.travel.stick = [0., 0.];
         input.travel.secondary = [1., 0.];
@@ -225,7 +236,7 @@ fn roaming_caravan_moves_on_world_entry_but_not_refresh_or_restore() -> Result<(
             assert_eq!(visible_camps(&session), [expected]);
         }
         let checkpoint = serde_json::to_vec(&session.checkpoint()?)?;
-        let restored = Session::restore(assets.clone(), serde_json::from_slice(&checkpoint)?)?;
+        let restored = restore(assets.clone(), serde_json::from_slice(&checkpoint)?)?;
         assert_eq!(visible_camps(&restored), [expected]);
         persistent = restored.events.persistent_state()?;
 
@@ -252,7 +263,7 @@ fn temporary_battle_bypass_resumes_world_and_scripted_encounters_as_victories() 
     let mut session = start(definitions(), vec![])?;
     session.contact(
         Contact {
-            id: 94,
+            key: location(94),
             direction: 0,
             blocked: false,
         },
@@ -262,7 +273,6 @@ fn temporary_battle_bypass_resumes_world_and_scripted_encounters_as_victories() 
     assert!(
         session
             .events
-            .world
             .skip_battle_as_victory()
             .map_err(anyhow::Error::msg)?
     );
@@ -274,7 +284,7 @@ fn temporary_battle_bypass_resumes_world_and_scripted_encounters_as_victories() 
     assert_eq!(
         session.prompt(),
         Some(&Prompt::Item {
-            item: ItemId::SoulEater.raw(),
+            item: item(ItemId::SoulEater.raw()),
             received: true
         })
     );
@@ -318,7 +328,7 @@ fn temporary_battle_bypass_resumes_world_and_scripted_encounters_as_victories() 
     world.party = session.events.world.party.take();
     let mut events = resonance_events::EventRuntime::with_state(
         program,
-        Arc::new(ResourceLibrary::default()),
+        session.assets.resources.clone(),
         world,
         Default::default(),
     )?;
@@ -328,13 +338,11 @@ fn temporary_battle_bypass_resumes_world_and_scripted_encounters_as_victories() 
     assert!(request.is_pending());
     assert!(
         events
-            .world
             .skip_battle_as_victory()
             .map_err(anyhow::Error::msg)?
     );
     assert!(
         !events
-            .world
             .skip_battle_as_victory()
             .map_err(anyhow::Error::msg)?
     );
@@ -374,20 +382,30 @@ fn sandworm_handoff_freezes_the_source_and_resumes_once_after_results() -> Resul
         let position = session.travel.state().clone();
         session.contact(
             Contact {
-                id: 94,
+                key: location(94),
                 direction: 0,
                 blocked: false,
             },
             false,
         )?;
         assert_eq!(
-            session.special_encounter(),
-            Some(SpecialEncounter::Sandworm)
+            session
+                .battle
+                .as_ref()
+                .unwrap()
+                .reward
+                .as_ref()
+                .unwrap()
+                .reward,
+            Some(item(ItemId::SoulEater.raw()))
         );
         let request = session.events.world.battle_request.take().unwrap();
         assert_eq!(
-            (request.setup.encounter.clone(), request.setup.arena),
-            (resonance_events::battle::Encounter::Formation(96), 5)
+            (request.setup.encounter.clone(), request.setup.arena.clone()),
+            (
+                resonance_events::battle::Encounter::Formation(formation(96)),
+                arena(5)
+            )
         );
         assert_eq!(request.setup.defeat, DefeatPolicy::GameOver);
         assert_eq!(session.battle_request().unwrap().id(), request.id());
@@ -418,13 +436,16 @@ fn sandworm_handoff_freezes_the_source_and_resumes_once_after_results() -> Resul
         let won = outcome == Outcome::Victory;
         let party = session.events.world.party.as_ref().unwrap();
         assert_eq!(
-            party.items.get(&ItemId::SoulEater.raw()).copied(),
+            party.items.get(&item(ItemId::SoulEater.raw())).copied(),
             won.then_some(1)
         );
-        assert_eq!(party.found_items.contains(&ItemId::SoulEater.raw()), won);
+        assert_eq!(
+            party.found_items.contains(&item(ItemId::SoulEater.raw())),
+            won
+        );
         for flag in [
-            StoryFlag::SoulEaterAcquired.raw(),
-            StoryFlag::DevilsArmAcquired.raw(),
+            StoryFlag::SandWormSoulEaterRewardReceived.raw(),
+            StoryFlag::SoulEaterDevilsArmObtained.raw(),
         ] {
             assert_eq!(session.events.world.event_flags.contains(&flag), won);
         }
@@ -432,14 +453,14 @@ fn sandworm_handoff_freezes_the_source_and_resumes_once_after_results() -> Resul
             assert_eq!(
                 session.prompt(),
                 Some(&Prompt::Item {
-                    item: ItemId::SoulEater.raw(),
+                    item: item(ItemId::SoulEater.raw()),
                     received: true
                 })
             );
             assert!(!session.player_has_control());
             session.step(Input::default())?;
             assert_eq!(
-                session.events.world.party.as_ref().unwrap().items[&ItemId::SoulEater.raw()],
+                session.events.world.party.as_ref().unwrap().items[&item(ItemId::SoulEater.raw())],
                 1
             );
             session.step(Input {
@@ -450,7 +471,7 @@ fn sandworm_handoff_freezes_the_source_and_resumes_once_after_results() -> Resul
         assert!(session.prompt().is_none());
         assert!(session.player_has_control());
         let checkpoint = session.checkpoint()?;
-        assert_eq!(checkpoint.state, position);
+        assert_eq!(checkpoint.state()?, &position);
         assert_eq!(checkpoint.progress.party.gald, 345);
         assert!(
             checkpoint
@@ -458,7 +479,7 @@ fn sandworm_handoff_freezes_the_source_and_resumes_once_after_results() -> Resul
                 .party
                 .travel
                 .visited_locations
-                .contains(&94)
+                .contains(&location(94))
         );
         assert_eq!(checkpoint.progress.party.travel.overworld, Some(position));
     }
@@ -470,16 +491,20 @@ fn world_encounter_callbacks_retire_with_the_scene_and_cannot_resume_a_new_one()
     use resonance_events::battle::Outcome;
     let mut old = start(definitions(), vec![])?;
     old.begin_battle(
-        resonance_events::battle::Encounter::Formation(96),
-        5,
-        Some(SpecialEncounter::Sandworm),
+        resonance_events::battle::Encounter::Formation(formation(96)),
+        arena(5),
+        definitions().worlds[0][93].battle.clone(),
     )?;
     let request = old.events.world.battle_request.take().unwrap();
     old.events.cancel();
     assert!(request.complete(Outcome::Victory).is_err());
     assert!(request.result().is_err());
     let mut next = start(definitions(), vec![])?;
-    next.begin_battle(resonance_events::battle::Encounter::Pool(1), 2, None)?;
+    next.begin_battle(
+        resonance_events::battle::Encounter::Pool(pool(1)),
+        arena(2),
+        None,
+    )?;
     assert_ne!(request.id(), next.battle_request().unwrap().id());
     assert!(next.battle_request().unwrap().is_pending());
     let request = next.battle_request().unwrap().clone();
@@ -510,7 +535,11 @@ fn view_controls_obey_prompt_event_and_battle_ownership() -> Result<()> {
     session.step(input)?;
     assert_eq!(session.travel.state(), &before);
     session.events.world.input_enabled = true;
-    session.begin_battle(resonance_events::battle::Encounter::Pool(1), 2, None)?;
+    session.begin_battle(
+        resonance_events::battle::Encounter::Pool(pool(1)),
+        arena(2),
+        None,
+    )?;
     session.step(input)?;
     assert_eq!(session.travel.state(), &before);
     Ok(())
@@ -560,8 +589,11 @@ fn symbol_handoffs_observe_mount_surface_and_existing_control_owners() -> Result
         if accepted {
             let request = session.battle_request().unwrap().clone();
             assert_eq!(
-                (request.setup.encounter.clone(), request.setup.arena),
-                (resonance_events::battle::Encounter::Pool(1007), 0)
+                (request.setup.encounter.clone(), request.setup.arena.clone()),
+                (
+                    resonance_events::battle::Encounter::Pool(pool(1007)),
+                    arena(0)
+                )
             );
             assert!(!session.encounter_symbol(position, 0)?);
             assert_eq!(session.battle_request().unwrap().id(), request.id());
@@ -604,7 +636,7 @@ fn field_arrivals_resolve_height_before_a_town_prompt_can_pause_travel() -> Resu
     session.step(Input::default())?;
     assert!(matches!(
         session.prompt(),
-        Some(Prompt::Enter { location: 1, .. })
+        Some(Prompt::Enter { location: key, .. }) if key == &location(1)
     ));
     assert_eq!(session.travel.state().position.map()[2], 200.);
     Ok(())
@@ -824,7 +856,7 @@ fn rheairds_descend_and_zoom_during_field_entry_and_save_a_grounded_return() -> 
     session.step(vehicle)?;
     assert!(matches!(
         session.prompt(),
-        Some(Prompt::Enter { location: 1, .. })
+        Some(Prompt::Enter { location: key, .. }) if key == &location(1)
     ));
     assert!(session.checkpoint().is_err());
     session.step(vehicle)?;
@@ -869,8 +901,12 @@ fn rheairds_descend_and_zoom_during_field_entry_and_save_a_grounded_return() -> 
         .unwrap()
         .clone();
     assert_eq!(
-        (request.map, request.position, request.heading),
-        (100, [10., 20., 30.], 90.)
+        (request.map.clone(), request.position, request.heading),
+        (
+            resonance_content::field::document::Key::new("fields/test")?,
+            [10., 20., 30.],
+            90.
+        )
     );
     for _ in 0..2 {
         let entry = session.field_entry()?;
@@ -923,7 +959,7 @@ fn rheairds_stay_aloft_at_floating_and_automatic_field_entrances() -> Result<()>
         }
         assert_eq!(
             session.events.world.field_transition.as_ref().unwrap().map,
-            100
+            resonance_content::field::document::Key::new("fields/test")?
         );
         assert!(session.field_departure_fade().is_none());
         assert_eq!(session.travel.state().mount, Mount::Rheairds);
@@ -948,7 +984,7 @@ fn entering_a_field_on_noishe_dismounts_during_the_fade_and_returns_on_foot() ->
     session.step(Input::default())?;
     assert!(matches!(
         session.prompt(),
-        Some(Prompt::Enter { location: 1, .. })
+        Some(Prompt::Enter { location: key, .. }) if key == &location(1)
     ));
     session.step(Input {
         cancel: true,
@@ -1004,13 +1040,17 @@ fn entering_a_field_on_noishe_dismounts_during_the_fade_and_returns_on_foot() ->
         session.step(Input::default())?;
     }
     let request = session.events.world.field_transition.as_ref().unwrap();
-    assert_eq!(request.map, 100);
+    assert_eq!(
+        request.map,
+        resonance_content::field::document::Key::new("fields/test")?
+    );
     let returned = Session::return_from_field(
         session.assets.clone(),
         &resonance_events::WorldTransition {
-            location: 1,
-            direction: 0,
-            following: None,
+            target: resonance_events::WorldTarget::Landmark {
+                key: location(1),
+                direction: 0,
+            },
             operation: request.operation.clone(),
         },
         session.field_entry()?.persistent,
@@ -1023,7 +1063,7 @@ fn entering_a_field_on_noishe_dismounts_during_the_fade_and_returns_on_foot() ->
 #[test]
 fn discovery_rewards_only_once_and_checkpoint_preserves_mount_and_flags() -> Result<()> {
     let mut landmarks = definitions();
-    landmarks.worlds[0][62].reward_item = Some(2);
+    landmarks.worlds[0][62].reward_item = Some(item(2));
     for entry in landmarks.worlds.iter_mut().flatten() {
         entry.required_character = None;
     }
@@ -1043,11 +1083,11 @@ fn discovery_rewards_only_once_and_checkpoint_preserves_mount_and_flags() -> Res
         ..Default::default()
     })?;
     assert_eq!(session.travel.speed(), 0.);
-    assert_eq!(session.discovery().map(|(id, _)| id), Some(63));
+    assert_eq!(session.discovery().map(|(key, _)| key), Some(&location(63)));
     assert_eq!(
         session.prompt(),
         Some(&Prompt::Item {
-            item: 2,
+            item: item(2),
             received: true
         })
     );
@@ -1059,14 +1099,21 @@ fn discovery_rewards_only_once_and_checkpoint_preserves_mount_and_flags() -> Res
     assert!(session.prompt().is_none());
     assert!(session.discovery().is_none());
     assert_eq!(
-        session.events.world.party.as_ref().unwrap().items.get(&2),
+        session
+            .events
+            .world
+            .party
+            .as_ref()
+            .unwrap()
+            .items
+            .get(&item(2)),
         Some(&1)
     );
     let saved = session.checkpoint()?;
     let encoded = serde_json::to_string(&saved)?;
     let decoded = serde_json::from_str(&encoded)?;
-    let restored = Session::restore(session.assets.clone(), decoded)?;
-    assert_eq!(restored.travel.state(), &saved.state);
+    let restored = restore(session.assets.clone(), decoded)?;
+    assert_eq!(restored.travel.state(), saved.state()?);
     assert!(
         restored
             .events
@@ -1076,7 +1123,7 @@ fn discovery_rewards_only_once_and_checkpoint_preserves_mount_and_flags() -> Res
             .unwrap()
             .travel
             .visited_locations
-            .contains(&63)
+            .contains(&location(63))
     );
     assert_eq!(restored.play_time.total(), 3);
     Ok(())
@@ -1085,7 +1132,7 @@ fn discovery_rewards_only_once_and_checkpoint_preserves_mount_and_flags() -> Res
 #[test]
 fn guidepost_sets_all_regional_flags_and_full_inventory_retains_discovery() -> Result<()> {
     let mut data = definitions();
-    data.worlds[0][0].reward_item = Some(2);
+    data.worlds[0][0].reward_item = Some(item(2));
     let mut session = start(data, vec![])?;
     session
         .events
@@ -1094,12 +1141,12 @@ fn guidepost_sets_all_regional_flags_and_full_inventory_retains_discovery() -> R
         .as_mut()
         .unwrap()
         .items
-        .insert(2, 20);
+        .insert(item(2), 20);
     session.step(Input::default())?;
     assert_eq!(
         session.prompt(),
         Some(&Prompt::Item {
-            item: 2,
+            item: item(2),
             received: false
         })
     );
@@ -1112,7 +1159,7 @@ fn guidepost_sets_all_regional_flags_and_full_inventory_retains_discovery() -> R
             .unwrap()
             .travel
             .visited_locations
-            .contains(&1)
+            .contains(&location(1))
     );
     let post = Guidepost {
         name: "Region".into(),
@@ -1145,32 +1192,34 @@ fn field_return_is_prepared_without_consuming_the_fields_pending_operation() -> 
     let mut previous = session.travel.state().clone();
     previous.mount = Mount::Noishe;
     persistent.party.as_mut().unwrap().travel.overworld = Some(previous.clone());
-    let mut words = vec![4u16, 0, 0, 0];
-    for value in [3000i32, 1, 123, -456, 0] {
-        words.extend([
-            0x0200,
-            value as u16,
-            (value as u32 >> 16) as u16,
-            0x3000,
-            0x4000,
-        ]);
-    }
-    words.extend([0x2040, 0x20ff]);
-    let program = Arc::new(Program::decode(
-        &words
-            .into_iter()
-            .flat_map(u16::to_be_bytes)
-            .collect::<Vec<_>>(),
-    )?);
-    let resources = Arc::new(ResourceLibrary {
-        fields: [3000].into(),
-        ..Default::default()
-    });
-    let (world, memory) = persistent.into_world();
-    let field = EventRuntime::with_state(program, resources, world, memory)?;
+    let field_request = |landmark: i32, persistent: PersistentState| -> Result<EventRuntime> {
+        let mut words = vec![4u16, 0, 0, 0];
+        for value in [3000i32, landmark, 123, -456, 0] {
+            words.extend([
+                0x0200,
+                value as u16,
+                (value as u32 >> 16) as u16,
+                0x3000,
+                0x4000,
+            ]);
+        }
+        words.extend([0x2040, 0x20ff]);
+        let program = Arc::new(Program::decode(
+            &words
+                .into_iter()
+                .flat_map(u16::to_be_bytes)
+                .collect::<Vec<_>>(),
+        )?);
+        let (world, memory) = persistent.into_world();
+        EventRuntime::with_state(program, session.assets.resources.clone(), world, memory)
+    };
+    let field = field_request(1, persistent)?;
     let request = field.world.world_transition.as_ref().unwrap();
     let mut wrong_world = request.clone();
-    wrong_world.location = 257;
+    wrong_world.target = resonance_events::WorldTarget::Landmark {
+        key: location(257),
+        direction: 0,
+    };
     assert!(
         Session::return_from_field(
             session.assets.clone(),
@@ -1207,49 +1256,77 @@ fn field_return_is_prepared_without_consuming_the_fields_pending_operation() -> 
     assert_eq!(point[1], 3200.);
     assert!(request.operation.is_pending());
     assert!(field.world.world_transition.is_some());
+
+    let mut resume_pose = previous.clone();
+    resume_pose.position = crate::overworld::Position::from_map([4500., 4500., 0.])?;
+    resume_pose.heading = 0.75;
+    resume_pose.camera_yaw = 1.25;
+    let mut persistent = field.persistent_state()?;
+    persistent.party.as_mut().unwrap().travel.overworld = Some(resume_pose.clone());
+    let resume_field = field_request(0, persistent)?;
+    let resume = resume_field.world.world_transition.as_ref().unwrap();
+    assert_eq!(resume.target, resonance_events::WorldTarget::Resume);
+    let resumed = Session::return_from_field(
+        session.assets.clone(),
+        resume,
+        resume_field.persistent_state()?,
+        Default::default(),
+    )?;
+    assert_eq!(resumed.travel.state(), &resume_pose);
+    assert!(resume.operation.is_pending());
+    let mut missing_return = resume_field.persistent_state()?;
+    missing_return.party.as_mut().unwrap().travel.overworld = None;
+    let error = Session::return_from_field(
+        session.assets.clone(),
+        resume,
+        missing_return,
+        Default::default(),
+    )
+    .err()
+    .expect("resume without saved travel must fail");
+    assert!(
+        error
+            .to_string()
+            .contains("world resume has no saved location"),
+        "{error:#}"
+    );
+    assert!(resume.operation.is_pending());
+    assert!(request.operation.is_pending());
+    assert_eq!(
+        resume_field.world.party.as_ref().unwrap().travel.overworld,
+        Some(resume_pose)
+    );
     Ok(())
 }
 
 #[test]
 fn restored_play_time_unlocks_overworld_skits_as_exploration_continues() -> Result<()> {
     const REQUIRED_SECONDS: u64 = 18 * 60 * 60;
-    let mut session = start(definitions(), vec![])?;
+    let key = resonance_content::skit::document::Key::new("skits/time-to-talk")?;
+    let (_source, namespace) = library_with(|root| {
+        menu_fixture::write(
+            root,
+            &key.entry_path(),
+            &serde_json::json!({
+                "title":"Time to talk", "script":"skits/time-to-talk/scenario.sym",
+                "notification":{"trigger":"exploration","condition":{"range":{
+                    "value":"played_seconds","min":REQUIRED_SECONDS
+                }}}
+            }),
+        )?;
+        menu_fixture::write(
+            root,
+            resonance_content::skit::document::BINDINGS,
+            &serde_json::json!({"788":key}),
+        )
+    })?;
+    let mut session = start_in(definitions(), vec![], &namespace)?;
     session
         .travel
         .reject_displacement(crate::overworld::Position::from_map([4000., 4000., 0.])?);
     let mut checkpoint = session.checkpoint()?;
     checkpoint.played_ticks = (REQUIRED_SECONDS - 1) * 60;
-    use resonance_content::skit::{
-        SkitCatalog, SkitCondition, SkitDefinition, SkitLocation, SkitValue,
-    };
-    let catalog = Arc::new(SkitCatalog {
-        preview_order: vec![],
-        portrait_recipes: Default::default(),
-        resources: Default::default(),
-        portraits: Default::default(),
-        media: Default::default(),
-        skits: vec![SkitDefinition {
-            id: 788,
-            title: "Time to talk".into(),
-            party: vec![],
-            trigger: resonance_content::skit::SkitTrigger::Exploration,
-            location: SkitLocation::Anywhere,
-            story: None,
-            condition: SkitCondition::Range {
-                value: SkitValue::PlayedSeconds,
-                min: Some(REQUIRED_SECONDS as i64),
-                max: None,
-            },
-        }],
-    });
-    let mut assets = (*session.assets).clone();
-    assets.resources = Arc::new(ResourceLibrary {
-        session_data: assets.resources.session_data.clone(),
-        fields: assets.resources.fields.clone(),
-        skits: Some(catalog),
-        ..Default::default()
-    });
-    let mut session = Session::restore(Arc::new(assets), checkpoint.clone())?;
+    let mut session = restore(session.assets.clone(), checkpoint.clone())?;
     assert_eq!(session.events.world.played_ticks, checkpoint.played_ticks);
     for _ in 0..60 * 60 {
         session.step(Input::default())?;
@@ -1259,58 +1336,86 @@ fn restored_play_time_unlocks_overworld_skits_as_exploration_continues() -> Resu
         }
     }
     assert!(session.play_time.total() >= REQUIRED_SECONDS * 60);
-    assert_eq!(session.skits.prompt().map(|prompt| prompt.id), Some(788));
+    assert_eq!(session.skits.prompt().map(|prompt| prompt.key), Some(&key));
     let checkpoint = session.checkpoint()?;
-    let restored = Session::restore(session.assets.clone(), checkpoint.clone())?;
+    let restored = restore(session.assets.clone(), checkpoint.clone())?;
     assert_eq!(restored.events.world.played_ticks, checkpoint.played_ticks);
     Ok(())
 }
 
 #[test]
 fn event_only_skit_suspends_world_and_returns_progress_once() -> Result<()> {
-    use resonance_content::skit::{SkitCatalog, SkitResourcePaths};
-    let mut session = start(definitions(), vec![])?;
+    let key = resonance_content::skit::document::Key::new("skits/event-scene")?;
     // Set flag 42, wait two updates, end. No notification definition is needed.
     let mut words = vec![4u16, 0, 0, 0];
     words.extend([
         42, 0x3000, 0x4000, 0x2068, 0, 0x3000, 0x4000, 2, 0x3000, 0x4000, 0x2064, 0x20ff,
     ]);
-    let catalog = Arc::new(SkitCatalog {
-        preview_order: Vec::new(),
-        skits: vec![],
-        resources: [(
-            450,
-            SkitResourcePaths {
-                script: "skit.ssb".into(),
-                messages: Some("messages.json".into()),
-                allow_skip: true,
-                title: Some("Event scene".into()),
-            },
-        )]
-        .into(),
-        portraits: Default::default(),
-        portrait_recipes: Default::default(),
-        media: Default::default(),
-    });
-    catalog.validate()?;
-    let mut files = resonance_content::prepared::Files::default();
-    files.insert(
-        "skit.ssb".into(),
-        words
-            .into_iter()
-            .flat_map(u16::to_be_bytes)
-            .collect::<Vec<_>>()
-            .into(),
-    );
-    files.insert("messages.json".into(), b"[]".to_vec().into());
-    let prepared = crate::skit::Prepared::load(
-        catalog,
+    words[2] = u16::try_from(words.len())?;
+    words.extend([0, 0]); // An empty native message table follows the executable code.
+    let bytes: Vec<_> = words.into_iter().flat_map(u16::to_be_bytes).collect();
+    let constants = symphonia_script_compiler::scenario::Definitions::from_sources(
+        &resonance_script_content::modules(),
+    )?;
+    let source = symphonia_script_compiler::scenario::decompile_with_context(
+        &bytes,
+        &constants,
+        symphonia_script_compiler::scenario::Context::Skit,
+    )?
+    .source;
+    let (_source, namespace) = library_with(|root| {
+        menu_fixture::write(
+            root,
+            &key.entry_path(),
+            &serde_json::json!({
+                "title":"Event scene", "script":"skits/event-scene/scenario.sym", "allow_skip":true
+            }),
+        )?;
+        menu_fixture::write(
+            root,
+            resonance_content::skit::document::BINDINGS,
+            &serde_json::json!({"450":key}),
+        )?;
+        std::fs::write(root.join("skits/event-scene/scenario.sym"), source)?;
+        for (relative, source) in resonance_script_content::definitions() {
+            let path = root.join("scripts").join(relative);
+            std::fs::create_dir_all(path.parent().unwrap())?;
+            std::fs::write(path, source)?;
+        }
+        Ok(())
+    })?;
+    let mut session = start_in(definitions(), vec![], &namespace)?;
+    let mut snapshot = namespace.snapshot();
+    let program = resonance_content::scenario::capture_program(
+        &mut snapshot,
+        "skits/event-scene/scenario.sym",
+        &|| false,
+    )?;
+    let catalog = resonance_content::skit::document::capture_selected(
+        &mut snapshot,
+        &key,
+        &program,
+        &|| false,
+    )?;
+    let files = resonance_content::prepared::Files::from_snapshot(
+        snapshot,
+        || false,
+        resonance_content::diagnostics::Diagnostics::new(true),
+    )?;
+    let prepared = crate::skit::Prepared::load_one(
+        Arc::new(catalog),
         &files,
         session.events.resources(),
-        &Default::default(),
+        &key,
+        program,
     )?;
-    Arc::get_mut(&mut session.assets).unwrap().skits = Arc::new(prepared);
-    session.start_skit(450, true, false, None)?;
+    session
+        .events
+        .world
+        .queue_skit(key.clone(), true, false, None)
+        .map_err(anyhow::Error::msg)?;
+    assert!(session.pending_skit().is_some());
+    session.activate_skit(prepared)?;
     assert_eq!(session.active_skit.as_ref().unwrap().title, "Event scene");
     assert!(session.checkpoint().is_err());
     session
@@ -1369,7 +1474,7 @@ fn event_only_skit_suspends_world_and_returns_progress_once() -> Result<()> {
     assert!(session.events.world.event_flags.contains(&42));
     assert_eq!(
         session.events.world.party.as_ref().unwrap().viewed_skits,
-        [450].into()
+        [key].into()
     );
     assert_eq!(
         session
@@ -1387,26 +1492,77 @@ fn event_only_skit_suspends_world_and_returns_progress_once() -> Result<()> {
 
 #[test]
 fn cinematic_completion_preserves_return_pose_and_publishes_each_destination_once() -> Result<()> {
+    use resonance_content::overworld::document::cinematics::{Completion, CompletionEffect, Key};
+    let cinematic_key = |id| Key::new(format!("world/cinematics/test-{id}")).unwrap();
+    let completion = |id| Completion {
+        effects: match id {
+            516 => vec![CompletionEffect::SetGlobal {
+                index: 20,
+                value: 1,
+            }],
+            518 => vec![CompletionEffect::SetReturnMount {
+                mount: Mount::Rheairds,
+            }],
+            _ => vec![],
+        },
+        next: (id == 516).then(|| cinematic_key(517)),
+    };
+    let (_source, namespace) = library_with(|root| {
+        for id in 513..=526 {
+            menu_fixture::write(
+                root,
+                &cinematic_key(id).entry_path(),
+                &serde_json::json!({
+                    "world":"sylvarant", "camera":"world/test-camera.jsonc",
+                    "presentation":{"fade":{"white":false,"end_rate":8},"actors":{}},
+                    "actors":{"1":super::super::landmarks::tests::marker(0, 1)},
+                    "completion":completion(id)
+                }),
+            )?;
+        }
+        menu_fixture::write(
+            root,
+            resonance_content::overworld::document::cinematics::BINDINGS,
+            &(513u16..=526)
+                .map(|id| (id.to_string(), cinematic_key(id)))
+                .collect::<std::collections::BTreeMap<_, _>>(),
+        )?;
+        Ok(())
+    })?;
     for id in 513..=526 {
-        let source = start(definitions(), vec![])?;
+        let source = start_in(definitions(), vec![], &namespace)?;
         let saved = source.travel.checkpoint()?;
         let mut persistent = source.events.persistent_state()?;
         persistent.party.as_mut().unwrap().travel.overworld = Some(saved.clone());
-        let following = resonance_events::SceneDestination {
-            map: if id == 518 { 3001 } else { 100 },
-            position: if id == 518 {
-                [271., 0., 0.]
-            } else {
-                [10., 20., 30.]
-            },
-            heading: 90.,
+        let following = if id == 518 {
+            resonance_events::SceneDestination::Landmark {
+                key: location(271),
+                direction: 0,
+            }
+        } else {
+            resonance_events::SceneDestination::Field {
+                field: resonance_content::field::document::Key::new("fields/test")?,
+                position: [10., 20., 30.],
+                heading: 90.,
+            }
         };
         let mut issuer = resonance_events::GameWorld::default();
         issuer
-            .request_world(id, 0, Some(following.clone()))
+            .request_world_target(
+                resonance_events::WorldTarget::Cinematic {
+                    key: cinematic_key(id),
+                    original: Some(id),
+                    following: following.clone(),
+                },
+                &source.assets.resources,
+            )
             .map_err(anyhow::Error::msg)?;
         let definition = Arc::new(resonance_content::overworld::Cinematic {
             world: source.assets.world,
+            return_state: None,
+            sky: true,
+            camera_shake: None,
+            completion: completion(id),
             presentation: resonance_content::overworld::CinematicPresentation {
                 fade: resonance_content::overworld::CinematicFade {
                     white: false,
@@ -1426,8 +1582,9 @@ fn cinematic_completion_preserves_return_pose_and_publishes_each_destination_onc
             actors: Default::default(),
             dialogue: vec![],
         });
+        let prepared = super::super::package::test_prepared(&source.assets)?;
         let mut movie = Session::play_cinematic(
-            source.assets.clone(),
+            &prepared,
             issuer.world_transition.as_ref().unwrap(),
             definition,
             persistent,
@@ -1476,8 +1633,12 @@ fn cinematic_completion_preserves_return_pose_and_publishes_each_destination_onc
         }
         let (operation, tick) = if !matches!(id, 516 | 518) {
             let request = movie.events.world.field_transition.as_ref().unwrap();
-            assert_eq!(request.position, following.position);
-            assert_eq!(request.heading, following.heading);
+            assert_eq!(
+                request.map,
+                resonance_content::field::document::Key::new("fields/test")?
+            );
+            assert_eq!(request.position, [10., 20., 30.]);
+            assert_eq!(request.heading, 90.);
             assert_eq!(
                 movie
                     .field_entry()?
@@ -1492,12 +1653,24 @@ fn cinematic_completion_preserves_return_pose_and_publishes_each_destination_onc
             (request.operation.clone(), movie.events.tick())
         } else {
             let request = movie.events.world.world_transition.as_ref().unwrap();
-            assert_eq!(request.location, if id == 516 { 517 } else { 271 });
             if id == 516 {
-                assert_eq!(request.following.as_ref(), Some(&following));
+                assert_eq!(
+                    request.target,
+                    resonance_events::WorldTarget::Cinematic {
+                        key: cinematic_key(517),
+                        original: None,
+                        following: following.clone(),
+                    }
+                );
                 assert_eq!(movie.events.memory().read(0x50, Width::S32)?, 1);
             } else {
-                assert!(request.following.is_none());
+                assert_eq!(
+                    request.target,
+                    resonance_events::WorldTarget::Landmark {
+                        key: location(271),
+                        direction: 0
+                    }
+                );
                 let state = movie
                     .events
                     .world
