@@ -32,6 +32,7 @@ fn volley(definition: crate::PreparedSpell, battle: &Battle) -> crate::release::
         age: 0,
         origin: None,
         effect_origin: None,
+        effect_positions: Vec::new(),
         heading: 0.,
         emitted: 0,
         summon: None,
@@ -140,7 +141,9 @@ fn summon_keeps_arrival_and_heading_and_visits_each_ally_once() {
         focus_ticks: 20,
         focus_world: false,
         blessing: SummonBlessing::Attack(15),
+        blessing_ticks: [12, 40],
         blessing_radius: 500.,
+        blessing_flash: [112, 40, 40],
     }));
     definition.validate().unwrap();
     let mut volley = volley(definition, &battle);
@@ -152,7 +155,7 @@ fn summon_keeps_arrival_and_heading_and_visits_each_ally_once() {
     battle.actors[0].heading = 0.;
     battle.actors[1].position = [900., 0., 900.];
     for age in 1..=100 {
-        if age == 32 {
+        if age == 13 {
             assert!(
                 !battle.actors[0]
                     .conditions
@@ -201,7 +204,13 @@ fn summon_keeps_arrival_and_heading_and_visits_each_ally_once() {
     );
     assert_eq!(
         cues.iter()
-            .filter(|c| matches!(c, Cue::CustomLabel { .. }))
+            .filter(|c| matches!(
+                c,
+                Cue::ConditionLabel {
+                    kind: crate::conditions::ConditionLabel::StatUp(Condition::AttackUp),
+                    ..
+                }
+            ))
             .count(),
         2
     );
@@ -553,7 +562,12 @@ fn healing_cast_pays_once_and_recovers_a_living_ally_at_its_current_position() {
 
 #[test]
 fn delayed_volley_preserves_shot_spacing() {
-    for (side, hold_ticks) in [(Side::Party, 0), (Side::Party, 71), (Side::Enemy, 71)] {
+    for (side, hold_ticks, enemy_image) in [
+        (Side::Party, 0, None),
+        (Side::Party, 71, None),
+        (Side::Enemy, 71, None),
+        (Side::Enemy, 49, Some(1)),
+    ] {
         let mut battle = battle();
         battle.actors[0].side = side;
         battle.actors[1].side = if side == Side::Party {
@@ -581,20 +595,35 @@ fn delayed_volley_preserves_shot_spacing() {
         }
         volley.duration = 20;
         if hold_ticks > 0 {
-            volley.policy = crate::SpellPolicy::Cutin {
+            volley.cutin = Some(crate::SpellCutin {
                 at: 8,
+                enemy_image,
                 catalogue: crate::TechniqueId(251),
                 duration: 71,
                 hold_ticks,
-                reveal: Some((12, "Holy Judgment")),
-            };
+                reveal: enemy_image
+                    .is_none()
+                    .then(|| (12, "Holy Judgment".into(), 90)),
+                deferred_notice: enemy_image.map(|_| (12, 150)),
+            });
         }
         let resident = release_primary(&mut battle, volley, ActorId(0), ActorId(1));
+        if enemy_image.is_some() {
+            battle.volleys.get_mut(&resident).unwrap().scene_action =
+                Some(crate::release::SceneAction {
+                    key: crate::ActionKey(0),
+                    emit_release: false,
+                });
+        }
         let mut shots = Vec::new();
         let mut portraits = Vec::new();
         let mut reveals = Vec::new();
         let mut paused = 0;
-        let hold_ticks = if side == Side::Party { hold_ticks } else { 0 };
+        let hold_ticks = if side == Side::Party || enemy_image.is_some() {
+            hold_ticks
+        } else {
+            0
+        };
         for elapsed in 0..=20 + hold_ticks {
             let frame = battle.step(BattleInput::default()).unwrap();
             paused += u16::from(frame.clock.paused());
@@ -614,14 +643,16 @@ fn delayed_volley_preserves_shot_spacing() {
                 assert!(frame.cues.iter().any(|cue| matches!(cue,
                     Cue::InitializedEffect(effect) if effect.appearance == trail && effect.origin == first.frame.position)));
             }
-            if frame.cues.iter().any(
-                |cue| matches!(cue, Cue::Cutin { action, catalogue: crate::TechniqueId(251), .. } if *action == resident),
-            ) {
+            if frame.cues.iter().any(|cue| {
+                matches!(cue, Cue::Cutin { action, catalogue: crate::TechniqueId(251), image, .. }
+                    if *action == resident && *image == enemy_image.unwrap_or_default())
+            }) {
                 portraits.push(elapsed);
             }
             if frame.cues.iter().any(|cue| {
                 matches!(cue,
-                Cue::EffectNotice { actor: ActorId(0), text, .. } if text == "Holy Judgment")
+                Cue::EffectNotice { actor: ActorId(0), text, duration: 90 } if text == "Holy Judgment" && enemy_image.is_none())
+                || matches!(cue, Cue::Notice { actor: ActorId(0), action: crate::ActionKey(0), duration: 150 } if enemy_image.is_some())
             }) {
                 reveals.push(elapsed);
             }
@@ -812,6 +843,12 @@ fn scene_transition_holds_gameplay_while_release_feedback_advances() {
     let parent_age = battle.action_age(parent);
     let mut definition = crate::tests::volley();
     definition.transition_ticks = 3;
+    definition.caster_protection =
+        Some(resonance_content::battle_scene::CasterProtection::Transition(3));
+    definition.reservation = Some(resonance_content::battle_scene::SpellReservation {
+        party_protection: 2,
+        release_at: 1,
+    });
     let tint = crate::StageTint {
         color: [8, 12, 16],
         duration: 20,
@@ -854,7 +891,10 @@ fn scene_transition_holds_gameplay_while_release_feedback_advances() {
         )
         .unwrap()
         .unwrap();
-    battle.volleys.get_mut(&resident).unwrap().scene_action = Some(crate::ActionKey(0));
+    battle.volleys.get_mut(&resident).unwrap().scene_action = Some(crate::release::SceneAction {
+        key: crate::ActionKey(0),
+        emit_release: true,
+    });
     let release = Cue::Casting {
         source: Some(resident),
         actor: ActorId(0),
@@ -895,13 +935,27 @@ fn scene_transition_holds_gameplay_while_release_feedback_advances() {
         );
     }
     assert!(battle.command_admission_allowed());
+    assert_eq!(battle.actors[0].reaction.protection.remaining, 0);
     let frame = battle.step(BattleInput::default()).unwrap();
     assert_eq!(frame.clock, BattleClock::Running);
     assert!(frame.cues.contains(&release));
     assert_eq!(frame.projectiles.len(), 1);
     assert!(frame.cues.contains(&Cue::StageTint(tint)));
     assert!(battle.action_age(parent) > parent_age);
+    assert!(!battle.command_admission_allowed());
+    assert_eq!(battle.actors[0].reaction.protection.remaining, 3);
+    assert_eq!(battle.actors[1].reaction.protection.remaining, 0);
+    assert_eq!(battle.actors[2].reaction.protection.remaining, 2);
+    let mut interrupted = battle.clone();
+    interrupted
+        .step(BattleInput {
+            interrupt: vec![resident],
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(interrupted.command_admission_allowed());
     let frame = battle.step(BattleInput::default()).unwrap();
+    assert!(battle.action_scene_blocks(ActorId(1)));
     assert!(!frame.cues.contains(&release));
     let gesture = crate::ModelRequest::Play {
         actor: ActorId(0),
@@ -918,6 +972,8 @@ fn scene_transition_holds_gameplay_while_release_feedback_advances() {
     for age in 6..=8 {
         let frame = battle.step(BattleInput::default()).unwrap();
         assert!(!frame.model_requests.contains(&gesture));
+        assert!(battle.command_admission_allowed());
+        assert_eq!(battle.spell_active(ActorId(0), SpellSlot::Primary), age < 8);
         assert_eq!(
             frame.cues.contains(&Cue::Completed { action: resident }),
             age == 8
