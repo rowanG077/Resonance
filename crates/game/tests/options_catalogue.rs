@@ -31,13 +31,13 @@ fn named_option_defaults_and_confirmations_reach_the_menu() -> Result<()> {
     doc.options.get_mut("combined_battles").unwrap().description = "Nearby enemies join.".into();
     doc.confirmations
         .insert("forget_artes".into(), "Forget both kinds?".into());
-    let data = doc.prepare()?;
+    let defaults = doc.validated_defaults()?;
     let settings = CustomizeSettings {
         learn_elemental_artes: true,
         learn_both_arte_paths: true,
         ..Default::default()
     };
-    let mut menu = Menu::title_customize(settings.clone(), data.clone())?;
+    let mut menu = Menu::title_customize(settings.clone(), doc)?;
     press(&mut menu, Idle);
     assert_eq!(
         menu.customize.draft, settings,
@@ -52,11 +52,12 @@ fn named_option_defaults_and_confirmations_reach_the_menu() -> Result<()> {
     assert_eq!(menu.customize.draft.button_map, [0, 1, 2, 3, 4, 5, 6]);
     assert_eq!(
         menu.customize.draft.keymap.bindings[0],
-        data.defaults.keymap.bindings[1]
+        defaults.keymap.bindings[1]
     );
     assert_eq!(menu.customize.draft.colors.menu, [2, 4, 6, 8]);
     assert_eq!(
         menu.customize_data()?
+            .document
             .option_description(resonance_content::menu_data::COMBINED_BATTLES_OPTION),
         "Nearby enemies join."
     );
@@ -64,6 +65,7 @@ fn named_option_defaults_and_confirmations_reach_the_menu() -> Result<()> {
     assert_eq!(menu.customize.focus, Focus::ForgetArtes { yes: false });
     assert_eq!(
         menu.customize_data()?
+            .document
             .confirmation(menu.customize.forget_confirmation_key().unwrap())?,
         "Forget both kinds?"
     );

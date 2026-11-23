@@ -6,6 +6,8 @@ use resonance_content::menu_data::{
     GraphicsBackend, LEARN_BOTH_ARTE_PATHS_OPTION, LEARN_ELEMENTAL_ARTES_OPTION, RESOLUTION_OPTION,
     VSYNC_OPTION,
 };
+use resonance_content::options;
+use symphonia_constants::ServiceCue;
 
 pub const VISIBLE_OPTIONS: usize = 9;
 pub const VISIBLE_KEYMAP_ACTIONS: usize = 9;
@@ -303,9 +305,9 @@ impl Menu {
     /// Open the shared editor without a field or party checkpoint.
     pub fn title_customize(
         preferences: CustomizeSettings,
-        data: menu_data::CustomizeData,
+        document: impl Into<Arc<options::Document>>,
     ) -> anyhow::Result<Self> {
-        data.validate()?;
+        let data = options::Prepared::new(document)?;
         let mut menu = Self::new(Page::Customize, None, false);
         menu.customize = Customize::opening(preferences);
         menu.direct = true;
@@ -313,7 +315,7 @@ impl Menu {
         Ok(menu)
     }
 
-    pub fn customize_data(&self) -> anyhow::Result<&menu_data::CustomizeData> {
+    pub fn customize_data(&self) -> anyhow::Result<&options::Prepared> {
         self.customize_data
             .as_ref()
             .context("customization page has not been prepared")
@@ -345,8 +347,9 @@ impl Menu {
         if speed == 0 {
             return;
         }
-        let count = data.options[0]
-            .description
+        let count = data
+            .document
+            .option_description(0)
             .chars()
             .filter(|c| !c.is_control())
             .count();
@@ -369,7 +372,7 @@ impl Menu {
             }
         }
     }
-    pub(super) fn step_customize(&mut self, input: Input) -> Option<i16> {
+    pub(super) fn step_customize(&mut self, input: Input) -> Option<ServiceCue> {
         use MenuAction::*;
         if self.customize.capture.is_some() {
             return None;
@@ -384,7 +387,7 @@ impl Menu {
             Ok(data) => data,
             Err(error) => {
                 self.report_failure("Customization is unavailable", error);
-                return Some(4);
+                return Some(ServiceCue::Error);
             }
         };
         let state = &mut self.customize;
@@ -399,7 +402,7 @@ impl Menu {
             } else if state.focus == Focus::Options {
                 if state.forget_confirmation_key().is_some() {
                     state.focus = Focus::ForgetArtes { yes: false };
-                    return Some(2);
+                    return Some(ServiceCue::Confirm);
                 }
                 self.close_customize();
             } else {
@@ -408,7 +411,7 @@ impl Menu {
                 }
                 state.focus = Focus::Options;
             }
-            return Some(3);
+            return Some(ServiceCue::Cancel);
         }
         let horizontal = left || right;
         let vertical = up || down;
@@ -431,7 +434,7 @@ impl Menu {
                             .max(state.row.saturating_sub(VISIBLE_OPTIONS - 1));
                         state.scroll = (state.first as i32 - first as i32).signum() as i8;
                     }
-                    return Some(1);
+                    return Some(ServiceCue::Navigate);
                 }
                 if page_up || page_down {
                     let first = if page_up {
@@ -450,12 +453,12 @@ impl Menu {
                     } else if state.row < first {
                         state.row = first;
                     }
-                    return Some(38);
+                    return Some(ServiceCue::Page);
                 }
                 if state.row == CUSTOMIZE_OPTIONS {
                     if horizontal {
                         state.defaults = !state.defaults;
-                        return Some(1);
+                        return Some(ServiceCue::Navigate);
                     }
                     if input == Some(Confirm) {
                         let previous_display = state.display_state();
@@ -472,7 +475,7 @@ impl Menu {
                                 state.backend_choice(state.draft.graphics_backend);
                         }
                         state.preview_display_change(previous_display);
-                        return Some(2);
+                        return Some(ServiceCue::Confirm);
                     }
                 } else if input == Some(Confirm) {
                     state.focus = match state.row {
@@ -502,7 +505,7 @@ impl Menu {
                         }
                         _ => return None,
                     };
-                    return Some(2);
+                    return Some(ServiceCue::Confirm);
                 } else if horizontal {
                     if state.display_input_blocked && state.row == DISPLAY_MODE_OPTION {
                         return None;
@@ -517,7 +520,7 @@ impl Menu {
                         0 => {
                             let old = draft.message_speed;
                             draft.message_speed = step(old, left, 9);
-                            return (old != draft.message_speed).then_some(1);
+                            return (old != draft.message_speed).then_some(ServiceCue::Navigate);
                         }
                         1 => {
                             draft.battle_rank = cycle(usize::from(draft.battle_rank), left, 2) as u8
@@ -525,7 +528,9 @@ impl Menu {
                         2 => {
                             draft.window = cycle(usize::from(draft.window), left, 3) as u8;
                             draft.background = 5;
-                            draft.colors = data.themes[usize::from(draft.window)].clone();
+                            draft.colors = data.document.themes
+                                [options::WINDOWS[usize::from(draft.window)]]
+                            .clone();
                         }
                         3 => draft.background = cycle(usize::from(draft.background), left, 6) as u8,
                         7 => draft.battle_voiceover = left,
@@ -551,7 +556,7 @@ impl Menu {
                         _ => return None,
                     }
                     state.preview_display_change(previous_display);
-                    return Some(1);
+                    return Some(ServiceCue::Navigate);
                 }
             }
             Focus::DisplayConfirmation { keep, .. } => {
@@ -559,7 +564,7 @@ impl Menu {
                     if let Focus::DisplayConfirmation { keep, .. } = &mut state.focus {
                         *keep = up;
                     }
-                    return Some(1);
+                    return Some(ServiceCue::Navigate);
                 }
                 if input == Some(Confirm) {
                     if keep {
@@ -568,7 +573,11 @@ impl Menu {
                     } else {
                         state.revert_display_change();
                     }
-                    return Some(if keep { 2 } else { 3 });
+                    return Some(if keep {
+                        ServiceCue::Confirm
+                    } else {
+                        ServiceCue::Cancel
+                    });
                 }
             }
             Focus::Resolution { choice } => {
@@ -581,14 +590,14 @@ impl Menu {
                     state.focus = Focus::Resolution {
                         choice: choices[cycle(selected, up, choices.len())],
                     };
-                    return Some(1);
+                    return Some(ServiceCue::Navigate);
                 }
                 if input == Some(Confirm) {
                     let previous = state.display_state();
                     state.draft.resolution = choice;
                     state.focus = Focus::Options;
                     state.preview_display_change(previous);
-                    return Some(2);
+                    return Some(ServiceCue::Confirm);
                 }
             }
             Focus::GraphicsBackend { choice } => {
@@ -601,12 +610,12 @@ impl Menu {
                     state.focus = Focus::GraphicsBackend {
                         choice: choices[cycle(selected, up, choices.len())],
                     };
-                    return Some(1);
+                    return Some(ServiceCue::Navigate);
                 }
                 if input == Some(Confirm) {
                     state.draft.graphics_backend = choice;
                     state.focus = Focus::Options;
-                    return Some(2);
+                    return Some(ServiceCue::Confirm);
                 }
             }
             Focus::AntiAliasing { choice } => {
@@ -619,22 +628,22 @@ impl Menu {
                     state.focus = Focus::AntiAliasing {
                         choice: choices[cycle(selected, up, choices.len())],
                     };
-                    return Some(1);
+                    return Some(ServiceCue::Navigate);
                 }
                 if input == Some(Confirm) {
                     state.draft.anti_aliasing = choice;
                     state.focus = Focus::Options;
-                    return Some(2);
+                    return Some(ServiceCue::Confirm);
                 }
             }
             Focus::Colors => {
                 if input == Some(Confirm) {
                     state.component = usize::from(state.component == 0);
-                    return Some(2);
+                    return Some(ServiceCue::Confirm);
                 }
                 if vertical {
                     state.component = cycle(state.component, up, 5);
-                    return Some(1);
+                    return Some(ServiceCue::Navigate);
                 }
                 if input == Some(PreviousTab)
                     || input == Some(NextTab)
@@ -643,7 +652,7 @@ impl Menu {
                     let previous = left || input == Some(PreviousTab);
                     state.color_group = cycle(state.color_group, previous, 7);
                     state.color_scroll = if previous { -1 } else { 1 };
-                    return Some(1);
+                    return Some(ServiceCue::Navigate);
                 }
                 if horizontal {
                     let value =
@@ -654,18 +663,18 @@ impl Menu {
                     } else {
                         (u16::from(*value).div_ceil(8) * 8 + 8).min(255) as u8
                     };
-                    return (old != *value).then_some(1);
+                    return (old != *value).then_some(ServiceCue::Navigate);
                 }
             }
             Focus::Volume => {
                 if vertical {
                     state.channel = cycle(state.channel, up, 6);
-                    return Some(1);
+                    return Some(ServiceCue::Navigate);
                 }
                 if horizontal {
                     if state.channel == 5 {
                         state.draft.stereo = !state.draft.stereo;
-                        return Some(1);
+                        return Some(ServiceCue::Navigate);
                     }
                     let value = state.draft.volumes.channel_mut(state.channel);
                     *value = if left {
@@ -685,7 +694,7 @@ impl Menu {
                     state.button = cycle(state.button, up, StandardAction::ALL.len());
                     state.button_first = state.keymap_first();
                     state.binding_message = None;
-                    return Some(1);
+                    return Some(ServiceCue::Navigate);
                 }
                 if input == Some(Confirm) {
                     state.capture = Some(super::input_capture::Capture::after_opening(
@@ -695,25 +704,29 @@ impl Menu {
                             .cloned(),
                     ));
                     state.binding_message = None;
-                    return Some(2);
+                    return Some(ServiceCue::Confirm);
                 }
                 if input == Some(Alternate) {
                     let result = state.draft.keymap.clear(StandardAction::ALL[state.button]);
                     state.binding_message = result.as_ref().err().cloned();
                     self.notice = result.as_ref().err().cloned();
-                    return Some(if result.is_ok() { 1 } else { 4 });
+                    return Some(if result.is_ok() {
+                        ServiceCue::Navigate
+                    } else {
+                        ServiceCue::Error
+                    });
                 }
                 if input == Some(Menu) {
                     state.draft.keymap = Default::default();
                     state.draft.button_map = [0, 1, 2, 3, 4, 5, 6];
                     state.binding_message = Some("Default keymap restored.".into());
-                    return Some(2);
+                    return Some(ServiceCue::Confirm);
                 }
             }
             Focus::ForgetArtes { yes } => {
                 if horizontal || vertical {
                     state.focus = Focus::ForgetArtes { yes: !yes };
-                    return Some(1);
+                    return Some(ServiceCue::Navigate);
                 }
                 if input == Some(Confirm) {
                     if yes {
@@ -721,7 +734,7 @@ impl Menu {
                     } else {
                         state.cancel_forgetting();
                     }
-                    return Some(2);
+                    return Some(ServiceCue::Confirm);
                 }
             }
         }
