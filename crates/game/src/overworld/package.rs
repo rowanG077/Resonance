@@ -9,7 +9,7 @@ use resonance_content::{
     prepared::Files,
 };
 use resonance_events::{PersistentState, ResourceLibrary};
-use std::{collections::BTreeSet, sync::Arc};
+use std::sync::Arc;
 use symphonia_script::Program;
 
 pub struct Prepared {
@@ -18,7 +18,6 @@ pub struct Prepared {
     pub resources: Arc<ResourceLibrary>,
     program: Arc<Program>,
     story_rules: Arc<super::scripts::Rules>,
-    pub skits: Arc<std::collections::BTreeMap<u16, crate::skit::Prepared>>,
 }
 
 impl Prepared {
@@ -26,30 +25,49 @@ impl Prepared {
         definition: Package,
         files: Arc<Files>,
         skits: Arc<resonance_content::skit::SkitCatalog>,
-        mut available_fields: BTreeSet<u32>,
+        available_fields: resonance_content::field::document::Catalogue,
         programs: &crate::screen_resources::Programs,
     ) -> Result<Self> {
         definition.validate_content(|path| files.contains_key(path))?;
         let data = Arc::new(resonance_content::session::SessionData::load(&files)?);
         skits.validate()?;
-        available_fields.insert(3000);
+        let text = Arc::new(data.game_text(files.diagnostics())?);
         let resources = Arc::new(ResourceLibrary {
+            library: files.library().cloned(),
             menu_data: data.rules.clone(),
             session_data: Some(data),
-            text: Arc::new(resonance_content::session::GameText::load(&files)?),
+            text,
             skits: Some(skits),
             messages: files.json_or_default(definition.messages.as_deref())?,
-            actor_names: ResourceLibrary::character_names(),
             fields: available_fields,
             ..Default::default()
         });
         let program = programs.program(&files, &definition.script)?;
-        let skits = Arc::new(crate::skit::Prepared::load(
-            resources.skits.clone().unwrap(),
-            &files,
-            &resources,
-            programs,
-        )?);
+        for location in definition.landmarks.worlds.iter().flatten() {
+            if let Some(resonance_content::overworld::landmarks::LocationEvent::Task { function }) =
+                &location.event
+            {
+                let module = program
+                    .authored()
+                    .context("authored landmark task requires an authored world program")?;
+                let task = module
+                    .functions
+                    .iter()
+                    .find(|task| &task.name == function)
+                    .with_context(|| format!("landmark task {function} is missing"))?;
+                anyhow::ensure!(
+                    task.is_task && task.results == 0,
+                    "landmark handler must be a task without a result: {function}"
+                );
+                symphonia_script_vm::Vm::validate_values(
+                    &program,
+                    task.entry,
+                    &[ResourceLibrary::asset(&location.key), 0.into()],
+                )
+                .with_context(|| format!("landmark {} task {function}", location.key))?;
+            }
+        }
+
         let story_rules =
             super::scripts::Rules::prepare(&mut Default::default(), &files.script_sources()?)?;
         Ok(Self {
@@ -58,8 +76,65 @@ impl Prepared {
             files,
             resources,
             program,
-            skits,
         })
+    }
+
+    /// Validate the actual completion placement against its staged persistent state.
+    pub fn validate_destination(
+        &self,
+        destination: &resonance_events::SceneDestination,
+        persistent: &PersistentState,
+    ) -> Result<()> {
+        let library = self.files.library().context("world namespace missing")?;
+        let party = persistent
+            .party
+            .as_ref()
+            .context("world destination party missing")?;
+        let state = match destination {
+            resonance_events::SceneDestination::Field {
+                field,
+                position,
+                heading,
+            } => {
+                library
+                    .catalogue::<resonance_content::field::document::Definition>()?
+                    .get(field)?;
+                anyhow::ensure!(
+                    position.iter().chain([heading]).all(|n| n.is_finite()),
+                    "invalid field destination"
+                );
+                return Ok(());
+            }
+            resonance_events::SceneDestination::ResumeWorld => party
+                .travel
+                .overworld
+                .clone()
+                .context("world resume has no return position")?,
+            resonance_events::SceneDestination::Landmark { key, direction } => {
+                let mut locations = Locations::new(
+                    Arc::new(self.definition.landmarks.clone()),
+                    self.story_rules.clone(),
+                )?;
+                locations.refresh(&Progress::new(
+                    &persistent.memory,
+                    party,
+                    &persistent.event_flags,
+                    &persistent.script_state,
+                    library,
+                ))?;
+                super::entry::resolve(
+                    &locations,
+                    &self.definition.movement,
+                    party.travel.overworld.as_ref(),
+                    key,
+                    *direction,
+                )?
+            }
+        };
+        state.validate_shape()?;
+        let assets = self.assets(state.world, persistent)?;
+        super::Session::prepare_travel(&assets, state, true)?;
+        Ok(())
     }
 
     /// Both collision and presentation use this selection, including destroyed
@@ -79,6 +154,7 @@ impl Prepared {
             party,
             &persistent.event_flags,
             &persistent.script_state,
+            self.files.library().context("world namespace missing")?,
         );
         locations.refresh(&progress)?;
         let alternates = self
@@ -100,35 +176,94 @@ impl Prepared {
             .collect()
     }
 
-    pub fn assets(&self, world: World, persistent: &PersistentState) -> Result<Arc<Assets>> {
-        let terrain = self
-            .terrain(world, persistent)?
-            .into_iter()
+    /// Build collision from the same selected tiles used to draw this world.
+    pub fn collision(
+        &self,
+        tiles: &[(TileCoordinate, &TileResources)],
+    ) -> Result<collision::Terrain> {
+        let meshes = tiles
+            .iter()
             .map(|(coordinate, resources)| {
-                Ok((coordinate, collision::Mesh::new(&resources.ground)?))
+                Ok((*coordinate, collision::Mesh::new(&resources.ground)?))
             })
             .collect::<Result<Vec<_>>>()?;
+        collision::Terrain::new(meshes, self.definition.movement.collision)
+    }
+
+    pub fn assets(&self, world: World, persistent: &PersistentState) -> Result<Arc<Assets>> {
+        let terrain = self.collision(&self.terrain(world, persistent)?)?;
         Ok(Arc::new(Assets {
             files: self.files.clone(),
             world,
-            terrain: Arc::new(collision::Terrain::new(
-                terrain,
-                self.definition.movement.collision,
-            )?),
+            terrain: Arc::new(terrain),
             rules: Arc::new(super::Rules::new(self.definition.encounters.clone())?),
             movement: Arc::new(self.definition.movement.clone()),
             landmarks: Arc::new(self.definition.landmarks.clone()),
             program: self.program.clone(),
             story_rules: self.story_rules.clone(),
             resources: self.resources.clone(),
-            skits: self.skits.clone(),
+            rheairds_item: self.definition.rheairds_item.clone(),
         }))
     }
 }
 
+/// Reuse the scene's actual namespace and collision fixture for completion/lifecycle tests.
+#[cfg(test)]
+pub(super) fn test_prepared(assets: &Assets) -> Result<Prepared> {
+    use resonance_content::overworld::{
+        TILE_COLUMNS, TILE_ROWS, TerrainSurface, TerrainTile, Visuals,
+    };
+    let tiles = || {
+        (0..TILE_ROWS)
+            .flat_map(|row| {
+                (0..TILE_COLUMNS).map(move |column| {
+                    let resources = TileResources {
+                        ground: vec![collision::tests::rectangle(
+                            TerrainSurface::Grassland,
+                            [-3200.; 2],
+                            [3200.; 2],
+                            0.,
+                        )],
+                        parts: vec![],
+                    };
+                    TerrainTile {
+                        column: column as u8,
+                        row: row as u8,
+                        base: resources.clone(),
+                        alternate: Some(resources),
+                    }
+                })
+            })
+            .collect()
+    };
+    let sky = super::landmarks::tests::marker(0, 1);
+    Ok(Prepared {
+        definition: Arc::new(Package {
+            script: "world/scenario.sym".into(),
+            messages: None,
+            movement: (*assets.movement).clone(),
+            encounters: assets.rules.0.clone(),
+            landmarks: (*assets.landmarks).clone(),
+            worlds: [tiles(), tiles()],
+            visuals: Visuals {
+                dust: Default::default(),
+                models: Default::default(),
+                native_actors: Default::default(),
+                skies: [sky.clone(), sky],
+                cinematics: Default::default(),
+            },
+            rheairds_item: assets.rheairds_item.clone(),
+        }),
+        files: assets.files.clone(),
+        resources: assets.resources.clone(),
+        program: assets.program.clone(),
+        story_rules: assets.story_rules.clone(),
+    })
+}
+
 #[cfg(test)]
 mod tests {
-    use super::super::landmarks::tests::Global;
+    use super::super::landmarks::tests::{Global, location};
     use super::*;
     use resonance_content::overworld::Interaction;
     #[test]
@@ -139,7 +274,7 @@ mod tests {
                 super::super::scripts::fixture(),
             )
             .unwrap();
-            if let Some(appearance) = locations.appearances.get_mut(&blocked) {
+            if let Some(appearance) = locations.appearances.get_mut(&location(blocked)) {
                 appearance.interaction = Interaction::Blocked;
             }
             let mut progress = super::super::landmarks::tests::progress();
