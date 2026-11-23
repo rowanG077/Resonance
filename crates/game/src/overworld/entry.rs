@@ -1,6 +1,7 @@
 //! Field exits place the player outside an authored world landmark.
+use super::travel::is_airborne;
 use super::{
-    Position, World,
+    Position,
     landmarks::Locations,
     travel::{Mount, State},
 };
@@ -12,23 +13,13 @@ pub(super) fn resolve(
     locations: &Locations,
     parameters: &MovementParameters,
     previous: Option<&State>,
-    id: u16,
+    key: &resonance_content::overworld::landmarks::Key,
     direction: i16,
 ) -> Result<State> {
-    if id == 0 {
-        return previous
-            .cloned()
-            .context("world resume has no saved location");
-    }
-    ensure!(id < 513, "world cinematic {id} requires its scripted scene");
     let landmark = locations
-        .definition(id)
+        .definition(key)
         .context("world return landmark is missing")?;
-    let world = if id < 256 {
-        World::Sylvarant
-    } else {
-        World::TetheAlla
-    };
+    let world = landmark.world;
     let mut state = previous.cloned().unwrap_or(State {
         world,
         position: Position::from_map([0.; 3])?,
@@ -56,7 +47,7 @@ pub(super) fn resolve(
         }
         EntryPlacement::Perimeter { allow_disabled } => {
             if allow_disabled
-                || locations.appearance(id).unwrap().interaction != Interaction::Disabled
+                || locations.appearance(key).unwrap().interaction != Interaction::Disabled
             {
                 let radius = (landmark.radius + 100.).trunc();
                 let diagonal = (radius / 2.0f32.sqrt()).trunc();
@@ -102,7 +93,7 @@ pub(super) fn resolve(
     }
     // World initialization starts flight at 300, then the controller resolves
     // clearance against the ground on its first update (including Exire).
-    state.altitude = if state.mount.airborne() {
+    state.altitude = if is_airborne(state.mount) {
         parameters.flight_clearance
     } else {
         state.position.map()[2]
@@ -118,7 +109,8 @@ fn quantize(angle: f32, steps: f32) -> f32 {
 mod tests {
     use super::*;
     use crate::overworld::{
-        landmarks::tests::definitions,
+        World,
+        landmarks::tests::{definitions, location},
         travel::tests::{parameters, state},
     };
     use std::sync::Arc;
@@ -150,7 +142,7 @@ mod tests {
             data.worlds
                 .iter_mut()
                 .flatten()
-                .find(|entry| entry.id == id)
+                .find(|entry| entry.key == location(id))
                 .unwrap()
                 .entry_overrides
                 .push(serde_json::from_value(json).unwrap());
@@ -172,15 +164,21 @@ mod tests {
             (5, [647., 1647., 0.]),
             (6, [1000., 1500., 0.]),
         ] {
-            let next = resolve(&locations, &parameters(), Some(&previous), 1, direction)?;
+            let next = resolve(
+                &locations,
+                &parameters(),
+                Some(&previous),
+                &location(1),
+                direction,
+            )?;
             assert_eq!(next.position.map(), expected);
             assert_eq!(next.mount, Mount::Noishe);
         }
         assert_eq!(
-            resolve(&locations, &parameters(), Some(&previous), 0, 0)?,
+            resolve(&locations, &parameters(), Some(&previous), &location(2), 0)?,
             previous
         );
-        assert!(resolve(&locations, &parameters(), None, 0, 0).is_err());
+        assert!(resolve(&locations, &parameters(), None, &location(2), 0).is_err());
         Ok(())
     }
 
@@ -191,20 +189,20 @@ mod tests {
             crate::overworld::scripts::fixture(),
         )?;
         let p = parameters();
-        let iselia = resolve(&locations, &p, None, 2, 6)?;
+        let iselia = resolve(&locations, &p, None, &location(2), 6)?;
         assert_eq!(iselia.position.map(), [9770., 24160., 0.]);
         assert_eq!(iselia.camera_yaw, 3.125);
-        let tower = resolve(&locations, &p, None, 280, 0)?;
+        let tower = resolve(&locations, &p, None, &location(280), 0)?;
         assert_eq!(tower.world, World::TetheAlla);
         assert_eq!(tower.position.map(), [36930., 23915., 0.]);
         let on_foot = state(Mount::Foot);
-        for (location, height) in [(266, 500.), (304, 0.)] {
-            let flight = resolve(&locations, &p, Some(&on_foot), location, 0)?;
+        for (id, height) in [(266, 500.), (304, 0.)] {
+            let flight = resolve(&locations, &p, Some(&on_foot), &location(id), 0)?;
             assert_eq!(flight.mount, Mount::Rheairds);
             assert_eq!(flight.position.map()[2], height);
             assert_eq!(flight.altitude, 300.);
         }
-        let bridge = resolve(&locations, &p, None, 264, 0)?;
+        let bridge = resolve(&locations, &p, None, &location(264), 0)?;
         assert_eq!(bridge.mount, Mount::Ship);
         Ok(())
     }
@@ -221,14 +219,14 @@ mod tests {
         let locations =
             Locations::new(Arc::new(data.clone()), crate::overworld::scripts::fixture())?;
         let previous = state(Mount::Foot);
-        let next = resolve(&locations, &parameters(), Some(&previous), 1, 6)?;
+        let next = resolve(&locations, &parameters(), Some(&previous), &location(1), 6)?;
         assert_eq!(next.position.map(), [1111., 2222., 7.]);
         assert_eq!(next.mount, Mount::Noishe);
         assert_eq!(next.altitude, 7.);
         // The source landmark no longer has its former special case.
-        assert!(resolve(&locations, &parameters(), None, 2, 6).is_err());
+        assert!(resolve(&locations, &parameters(), None, &location(2), 6).is_err());
         // A nonmatching direction still respects a disabled entrance.
-        let retained = resolve(&locations, &parameters(), Some(&previous), 1, 5)?;
+        let retained = resolve(&locations, &parameters(), Some(&previous), &location(1), 5)?;
         assert_eq!(retained.position, previous.position);
         assert_eq!(retained.mount, previous.mount);
         data.worlds[0][0].entry_overrides.push(rule);

@@ -20,24 +20,28 @@ fn root() -> PathBuf {
 #[ignore = "requires a current named library; set RESONANCE_ASSETS"]
 fn original_world_script_initializes_and_routes_all_landmark_handlers() -> Result<()> {
     use resonance_events::{EventRuntime, GameWorld, party::Party};
-    use std::sync::Arc;
-    use symphonia_script::{Program, Width};
+    use symphonia_script::Width;
     let prepared = prepare_world(&root())?;
+    let library = prepared
+        .files
+        .library()
+        .context("world fixture namespace missing")?;
     let data = prepared
         .resources
         .session_data
         .as_ref()
         .context("missing session data")?
         .clone();
-    let bytes = prepared.files.read(&prepared.definition.script)?;
-    let program = Arc::new(Program::decode(&bytes)?);
+    let bytes = resonance_content::scenario::read(&prepared.files, &prepared.definition.script)?;
+    let program =
+        resonance_content::scenario::program(&prepared.files, &prepared.definition.script)?;
     let resources = prepared.resources.clone();
     let mut party = Party::new(&data, Default::default())?;
-    party.items.insert(55, 1);
+    party.items.insert(library.native_key(55)?, 1);
     party.travel.sorcerers_ring = resonance_events::ring::SorcerersRing::Lightning(
         resonance_events::ring::LightningColor::Red,
     );
-    party.travel.saved_formation = vec![1];
+    party.travel.saved_formation = vec![library.native_key(1)?];
     let start = |story| -> Result<EventRuntime> {
         let mut memory = symphonia_script_vm::Memory::default();
         memory.write(0x40, Width::S32, story)?;
@@ -56,15 +60,15 @@ fn original_world_script_initializes_and_routes_all_landmark_handlers() -> Resul
     );
     assert!(party.travel.saved_formation.is_empty());
     assert_eq!(first.world.event_flags, [900].into());
-    assert!(first.enter_landmark(1, 6)?);
-    assert!(!first.enter_landmark(2, 0)?);
+    assert!(first.enter_landmark(&library.native_key(1)?, 6)?);
+    assert!(!first.enter_landmark(&library.native_key(2)?, 0)?);
     first.step()?;
     let destination = first
         .world
         .field_transition
         .as_ref()
         .context("Dirk's House did not request a field")?;
-    assert_eq!(destination.map, 372);
+    assert_eq!(destination.map, library.native_key(372)?);
     assert_eq!(destination.position, [-540., -333., 0.]);
     assert_eq!(destination.heading, 126.);
     assert!(destination.camera.is_some());
@@ -75,7 +79,7 @@ fn original_world_script_initializes_and_routes_all_landmark_handlers() -> Resul
             for direction in [0, 2, 4, 6] {
                 let mut runtime = start(story)?;
                 ensure!(
-                    runtime.enter_landmark(record.key as u16, direction)?,
+                    runtime.enter_landmark(&library.native_key(record.key)?, direction)?,
                     "landmark {} unavailable",
                     record.key
                 );
@@ -120,6 +124,22 @@ fn original_worlds_prepare_every_base_and_alternate_tile() -> Result<()> {
     for world in &package.worlds {
         let mut tiles = Vec::new();
         for tile in world {
+            if let Some(alternate) = &tile.alternate {
+                let base_images: std::collections::BTreeSet<_> = tile
+                    .base
+                    .parts
+                    .iter()
+                    .flat_map(|part| &part.textures)
+                    .collect();
+                for image in alternate.parts.iter().flat_map(|part| &part.textures) {
+                    ensure!(
+                        !base_images.contains(image),
+                        "terrain ({}, {}) shares {image} between base and alternate",
+                        tile.column,
+                        tile.row
+                    );
+                }
+            }
             for (variant, asset) in std::iter::once(&tile.base)
                 .chain(&tile.alternate)
                 .enumerate()
@@ -172,8 +192,12 @@ fn original_worlds_prepare_every_base_and_alternate_tile() -> Result<()> {
 #[ignore = "requires cooked original assets; set RESONANCE_ASSETS or cook local/all-assets"]
 fn original_encounters_select_iselia_groups_and_the_later_tethealla_table() -> Result<()> {
     let root = root();
+    let library = Library::open(&root, &[])?;
     let tables = world_package(&root)?.encounters;
-    let region_zero = tables.area_grids[1]
+    let region_zero = tables
+        .definition()
+        .tethe_alla
+        .grid
         .iter()
         .enumerate()
         .find_map(|(row, cells)| {
@@ -205,7 +229,12 @@ fn original_encounters_select_iselia_groups_and_the_later_tethealla_table() -> R
         .unwrap();
     assert_eq!(
         (first.group, second.group, first.arena, first.area),
-        (501, 502, 1, 0)
+        (
+            library.native_key(501)?,
+            library.native_key(502)?,
+            library.native_key(1)?,
+            0
+        )
     );
     assert!(
         encounters
@@ -240,7 +269,7 @@ fn original_encounters_select_iselia_groups_and_the_later_tethealla_table() -> R
             )
             .unwrap()
             .group,
-        500
+        library.native_key(500)?
     );
     let position = Position::from_map(region_zero)?;
     let before = encounters
@@ -263,7 +292,12 @@ fn original_encounters_select_iselia_groups_and_the_later_tethealla_table() -> R
         .unwrap();
     assert_eq!(
         (before.group, after.group, before.arena, after.arena),
-        (631, 646, 7, 7)
+        (
+            library.native_key(631)?,
+            library.native_key(646)?,
+            library.native_key(7)?,
+            library.native_key(7)?
+        )
     );
     Ok(())
 }
@@ -274,7 +308,7 @@ fn original_world_package_enters_towns_and_restores_travel_without_filesystem_re
 {
     use resonance_events::{PersistentState, party::Party};
     use resonance_game::overworld::{
-        Input, Prompt, Session,
+        Checkpoint, Input, Prompt, Session,
         travel::{Mount, State},
     };
     let root = PathBuf::from(
@@ -310,15 +344,17 @@ fn original_world_package_enters_towns_and_restores_travel_without_filesystem_re
                 mount: Mount::Foot,
                 altitude: 0.,
             };
-            let mut session =
-                Session::enter(assets.clone(), state, persistent, Default::default())?;
+            let mut session = Session::enter(assets, state, persistent, Default::default())?;
             let checkpoint = session.checkpoint()?;
             let bytes = serde_json::to_vec(&checkpoint)?;
-            let restored = Session::restore(assets, serde_json::from_slice(&bytes)?)?;
+            let decoded: Checkpoint = serde_json::from_slice(&bytes)?;
+            let restored = decoded.restore(&prepared.resources, |world, progress| {
+                prepared.assets(world, progress)
+            })?;
             assert_eq!(restored.travel.state(), session.travel.state());
             session.step(Input::default())?;
             assert!(
-                matches!(session.prompt(),Some(Prompt::Enter {location,..}) if *location == landmark.id)
+                matches!(session.prompt(),Some(Prompt::Enter {location,..}) if *location == landmark.key)
             );
             session.step(Input {
                 confirm: true,
@@ -469,10 +505,10 @@ fn original_world_enemy_symbols_spawn_and_publish_native_encounters() -> Result<
         assert!(session.encounter_symbol(symbol.position, symbol.variant)?);
         let request = session.events.world.battle_request.take().unwrap();
         assert_eq!(
-            (&request.setup.encounter, request.setup.arena),
+            (&request.setup.encounter, &request.setup.arena),
             (
                 &resonance_events::battle::Encounter::Pool(expected.group),
-                u16::from(expected.arena)
+                &expected.arena
             )
         );
         let tick = session.events.tick();
@@ -541,10 +577,7 @@ fn original_world_enemy_symbols_spawn_and_publish_native_encounters() -> Result<
 /// Semantic world checks use the current public documents and dependency discovery.
 fn prepare_world(root: &std::path::Path) -> Result<resonance_game::overworld::Prepared> {
     use resonance_content::{
-        diagnostics::Diagnostics,
-        library::{FIELDS, Library},
-        preparation,
-        prepared::Files,
+        diagnostics::Diagnostics, library::Library, preparation, prepared::Files,
     };
     let mut snapshot = Library::open(root, &[])?.snapshot();
     let diagnostics = Diagnostics::new(true);
@@ -554,17 +587,13 @@ fn prepare_world(root: &std::path::Path) -> Result<resonance_game::overworld::Pr
         &mut snapshot,
         &|| false,
     )?);
-    let fields = snapshot
-        .mappings(FIELDS)?
-        .iter()
-        .map(|(id, _)| id)
-        .collect();
+    let programs = resonance_game::screen_resources::capture(
+        &mut snapshot,
+        [world.script.as_str()],
+        &diagnostics,
+        &|| false,
+    )?;
     let files = std::sync::Arc::new(Files::from_snapshot(snapshot, || false, diagnostics)?);
-    resonance_game::overworld::Prepared::from_prepared(
-        world,
-        files,
-        skits,
-        fields,
-        &Default::default(),
-    )
+    let fields = files.catalogue()?.clone();
+    resonance_game::overworld::Prepared::from_prepared(world, files, skits, fields, &programs)
 }
