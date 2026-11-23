@@ -1,5 +1,6 @@
 use super::*;
 use resonance_content::{menu_data::Shop, overworld::Landmark};
+use symphonia_constants::ServiceCue;
 
 pub const LOCATION_ROWS: usize = 9;
 pub const ITEM_ROWS: usize = 8;
@@ -67,7 +68,11 @@ impl Menu {
     pub fn map_description(&self) -> u16 {
         if self.world_map.focus == Focus::Items {
             self.map_shop()
-                .and_then(|(_, shop)| shop.items.get(self.world_map.item).copied())
+                .and_then(|(_, shop)| {
+                    shop.items()
+                        .get(self.world_map.item)
+                        .and_then(|key| self.resources.as_ref()?.data.item_ui_handle(key).ok())
+                })
                 .unwrap_or(0)
         } else {
             0
@@ -81,22 +86,30 @@ impl Menu {
             fade_description(&mut map.description_fade, map.description_previous != item);
     }
 
-    pub fn map_locations(&self) -> Vec<(u16, &Landmark)> {
+    pub fn map_locations(&self) -> Vec<(resonance_content::overworld::landmarks::Key, &Landmark)> {
         let travel = &self.party().travel;
         let data = &self.resources.as_ref().unwrap().data;
-        data.world_map
+        let mut locations: Vec<_> = data
+            .world_map
             .locations
             .iter()
             .filter(|&(id, location)| {
-                id / 256 == u16::from(self.world_map.world)
+                location.world
+                    == if self.world_map.world == 0 {
+                        resonance_content::overworld::World::Sylvarant
+                    } else {
+                        resonance_content::overworld::World::TetheAlla
+                    }
                     && location.map_listed
                     && travel.visited_locations.contains(id)
             })
-            .map(|(&id, location)| (id, location))
-            .collect()
+            .map(|(id, location)| (id.clone(), location))
+            .collect();
+        locations.sort_by(|(a_key, a), (b_key, b)| (a.order, a_key).cmp(&(b.order, b_key)));
+        locations
     }
 
-    pub fn map_shops(&self) -> &[u8] {
+    pub fn map_shops(&self) -> &[resonance_content::menu_data::world_map::ShopKey] {
         self.map_locations()
             .get(self.world_map.location)
             .map_or(&[], |(_, location)| {
@@ -104,15 +117,15 @@ impl Menu {
             })
     }
 
-    pub fn map_shop(&self) -> Option<(u8, &Shop)> {
-        let &id = self.map_shops().get(self.world_map.shop)?;
+    pub fn map_shop(&self) -> Option<(resonance_content::menu_data::world_map::ShopKey, &Shop)> {
+        let id = self.map_shops().get(self.world_map.shop)?;
         Some((
-            id,
-            &self.resources.as_ref().unwrap().data.world_map.shops[usize::from(id)],
+            id.clone(),
+            &self.resources.as_ref().unwrap().data.world_map.shops[id],
         ))
     }
 
-    pub(super) fn step_world_map(&mut self, input: Input) -> Option<i16> {
+    pub(super) fn step_world_map(&mut self, input: Input) -> Option<ServiceCue> {
         use MenuAction::*;
         let [up, down, page_up, page_down] =
             [Up, Down, PageUp, PageDown].map(|action| input == Some(action));
@@ -141,7 +154,7 @@ impl Menu {
         }
         if input == Some(Details) {
             self.item_statistics = !self.item_statistics;
-            return Some(1);
+            return Some(ServiceCue::Navigate);
         }
         if input == Some(Cancel) {
             match self.world_map.focus {
@@ -149,13 +162,13 @@ impl Menu {
                 Focus::Shops => self.world_map.focus = Focus::Locations,
                 Focus::Items => self.world_map.focus = Focus::Shops,
             }
-            return Some(3);
+            return Some(ServiceCue::Cancel);
         }
         if input == Some(Confirm) {
             match self.world_map.focus {
                 Focus::Locations => {
                     if self.map_shops().is_empty() {
-                        return Some(4);
+                        return Some(ServiceCue::Error);
                     }
                     self.world_map.focus = Focus::Shops;
                     self.world_map.shop = 0;
@@ -163,7 +176,7 @@ impl Menu {
                 Focus::Shops => {
                     let (id, _) = self.map_shop()?;
                     if !self.party().travel.visited_shops.contains(&id) {
-                        return Some(4);
+                        return Some(ServiceCue::Error);
                     }
                     self.world_map.focus = Focus::Items;
                     self.world_map.item = 0;
@@ -171,12 +184,12 @@ impl Menu {
                 }
                 Focus::Items => return None,
             }
-            return Some(2);
+            return Some(ServiceCue::Confirm);
         }
         let count = match self.world_map.focus {
             Focus::Locations => self.map_locations().len(),
             Focus::Shops => self.map_shops().len(),
-            Focus::Items => self.map_shop()?.1.items.len(),
+            Focus::Items => self.map_shop()?.1.items().len(),
         };
         let map = &mut self.world_map;
         let mut unused = 0;
@@ -191,12 +204,12 @@ impl Menu {
             let delta = visible.min(*first);
             *row -= delta;
             *first -= delta;
-            return Some(38);
+            return Some(ServiceCue::Page);
         }
         if page_down && first.saturating_add(visible) < count {
             *first += visible;
             *row = (*row + visible).min(count - 1);
-            return Some(38);
+            return Some(ServiceCue::Page);
         }
         if up {
             *row = row.saturating_sub(1);
@@ -212,6 +225,6 @@ impl Menu {
             Focus::Items => map.item_scroll = scroll,
             Focus::Shops => {}
         }
-        changed.then_some(1)
+        changed.then_some(ServiceCue::Navigate)
     }
 }

@@ -1,5 +1,6 @@
 use super::*;
 use items::Description;
+use symphonia_constants::ServiceCue;
 
 pub const COLUMNS: usize = 3;
 pub const VISIBLE: usize = 24;
@@ -88,22 +89,22 @@ impl Menu {
             .items
             .iter()
             .enumerate()
-            .filter_map(|(id, item)| {
+            .filter_map(|(id, (key, item))| {
                 if item.inventory_category() != Some(category) {
                     return None;
                 }
                 total += 1;
                 party
                     .found_items
-                    .contains(&(id as u16))
-                    .then_some(id as u16)
+                    .contains(key)
+                    .then(|| menu_data::ui_handle(id).expect("admitted item table"))
             })
             .collect::<Vec<_>>();
         self.sort_items(&mut items, category);
         (items, total)
     }
 
-    pub(super) fn step_collection(&mut self, input: Input) -> Option<i16> {
+    pub(super) fn step_collection(&mut self, input: Input) -> Option<ServiceCue> {
         use MenuAction::*;
         let [left, right, up, down, page_up, page_down] =
             [Left, Right, Up, Down, PageUp, PageDown].map(|action| input == Some(action));
@@ -115,7 +116,7 @@ impl Menu {
         }
         if input == Some(Details) {
             self.item_statistics = !self.item_statistics;
-            return Some(1);
+            return Some(ServiceCue::Navigate);
         }
         if input == Some(Cancel) {
             if book.categories {
@@ -123,7 +124,7 @@ impl Menu {
             } else {
                 book.categories = true;
             }
-            return Some(3);
+            return Some(ServiceCue::Cancel);
         }
         if !book.categories && (matches!(input, Some(PreviousTab | NextTab)))
             || book.categories && (left || right)
@@ -136,32 +137,32 @@ impl Menu {
             book.category = (book.category + if previous { 7 } else { 1 }) % 8;
             book.row = 0;
             book.first = 0;
-            return Some(1);
+            return Some(ServiceCue::Navigate);
         }
         if book.categories {
             if down || input == Some(Confirm) {
                 book.categories = false;
                 book.row = 0;
                 book.first = 0;
-                return Some(2);
+                return Some(ServiceCue::Confirm);
             }
             return None;
         }
         if up && book.row < COLUMNS {
             book.categories = true;
-            return Some(1);
+            return Some(ServiceCue::Navigate);
         }
         let old = book.row;
         if page_up && book.first != 0 {
             let first = book.first.saturating_sub(VISIBLE);
             book.row -= book.first - first;
             book.first = first;
-            return Some(38);
+            return Some(ServiceCue::Page);
         }
         if page_down && book.first + VISIBLE < length {
             book.first += VISIBLE;
             book.row = (book.row + VISIBLE).min(length - 1);
-            return Some(38);
+            return Some(ServiceCue::Page);
         }
         if left {
             book.row = book.row.saturating_sub(1);
@@ -181,6 +182,6 @@ impl Menu {
             .min(book.row / COLUMNS * COLUMNS)
             .max((book.row / COLUMNS * COLUMNS).saturating_sub(VISIBLE - COLUMNS));
         book.scroll = (book.first as isize - first as isize).signum() as i8;
-        (old != book.row).then_some(1)
+        (old != book.row).then_some(ServiceCue::Navigate)
     }
 }

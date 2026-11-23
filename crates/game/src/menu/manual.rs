@@ -1,5 +1,6 @@
 use super::*;
 use resonance_content::menu_data::{ManualChapter, ManualTopic};
+use symphonia_constants::ServiceCue;
 
 #[derive(Clone, Default, serde::Serialize)]
 pub struct Manual {
@@ -13,7 +14,7 @@ pub struct Manual {
 impl Menu {
     pub fn manual_data(&self) -> anyhow::Result<&menu_data::TrainingManual> {
         self.manual_data
-            .as_ref()
+            .as_deref()
             .context("manual page has not been prepared")
     }
 
@@ -54,7 +55,7 @@ impl Menu {
             })
             .collect()
     }
-    pub(super) fn step_manual(&mut self, input: Input) -> Option<i16> {
+    pub(super) fn step_manual(&mut self, input: Input) -> Option<ServiceCue> {
         use MenuAction::*;
         let [up, down, page_up, page_down] =
             [Up, Down, PageUp, PageDown].map(|action| input == Some(action));
@@ -64,7 +65,7 @@ impl Menu {
             } else {
                 self.manual.page_closing = true;
             }
-            return Some(3);
+            return Some(ServiceCue::Cancel);
         }
         let chapters = self.manual_chapters();
         let (_, topics) = chapters.get(self.manual.chapter)?;
@@ -84,7 +85,7 @@ impl Menu {
             state.reading = true;
             state.topic = 0;
             state.paragraph = 0;
-            return Some(2);
+            return Some(ServiceCue::Confirm);
         }
         if (up || down) && count > 1 {
             let row = if state.reading {
@@ -100,16 +101,16 @@ impl Menu {
             if state.reading {
                 state.paragraph = 0;
             }
-            return Some(1);
+            return Some(ServiceCue::Navigate);
         }
         if state.reading {
             if page_up && state.paragraph > 0 {
                 state.paragraph -= 1;
-                return Some(38);
+                return Some(ServiceCue::Page);
             }
             if page_down && state.paragraph + 1 < paragraphs {
                 state.paragraph += 1;
-                return Some(38);
+                return Some(ServiceCue::Page);
             }
         }
         None

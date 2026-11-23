@@ -47,7 +47,13 @@ impl MonsterList {
     }
 }
 impl Menu {
-    pub fn monster_records(&self) -> Vec<(&Monster, &MonsterKnowledge)> {
+    pub(super) fn monster_entries(
+        &self,
+    ) -> Vec<(
+        &resonance_content::monster::Key,
+        &Monster,
+        &MonsterKnowledge,
+    )> {
         let Some(book) = self
             .resources
             .as_ref()
@@ -55,18 +61,27 @@ impl Menu {
         else {
             return Vec::new();
         };
-        self.party()
+        let mut entries: Vec<_> = self
+            .party()
             .monsters
             .iter()
             .filter(|(_, knowledge)| knowledge.seen)
-            .map(|(&id, knowledge)| {
-                let record = &book.records[usize::from(id)];
+            .filter_map(|(key, knowledge)| {
+                let record = book.records.get(key)?;
                 assert!(
                     usize::from(knowledge.variant) < record.statistics.len(),
                     "monster knowledge references an uncooked variant"
                 );
-                (record, knowledge)
+                Some((key, record, knowledge))
             })
+            .collect();
+        entries.sort_by_key(|(key, record, _)| (record.number, *key));
+        entries
+    }
+    pub fn monster_records(&self) -> Vec<(&Monster, &MonsterKnowledge)> {
+        self.monster_entries()
+            .into_iter()
+            .map(|(_, record, knowledge)| (record, knowledge))
             .collect()
     }
     pub fn monster(&self) -> Option<(&Monster, &MonsterKnowledge)> {
@@ -81,7 +96,7 @@ impl Menu {
         &mut self,
         input: Input,
         preview_direction: [f32; 2],
-    ) -> Option<i16> {
+    ) -> Option<ServiceCue> {
         use MenuAction::*;
         let [left, right, up, down, page_up, page_down] =
             [Left, Right, Up, Down, PageUp, PageDown].map(|action| input == Some(action));
@@ -112,7 +127,7 @@ impl Menu {
             } else {
                 book.view.page_closing = true;
             }
-            return Some(3);
+            return Some(ServiceCue::Cancel);
         }
         if count == 0 {
             return None;
@@ -124,7 +139,7 @@ impl Menu {
                     book.variant = 0;
                 }
                 book.listing = false;
-                return Some(2);
+                return Some(ServiceCue::Confirm);
             }
             let old = book.list_row;
             let first = book.first;
@@ -132,12 +147,12 @@ impl Menu {
                 let first = book.first.saturating_sub(VISIBLE);
                 book.list_row -= book.first - first;
                 book.first = first;
-                return Some(38);
+                return Some(ServiceCue::Page);
             }
             if page_down && book.first + VISIBLE < count {
                 book.first += VISIBLE;
                 book.list_row = (book.list_row + VISIBLE).min(count - 1);
-                return Some(38);
+                return Some(ServiceCue::Page);
             }
             if up {
                 book.list_row = book.list_row.saturating_sub(1);
@@ -152,7 +167,7 @@ impl Menu {
             if book.first != first {
                 book.scroll = (book.first as isize - first as isize).signum() as i8;
             }
-            return (old != book.list_row).then_some(1);
+            return (old != book.list_row).then_some(ServiceCue::Navigate);
         }
         if input == Some(Alternate) {
             book.listing = true;
@@ -161,7 +176,7 @@ impl Menu {
                 .first
                 .min(book.row)
                 .max((book.row + 1).saturating_sub(VISIBLE));
-            return Some(1);
+            return Some(ServiceCue::Navigate);
         }
         if input != Some(Details) {
             book.yaw = (book.yaw + preview_step(preview_direction[0])).rem_euclid(360.);
@@ -188,6 +203,6 @@ impl Menu {
         } else if down {
             book.variant = (book.variant + 1).min(maximum);
         }
-        (old != (book.row, book.variant)).then_some(1)
+        (old != (book.row, book.variant)).then_some(ServiceCue::Navigate)
     }
 }
