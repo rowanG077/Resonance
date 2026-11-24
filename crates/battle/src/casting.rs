@@ -14,11 +14,11 @@ impl crate::prepare::BattleResources {
 }
 
 /// An ordinary cast can become a prepared spell after its training requirements are met.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct CastReplacement {
     pub input: crate::ActionKey,
     pub output: crate::ActionKey,
-    pub required_uses: &'static [(crate::TechniqueId, u16)],
+    pub required_uses: Vec<(crate::TechniqueId, u16)>,
     pub trigger: CastReplacementTrigger,
 }
 
@@ -146,6 +146,7 @@ pub struct CastingThreat {
 
 #[derive(Debug, Clone)]
 pub struct CastingDefinition {
+    pub release_voice: Option<crate::Sound>,
     /// Replace the actor's idle hit armor when this cast begins.
     pub armor: Option<u8>,
     pub duration: u32,
@@ -171,6 +172,8 @@ pub struct CastingDefinition {
 pub enum CastReleasePose {
     #[default]
     Ordinary,
+    /// A scene-local gesture, independent of native common-motion roles and control mode.
+    Authored(Option<crate::AttackPose>),
     /// Begin while chanting; resident spells wait for payment and gesture completion.
     Anticipated {
         release: Option<crate::AttackPose>,
@@ -188,7 +191,10 @@ pub enum CastReleasePose {
 impl Battle {
     fn replace_cast(&mut self, sequence: &mut crate::action::Sequence) {
         let actor = sequence.actor;
-        let Some(rule) = self.prepared.actor_setup[actor.index()].cast_replacement else {
+        let Some(rule) = self.prepared.actor_setup[actor.index()]
+            .cast_replacement
+            .clone()
+        else {
             return;
         };
         if sequence.unison
@@ -393,12 +399,17 @@ pub(crate) struct CastRun {
     pub(crate) remaining: u32,
     support_cursor: Option<crate::ControllerPort>,
     rhythm_presses: u8,
+    feedback_age: u32,
     incantation_pending: bool,
     stage: CastStage,
     definition: Arc<CastingDefinition>,
 }
 
 impl CastRun {
+    pub(crate) fn haste_eligible(&self) -> bool {
+        self.stage == CastStage::Chanting
+    }
+
     pub(crate) fn releasing(&self) -> bool {
         !matches!(self.stage, CastStage::Chanting | CastStage::Learning)
     }
@@ -476,9 +487,10 @@ impl CastRun {
         self.chant_effects(sequence, cues);
     }
 
-    fn chant_effects(&self, sequence: &crate::action::Sequence, cues: &mut Vec<Cue>) {
+    fn chant_effects(&mut self, sequence: &crate::action::Sequence, cues: &mut Vec<Cue>) {
         // Admission owns age zero; periodic artwork begins on the first casting update.
-        let elapsed = sequence.age.saturating_sub(1);
+        let elapsed = self.feedback_age;
+        self.feedback_age += 1;
         for (interval, phase, enabled) in [
             (CHARGED_EFFECT_INTERVAL, CastPhase::Charged, self.held),
             (CHANT_EFFECT_INTERVAL, CastPhase::Chanting, true),
@@ -593,6 +605,7 @@ impl CastRun {
                 battle.actors[target.index()].control_slot
             }),
             rhythm_presses: 0,
+            feedback_age: 0,
             stage: CastStage::Chanting,
             definition,
         }
@@ -620,7 +633,7 @@ impl CastRun {
             false
         } else {
             let owner = &battle.actors[actor.index()];
-            let quote = crate::tp::action_quote(owner, sequence.action, &sequence.definition);
+            let quote = battle.action_quote(actor, sequence.action);
             if u32::from(owner.tp) < quote {
                 battle.cancel_cast(actor, cues);
                 cues.push(Cue::Rejected {
@@ -646,10 +659,7 @@ impl CastRun {
                 self.stage = CastStage::Learning;
                 false
             } else {
-                let owner = &battle.actors[actor.index()];
-                let (amount, lucky) =
-                    crate::tp::commit_spell_cost(owner, quote, || battle.random.next_u16() % 100);
-                battle.actors[actor.index()].tp -= amount as u16;
+                let lucky = battle.pay_spell_cost(actor, quote);
                 // Storage retains the requested spell and its existing payment order.
                 if store {
                     let _ = battle.commit_cast_use(actor, requested, cues)?;
@@ -700,6 +710,13 @@ impl CastRun {
     ) -> Result<Progress> {
         let actor = sequence.actor;
         match self.release_gesture(battle, actor, sequence.unison) {
+            CastReleasePose::Authored(Some(pose)) => {
+                battle.request_pose(actor, Some(pose.motion), pose.playback());
+                self.held = false;
+                self.stage = CastStage::AnticipatedRelease;
+                return Ok(Progress::Casting);
+            }
+            CastReleasePose::Authored(None) => {}
             CastReleasePose::Anticipated {
                 release,
                 release_loop_start,
@@ -758,6 +775,7 @@ impl CastRun {
         if battle.actors[actor.index()].side == crate::Side::Party
             && self.definition.release.transition_ticks == 0
             && self.definition.release.summon.is_none()
+            && !matches!(self.definition.release_pose, CastReleasePose::Authored(_))
         {
             self.stage = battle
                 .models
@@ -790,6 +808,26 @@ impl CastRun {
             Some(id),
             cues,
         )?;
+        // Keep the local gesture's final sample on this release update, before
+        // ordinary recovery can choose idle without a native common-motion role.
+        if matches!(
+            self.definition.release_pose,
+            CastReleasePose::Authored(Some(_))
+        ) && let Some(models) = &mut battle.models
+        {
+            models.preserve_pose_through(actor, battle.update + 1);
+        }
+        if let Some(sound) = self.definition.release_voice {
+            cues.push(Cue::Voice {
+                timing: Default::default(),
+                actor,
+                action: Some(id),
+                sound,
+                priority: crate::VoicePriority::Action,
+                position: battle.actors[actor.index()].audio_position(),
+                centered: false,
+            });
+        }
         if let Some(threat) = self.definition.threat {
             battle.publish_special_guard_threat(actor, sequence.target, threat);
         }
@@ -864,7 +902,7 @@ impl CastRun {
                     CastReleasePose::Anticipated {
                         release: Some(_),
                         ..
-                    }
+                    } | CastReleasePose::Authored(Some(_))
                 ) && battle.models.as_ref().is_some_and(|models| {
                     !models.motion_finished_this_update(actor, battle.actors[index].hit_stop == 0)
                 }) {
@@ -953,7 +991,9 @@ impl CastRun {
             battle.cancel_cast(actor, cues);
             return Ok(Progress::Cancelled);
         }
-        self.rhythm(battle, actor);
+        if battle.action_substep.is_none() {
+            self.rhythm(battle, actor);
+        }
         if !occupied {
             self.remaining = self.remaining.saturating_sub(1);
         }
@@ -963,7 +1003,9 @@ impl CastRun {
         {
             battle.actors[index].casting_state.power_percent += 1;
         }
-        self.feedback(sequence, cues);
+        if battle.action_substep.is_none() {
+            self.feedback(sequence, cues);
+        }
         Ok(Progress::Casting)
     }
 }

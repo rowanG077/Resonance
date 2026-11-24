@@ -135,21 +135,19 @@ fn learnable_charge() -> Battle {
     prepared.resources.actor_setup[0]
         .techniques
         .push(casting_technique(LEARNED, 67));
-    let mut data = resonance_content::arte::Catalogue {
-        definitions: vec![Default::default(); 68],
-        learning: vec![vec![66, 67]],
-    };
-    for definition in &mut data.definitions[66..] {
+    let mut data = crate::tests::learning_catalogue(68, &[66, 67]);
+    for definition in &mut data.rules[66..] {
         definition.capabilities.spell = true;
         definition.required_level = 1;
         definition.action_range = 100.;
     }
-    data.definitions[66].learning.technical_successor = Some(67);
-    data.definitions[67].learning.parent = Some(66);
-    data.definitions[67].learning.parent_uses = 50;
-    let member = crate::learning::LearningCatalogue::new(Arc::new(data))
+    data.rules[66].learning.technical_successor = Some(crate::tests::arte_key(67));
+    data.rules[67].learning.parent = Some(crate::tests::arte_key(66));
+    data.rules[67].learning.parent_uses = 50;
+    let member = crate::learning::LearningCatalogue::new(Arc::new(data.build()))
+        .unwrap()
         .prepare_member(crate::learning::LearningEntry {
-            character: crate::Character::Lloyd,
+            character: crate::tests::learning_owner(),
             level: 1,
             balance: 0,
             story_unlocked: true,

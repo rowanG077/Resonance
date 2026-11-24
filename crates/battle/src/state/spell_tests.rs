@@ -459,6 +459,11 @@ fn healing_cast_pays_once_and_recovers_a_living_ally_at_its_current_position() {
             member: 20,
         };
         let release = crate::PreparedSpell {
+            sounds: vec![
+                (0, crate::Sound::Cue(0)),
+                (10, crate::Sound::Cue(7)),
+                (89, crate::Sound::Cue(8)),
+            ],
             recovery: vec![crate::SpellRecovery {
                 duration: 1,
                 effect_placement: Default::default(),
@@ -480,7 +485,15 @@ fn healing_cast_pays_once_and_recovers_a_living_ally_at_its_current_position() {
         let mut frame = battle.step(input).unwrap();
         let mut released = None;
         let mut recovered = None;
+        let mut sounds = Vec::new();
         for tick in 0..120 {
+            sounds.extend(frame.cues.iter().filter_map(|cue| match cue {
+                Cue::Sound {
+                    sound: crate::Sound::Cue(id),
+                    ..
+                } if [0, 7, 8].contains(id) => Some((tick, *id)),
+                _ => None,
+            }));
             if frame
                 .cues
                 .iter()
@@ -528,6 +541,11 @@ fn healing_cast_pays_once_and_recovers_a_living_ally_at_its_current_position() {
             frame = battle.step(BattleInput::default()).unwrap();
         }
         assert_eq!(recovered.unwrap() - released.unwrap(), 10);
+        let released = released.unwrap();
+        assert_eq!(
+            sounds,
+            vec![(released, 0), (released + 10, 7), (released + 89, 8)]
+        );
         assert_eq!(battle.actors[2].hp, if target_dies { 0 } else { 400 });
         assert!(!battle.spell_active(ActorId(0), SpellSlot::Primary));
     }
