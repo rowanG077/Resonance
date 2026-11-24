@@ -71,7 +71,7 @@ fn enemy_item_benefits_reuse_recovery_without_party_inventory_or_accounting() ->
         recovered,
         "living recipient must not receive revival twice"
     );
-    battle.release_enemy_item(owner, target, 4, &mut cues)?;
+    battle.release_enemy_item(owner, target, 0, &mut cues)?;
     assert_eq!(battle.actors[2].tp, 26);
     battle.release_enemy_item(owner, target, 14, &mut cues)?;
     assert!(
@@ -125,6 +125,7 @@ fn policies() -> BTreeMap<u16, Policy> {
     };
     use Effect::*;
     [
+        (0, Recover { hp: 0, tp: 60 }, false),
         (1, Recover { hp: 30, tp: 0 }, true),
         (2, Recover { hp: 60, tp: 0 }, true),
         (3, Recover { hp: 0, tp: 30 }, true),
@@ -158,6 +159,9 @@ fn policies() -> BTreeMap<u16, Policy> {
         (50, Effect::Buff(Buff::Quartz(Element::Darkness)), false),
         (51, Effect::Buff(Buff::Quartz(Element::Light)), false),
         (600, Recover { hp: 25, tp: 0 }, true),
+        (601, Effect::Buff(Buff::Flare), false),
+        (602, PartyRecover { hp: 25, tp: 0 }, false),
+        (603, Scan, true),
     ]
     .into_iter()
     .map(|(id, effect, records_gel_use)| {
@@ -166,6 +170,7 @@ fn policies() -> BTreeMap<u16, Policy> {
             Policy {
                 effect,
                 records_gel_use,
+                records_potion_use: matches!(id, 14..=20 | 601..=603),
             },
         )
     })
@@ -205,7 +210,7 @@ impl Provider for Storage {
         let Entry::Occupied(stack) = self.inventory.entry(request.item) else {
             anyhow::bail!("missing test lens stock");
         };
-        let item = ItemLoan::new(stack, None)?;
+        let item = ItemLoan::new(stack, Some(&mut self.gel))?;
         Ok(ScanLoan::new(
             item,
             &mut self.scanned,
@@ -253,6 +258,7 @@ fn advance(battle: &mut Battle, storage: &mut Storage, ticks: u16) {
 #[test]
 fn all_ordinary_recoveries_consume_at_full_vitals_and_keep_hp_tp_operands_distinct() {
     for (item, hp, tp) in [
+        (0, 0, 21),
         (1, 98, 0),
         (2, 196, 0),
         (3, 0, 10),
@@ -401,14 +407,14 @@ fn life_bottle_commits_once_and_recovers_without_waiting_for_a_pose() {
 
 #[test]
 fn repeated_lens_use_preserves_knowledge_and_reports_discovery_once() {
-    for learns_location in [false, true] {
+    for (item, learns_location) in [(37, false), (37, true), (603, false)] {
         let mut battle = battle();
         battle.actors[2].equipment.affinities[0] = crate::Affinity::Weak;
         battle.actors[2].equipment.affinities[1] = crate::Affinity::Resistant;
         battle.actors[2].equipment.affinities[2] = crate::Affinity::Immune;
-        let mut storage = Storage::new(37, 2);
+        let mut storage = Storage::new(item, 2);
         storage.learns_location = learns_location;
-        let request = request(37, 2);
+        let request = request(item, 2);
         for use_index in 0..2 {
             if use_index != 0 {
                 for _ in 0..180 {
@@ -426,6 +432,8 @@ fn repeated_lens_use_preserves_knowledge_and_reports_discovery_once() {
             battle.actors[request.user.index()].hit_stop = 20;
             let frame = step(&mut battle, &mut storage);
             assert!(storage.scanned);
+            assert_eq!(storage.gel, item == 603);
+            assert_eq!(battle.ledger.achievements[2].potions, 0);
             assert_eq!(storage.location, learns_location);
             assert!(battle.enemy_scanned(request.target).unwrap());
             assert!(battle.actors[request.target.index()].weakness_known);
@@ -469,7 +477,7 @@ fn unsupported_items_and_ineligible_targets_never_reserve_or_spend() {
     let mut setup = prepared(vec![actor(), crate::tests::actor(Side::Enemy)]);
     setup.resources.items = None;
     assert!(setup.with_items(items).is_err());
-    for item in [0, 22, 36, 40, 43, 52, 65535] {
+    for item in [22, 36, 40, 43, 52, 65535] {
         let mut battle = battle();
         assert!(battle.item_policy(item).is_none());
         assert!(battle.queue_item(request(item, 0)).is_err());
@@ -862,6 +870,59 @@ fn item_release_commits_once_and_finishes_without_a_pose() {
         assert!(!battle.is_diagnostic());
         assert!(!diagnostics.has_errors());
     }
+    for (effect, unlocked, other_active) in [
+        (Effect::UnisonGauge, false, false),
+        (Effect::UnisonGauge, true, false),
+        (Effect::Overlimit, false, false),
+        (Effect::Overlimit, false, true),
+        (
+            Effect::Haste {
+                percent: 20,
+                updates: 1800,
+            },
+            false,
+            false,
+        ),
+    ] {
+        let mut candidate = prepared(vec![actor(), actor(), crate::tests::actor(Side::Enemy)])
+            .with_unison_gauge(0, unlocked, false)
+            .unwrap();
+        Arc::make_mut(&mut candidate.resources.items.as_mut().unwrap().policies)
+            .get_mut(&600)
+            .unwrap()
+            .effect = effect;
+        let mut battle = candidate.finish().unwrap();
+        if other_active {
+            battle.actors[0].overlimit = crate::OverLimit::active(1000).unwrap();
+        }
+        battle.actors[1].haste = crate::ActionRate::new(100, 1000).unwrap();
+        let mut storage = Storage::new(600, 1);
+        use_item(&mut battle, &mut storage, request(600, 1));
+        assert!(storage.inventory.is_empty());
+        assert_eq!(storage.acquisitions, 1);
+        match effect {
+            Effect::UnisonGauge => assert_eq!(
+                battle.unison_gauge(),
+                if unlocked { crate::MAX_UNISON_GAUGE } else { 0 }
+            ),
+            Effect::Overlimit => {
+                assert_eq!(battle.actors[1].overlimit.is_active(), !other_active);
+                assert_eq!(
+                    battle.actors[1].overlimit.charge(),
+                    if other_active { 1000 } else { 0 }
+                );
+                assert_eq!(
+                    battle.item_target_eligible(600, ActorId(1)).unwrap(),
+                    other_active
+                );
+            }
+            Effect::Haste { .. } => {
+                assert_eq!(battle.actors[1].haste.remaining(), 1799);
+                assert_eq!(battle.actors[1].haste.multiplier(), 1.2);
+            }
+            _ => unreachable!(),
+        }
+    }
 }
 
 #[test]
@@ -1033,16 +1094,18 @@ mod cures;
 
 #[test]
 fn potion_title_counts_the_recipient_only_after_release() {
-    for item in 14..=21 {
+    for item in (14..=21).chain([601, 602]) {
+        let expected = u8::from(item != 21);
         let mut battle = battle();
         let mut storage = Storage::new(item, 1);
         before_release(&mut battle, &mut storage, request(item, 1));
         assert_eq!(battle.ledger.achievements[1].potions, 0);
         step(&mut battle, &mut storage);
-        assert_eq!(battle.ledger.achievements[0].potions, 0);
-        assert_eq!(battle.ledger.achievements[1].potions, 1);
+        assert_eq!(battle.ledger.achievements[0].potions, u8::from(item == 602));
+        assert_eq!(battle.ledger.achievements[1].potions, expected);
+        assert_eq!(battle.ledger.achievements[2].potions, 0);
         assert_eq!(battle.ledger.items[0], 1);
         advance(&mut battle, &mut storage, 10);
-        assert_eq!(battle.ledger.achievements[1].potions, 1);
+        assert_eq!(battle.ledger.achievements[1].potions, expected);
     }
 }

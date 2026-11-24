@@ -430,10 +430,15 @@ impl Contact {
             ContactSource::Melee { action, .. } | ContactSource::Weapon { action, .. } => action,
         };
         let captured = battle.is_captured(actor);
-        let mode = if captured {
-            damage::ContactMode::Captured
-        } else {
-            battle.unison_contact_mode(self.owner, source_action)
+        let mode = match (
+            battle.unison_contact_mode(self.owner, source_action),
+            captured,
+        ) {
+            (damage::ContactMode::Ordinary, true) => damage::ContactMode::Captured,
+            (damage::ContactMode::Unison { bonus, .. }, true) => {
+                damage::ContactMode::Unison { held: true, bonus }
+            }
+            (mode, _) => mode,
         };
         #[cfg(feature = "test-support")]
         if let Some(observations) = &mut battle.contact_observations {
@@ -511,7 +516,10 @@ impl Contact {
                 }
                 battle.random.next_u16()
             },
-            battle.items.all_divide,
+            crate::damage::BattleDamageScale {
+                divide: battle.items.all_divide,
+                multiply: battle.items.all_multiply,
+            },
             available_counts,
             mode,
         );
