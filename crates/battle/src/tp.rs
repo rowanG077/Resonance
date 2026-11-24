@@ -1,6 +1,32 @@
 use crate::conditions::Condition;
 use crate::{ActionDefinition, Actor, Side};
 
+impl crate::Battle {
+    pub(crate) fn pay_spell_cost(&mut self, actor: crate::ActorId, quote: u32) -> bool {
+        let owner = &mut self.actors[actor.index()];
+        let (cost, lucky) = commit_spell_cost(owner, quote, || self.random.next_u16() % 100);
+        owner.tp -= cost as u16;
+        self.settle_arte_payment(actor);
+        lucky
+    }
+
+    /// Payment is the only mutation point; previews and failed chants never draw.
+    pub(crate) fn settle_arte_payment(&mut self, actor: crate::ActorId) {
+        if self.actors[actor.index()].side != Side::Party {
+            return;
+        }
+        let chance = self.actors[actor.index()].equipment.free_arte_chance;
+        self.runtime[actor.index()].free_arte_pending =
+            chance != 0 && self.random.next_u16() % 100 < u16::from(chance);
+    }
+
+    pub fn free_arte_pending(&self, actor: crate::ActorId) -> bool {
+        self.runtime
+            .get(actor.index())
+            .is_some_and(|r| r.free_arte_pending)
+    }
+}
+
 fn technical(cost: u32) -> u32 {
     cost - cost / 8
 }

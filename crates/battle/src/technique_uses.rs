@@ -63,7 +63,7 @@ impl Battle {
         // Elemental variants track ordinary uses for permanent learning.
         if self
             .technique_catalogue_for_action(actor, action)
-            .is_some_and(|id| resonance_content::arte::elemental::find(id.0).is_some())
+            .is_some_and(|id| self.prepared.elemental_base(id).is_some())
         {
             return Ok(());
         }
@@ -154,8 +154,7 @@ impl Battle {
         let Some(catalogue) = self.technique_catalogue_for_action(actor, action) else {
             return;
         };
-        let catalogue = resonance_content::arte::elemental::find(catalogue.0)
-            .map_or(catalogue, |variant| TechniqueId(variant.base));
+        let catalogue = self.prepared.elemental_base(catalogue).unwrap_or(catalogue);
         self.actors[actor.index()].proficiency =
             (self.technique_uses(actor, catalogue).unwrap_or(0) / 50).min(5) as u8;
     }

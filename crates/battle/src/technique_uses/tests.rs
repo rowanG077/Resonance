@@ -415,14 +415,11 @@ fn dormant_martial() -> Result<PreparedBattle> {
     );
     prepared.actors[0].control = Control::Manual;
     prepared.actors[0].movement.direction = [0., 0., 1.];
-    let mut table = resonance_content::arte::Catalogue {
-        definitions: vec![Default::default(); 2],
-        learning: vec![vec![1]],
-    };
-    table.definitions[1].required_level = 1;
-    let member = crate::learning::LearningCatalogue::new(Arc::new(table)).prepare_member(
+    let mut table = crate::tests::learning_catalogue(2, &[1]);
+    table.rules[1].required_level = 1;
+    let member = crate::learning::LearningCatalogue::new(Arc::new(table.build()))?.prepare_member(
         crate::learning::LearningEntry {
-            character: crate::Character::Lloyd,
+            character: crate::tests::learning_owner(),
             level: 1,
             balance: 0,
             story_unlocked: true,

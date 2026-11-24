@@ -1,30 +1,33 @@
 use super::*;
 use crate::TechniqueId;
+use crate::tests::{arte_key as key, learning_catalogue, learning_owner as owner};
 use resonance_content::arte::{Definition, LearningPrerequisite};
 
-fn catalogue() -> Catalogue {
-    let mut data = Catalogue {
-        definitions: vec![Definition::default(); 5],
-        learning: vec![vec![]],
-    };
-    data.learning[0] = vec![1, 2, 3];
-    for row in &mut data.definitions[1..=3] {
+fn catalogue() -> crate::tests::LearningFixture {
+    let mut data = learning_catalogue(5, &[1, 2, 3]);
+    for row in &mut data.rules[1..=3] {
         row.required_level = 1;
         row.action_range = 400.;
     }
-    data.definitions[1].learning.technical_successor = Some(2);
-    data.definitions[1].learning.strike_successor = Some(3);
-    for row in &mut data.definitions[2..=3] {
-        row.learning.parent = Some(1);
+    data.rules[1].learning.technical_successor = Some(key(2));
+    data.rules[1].learning.strike_successor = Some(key(3));
+    for row in &mut data.rules[2..=3] {
+        row.learning.parent = Some(key(1));
         row.learning.parent_uses = 50;
     }
     data
 }
 
-fn member(data: Catalogue, current: &[u16], balance: i8, counts: &[(u16, u16)]) -> LearningMember {
-    LearningCatalogue::new(Arc::new(data))
+fn member(
+    data: crate::tests::LearningFixture,
+    current: &[u16],
+    balance: i8,
+    counts: &[(u16, u16)],
+) -> LearningMember {
+    LearningCatalogue::new(Arc::new(data.build()))
+        .unwrap()
         .prepare_member(LearningEntry {
-            character: crate::Character::Lloyd,
+            character: owner(),
             level: 10,
             balance,
             story_unlocked: true,
@@ -48,14 +51,14 @@ fn attempt(current: Option<u16>) -> LearningAttempt {
 #[test]
 fn both_paths_learn_the_missing_successor_on_the_next_eligible_use() -> Result<()> {
     let mut data = catalogue();
-    data.definitions[2].learning.route = Some(LearningRoute::Technical);
-    let other = &mut data.definitions[3];
+    data.rules[2].learning.route = Some(LearningRoute::Technical);
+    let other = &mut data.rules[3];
     other.required_level = 11;
     other.learning.route = Some(LearningRoute::Strike);
     other.learning.requires_story_unlock = true;
-    other.learning.excludes = vec![2];
+    other.learning.excludes = vec![key(2)];
     other.learning.prerequisites = vec![LearningPrerequisite {
-        any_of: vec![2],
+        any_of: vec![key(2)],
         minimum_uses: 25,
     }];
     for balance in [-40, 40] {
@@ -112,13 +115,13 @@ fn both_paths_only_relax_opposing_path_exclusions() -> Result<()> {
         Some(LearningRoute::Technical),
     ] {
         let mut data = catalogue();
-        data.definitions[1].learning.route = Some(LearningRoute::Strike);
-        data.definitions[1].learning.excludes = vec![2];
-        data.definitions[1].learning.prerequisites = vec![LearningPrerequisite {
-            any_of: vec![2],
+        data.rules[1].learning.route = Some(LearningRoute::Strike);
+        data.rules[1].learning.excludes = vec![key(2)];
+        data.rules[1].learning.prerequisites = vec![LearningPrerequisite {
+            any_of: vec![key(2)],
             minimum_uses: 50,
         }];
-        data.definitions[2].learning.route = excluded_route;
+        data.rules[2].learning.route = excluded_route;
         let mut learner = member(data, &[2], -40, &[(2, 49)]);
         assert_eq!(
             learner.select_after_count(attempt(None), |_| true, || 0)?,
@@ -141,17 +144,15 @@ fn both_paths_only_relax_opposing_path_exclusions() -> Result<()> {
 #[test]
 fn elemental_variant_learns_on_its_fiftieth_use_only_when_enabled() -> Result<()> {
     use resonance_content::arte::elemental::{LEARNING_USES, LIGHTNING_TIGER};
-    let mut data = Catalogue {
-        definitions: vec![Definition::default(); usize::from(LIGHTNING_TIGER) + 1],
-        learning: vec![vec![6, LIGHTNING_TIGER]],
-    };
-    data.definitions[6].required_level = 1;
-    let data = Arc::new(data);
+    let mut data = learning_catalogue(usize::from(LIGHTNING_TIGER) + 1, &[6, LIGHTNING_TIGER]);
+    data.rules[6].required_level = 1;
+    let data = Arc::new(data.build());
     for enabled in [false, true] {
-        let mut learner = LearningCatalogue::new(data.clone())
+        let mut learner = LearningCatalogue::new(data.clone())?
+            .with_elemental_artes([key(LIGHTNING_TIGER)])?
             .with_elemental_learning(enabled)
             .prepare_member(LearningEntry {
-                character: crate::Character::Lloyd,
+                character: owner(),
                 level: 1,
                 balance: 0,
                 story_unlocked: false,
@@ -186,7 +187,7 @@ fn elemental_variant_learns_on_its_fiftieth_use_only_when_enabled() -> Result<()
 #[test]
 fn learns_bases_and_successors_from_eligible_usage() -> Result<()> {
     let mut data = catalogue();
-    data.definitions[2].learning.requires_story_unlock = true;
+    data.rules[2].learning.requires_story_unlock = true;
     let mut learner = member(data, &[], 0, &[(1, 49)]);
     assert_eq!(
         learner.select_after_count(attempt(None), |_| true, || 0)?,
@@ -234,7 +235,7 @@ fn learning_requires_eligible_actions() -> Result<()> {
         (1, false, LearningMode::Casting),
     ] {
         let mut data = catalogue();
-        data.definitions[1].required_level = level;
+        data.rules[1].required_level = level;
         let learner = member(data, &[], 0, &[]);
         assert_eq!(
             learner.select_after_count(
@@ -280,8 +281,8 @@ fn excludes_opposite_successor_and_missing_prerequisites() -> Result<()> {
         None
     );
     let mut data = catalogue();
-    data.definitions[1].learning.prerequisites = vec![LearningPrerequisite {
-        any_of: vec![2],
+    data.rules[1].learning.prerequisites = vec![LearningPrerequisite {
+        any_of: vec![key(2)],
         minimum_uses: 50,
     }];
     assert_eq!(
@@ -310,12 +311,12 @@ fn excludes_opposite_successor_and_missing_prerequisites() -> Result<()> {
 #[test]
 fn combination_accepts_either_qualified_successor() -> Result<()> {
     let mut data = catalogue();
-    data.learning[0].push(4);
-    data.definitions[4] = Definition {
+    data.allowed.push(key(4));
+    data.rules[4] = Definition {
         required_level: 1,
         learning: LearningRules {
             prerequisites: vec![LearningPrerequisite {
-                any_of: vec![2, 3],
+                any_of: vec![key(2), key(3)],
                 minimum_uses: 50,
             }],
             ..Default::default()
@@ -337,7 +338,7 @@ fn combination_accepts_either_qualified_successor() -> Result<()> {
 #[test]
 fn airborne_techniques_require_airborne_use() -> Result<()> {
     let mut data = catalogue();
-    data.definitions[1].capabilities.regal_family = Some(crate::RegalArteFamily::Aerial);
+    data.rules[1].capabilities.regal_family = Some(crate::RegalArteFamily::Aerial);
     let learner = member(data, &[], 0, &[]);
     assert_eq!(
         learner.select_after_count(attempt(None), |_| true, || 0)?,

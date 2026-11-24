@@ -615,8 +615,8 @@ impl PreparedAttack {
                     rate.is_finite() && (0.01..=4.).contains(rate),
                     "invalid carried animation rate"
                 ),
-                AttackEvent::UseItem(item) => ensure!(*item != 0, "empty enemy item identity"),
-                AttackEvent::Voice { .. }
+                AttackEvent::UseItem(_)
+                | AttackEvent::Voice { .. }
                 | AttackEvent::DelayChainBelowProficiency { .. }
                 | AttackEvent::FaceTarget
                 | AttackEvent::Notice { .. }
