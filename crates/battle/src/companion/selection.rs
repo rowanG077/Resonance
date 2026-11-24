@@ -59,7 +59,7 @@ impl Selection<'_, '_> {
                 self.battle.prepared.special_guard(self.owner) != Some(row.action)
                     && self.battle.technique_ready(self.owner, row.action)
                     && self.battle.technique_enabled(self.owner, row.action)
-                    && (self.policy.character != Sheena
+                    && (self.policy.character != Some(Sheena)
                         || !self.battle.actors[self.owner.index()].overlimit.is_active()
                         || row.capabilities.summon)
             })
@@ -189,14 +189,14 @@ impl Selection<'_, '_> {
                 break choice;
             }
         };
-        if self.policy.character == Colette && selected != Rising && neutral {
+        if self.policy.character == Some(Colette) && selected != Rising && neutral {
             selected = Finisher;
         }
         let next = if continuation.directions & (1 << selected as u8) != 0 {
             selected
         } else {
             let fallback = continuation.fallback?;
-            if self.policy.character == Lloyd && neutral && fallback == Finisher {
+            if self.policy.character == Some(Lloyd) && neutral && fallback == Finisher {
                 Low
             } else {
                 fallback
@@ -384,8 +384,8 @@ impl Selection<'_, '_> {
         let choice = sample(&choices, self.random)?;
         // Moderation, healing and support policies reduce offensive use below
         // their reserve instead of refusing every affordable technique.
-        let sheena_overlimit =
-            self.policy.character == Sheena && battle.actors[owner.index()].overlimit.is_active();
+        let sheena_overlimit = self.policy.character == Some(Sheena)
+            && battle.actors[owner.index()].overlimit.is_active();
         if reserve_reached && !sheena_overlimit && self.random.next_u16() % 100 >= 25 {
             return None;
         }
@@ -395,7 +395,7 @@ impl Selection<'_, '_> {
         let allowed = !capabilities.uses_weapon_reach
             || capabilities.spell
             || strategy.position == PositionStrategy::SkillsAndMagic
-            || matches!(strategy.character, Kratos | Zelos)
+            || matches!(strategy.character, Some(Kratos | Zelos))
             || sheena_overlimit;
         allowed.then(|| self.request(choice.action, target))
     }
@@ -425,12 +425,12 @@ impl Selection<'_, '_> {
         if !unrestricted && !strategy.reduced_offense && low_tp {
             return false;
         }
-        let overlimit = strategy.character == Sheena && actor.overlimit.is_active();
+        let overlimit = strategy.character == Some(Sheena) && actor.overlimit.is_active();
         if unrestricted || overlimit {
             return true;
         }
         let throwing =
-            strategy.character == Colette && matches!(normal, Some(Attack(Thrust | Low)));
+            strategy.character == Some(Colette) && matches!(normal, Some(Attack(Thrust | Low)));
         // Preserve the two throw visits around the ordinary gate: each draw
         // happens only if all earlier paths have rejected the continuation.
         if throwing && (!low_tp || self.random.next_u16() % 100 < 50) {
@@ -482,7 +482,7 @@ impl Selection<'_, '_> {
             .unwrap();
         let roll = usize::from(self.random.next_u16()) % 4;
         let selection = [Neutral, Rising, Thrust, Low][roll];
-        let selection = if self.policy.character == Colette {
+        let selection = if self.policy.character == Some(Colette) {
             colette_normal(
                 &battle.actors[self.owner.index()],
                 &battle.actors[target.index()],
@@ -499,7 +499,7 @@ impl Selection<'_, '_> {
     pub(super) fn prefers_normal_opening(&self) -> bool {
         let owner = self.owner;
         let strategy = self.policy;
-        matches!(self.policy.character, Kratos | Zelos)
+        matches!(self.policy.character, Some(Kratos | Zelos))
             && !strategy.position.is_ranged()
             && strategy.position != PositionStrategy::SkillsAndMagic
             && self.battle.actors[owner.index()].hp_percent() >= NORMAL_OPENING_MIN_HP_PERCENT
@@ -553,7 +553,7 @@ pub(super) fn approach(
             break next;
         }
     };
-    Some(if policy.character == Colette {
+    Some(if policy.character == Some(Colette) {
         colette_normal(owner, target, policy, next, body_gap)
     } else {
         next

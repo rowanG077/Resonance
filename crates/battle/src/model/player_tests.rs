@@ -261,16 +261,18 @@ fn equipment_publication_composes_available_art_without_blocking_stats() -> anyh
         battle.actors(),
         vec![Some(model.clone())],
         BTreeMap::from([
+            ((owner, 0), model.weapons.clone()),
             ((owner, 1), model.weapons.clone()),
             ((owner, 2), vec![shield]),
         ]),
         resonance_content::diagnostics::Diagnostics::new(true),
     )?;
     for (weapon, arm, expected) in [
-        (1, 2, vec![0, 1]),
-        (1, 0, vec![0]),
-        (99, 2, vec![1]),
-        (99, 0, vec![]),
+        (Some(0), Some(2), vec![0, 1]),
+        (Some(1), Some(2), vec![0, 1]),
+        (Some(1), None, vec![0]),
+        (Some(99), Some(2), vec![1]),
+        (Some(99), None, vec![]),
     ] {
         battle.replace_equipment_batch(vec![EquipmentReplacement {
             actor: owner,
@@ -295,7 +297,7 @@ fn equipment_publication_composes_available_art_without_blocking_stats() -> anyh
         actor: owner,
         attributes: attributes.clone(),
         conditions: Default::default(),
-        equipment: Some([1, 2]),
+        equipment: Some([Some(1), Some(2)]),
     }])?;
     assert_eq!(battle.actors[0].equipment, attributes);
 
@@ -340,7 +342,7 @@ fn equipment_publication_composes_available_art_without_blocking_stats() -> anyh
         actor: owner,
         attributes: battle.actors[0].equipment.clone(),
         conditions: battle.actors[0].conditions.clone(),
-        equipment: Some([0, 2]),
+        equipment: Some([None, Some(2)]),
     }])?;
     let mut frame = battle.publish(Vec::new());
     models.advance(&mut frame, BattleClock::Held, false)?;
@@ -548,7 +550,7 @@ fn visual_faults_cannot_reject_committed_equipment() -> Result<()> {
             actor: ActorId(0),
             attributes: attributes.clone(),
             conditions: Default::default(),
-            equipment: Some([1, 0]),
+            equipment: Some([Some(1), None]),
         }])?;
         let mut frame = battle.publish(Vec::new());
         assert_eq!(

@@ -537,6 +537,18 @@ impl ModelDefinition {
         &self,
         attachments: &resonance_content::battle_action::ContactAttachments,
     ) -> Result<Vec<crate::MeleeAnchor>> {
+        self.contact_anchors_with_weapons(attachments, &self.weapons, |group| {
+            anyhow::bail!("missing melee attachment group {group}")
+        })
+    }
+
+    /// Resolve the selected rig and let its owner decide which empty slots are valid.
+    pub fn contact_anchors_with_weapons(
+        &self,
+        attachments: &resonance_content::battle_action::ContactAttachments,
+        weapons: &[Arc<WeaponDefinition>],
+        missing_group: impl Fn(u8) -> Result<()>,
+    ) -> Result<Vec<crate::MeleeAnchor>> {
         use resonance_content::battle_action::ContactAttachments;
         let groups = match attachments {
             ContactAttachments::BodyBone(bone) => {
@@ -557,28 +569,28 @@ impl ModelDefinition {
         };
         let mut anchors = Vec::new();
         for &group in groups {
-            let selected = self.contact_group_anchors(group);
-            ensure!(
-                !selected.is_empty(),
-                "missing melee attachment group {group}"
-            );
-            anchors.extend(selected);
+            let start = anchors.len();
+            self.collect_contact_group(group, weapons, &mut anchors);
+            if anchors.len() == start {
+                missing_group(group)?;
+            }
         }
         Ok(anchors)
     }
 
     /// Find the body's and carried weapons' markers for one contact group.
     pub fn contact_group_anchors(&self, group: u8) -> Vec<crate::MeleeAnchor> {
-        self.contact_group_anchors_with_weapons(group, &self.weapons)
+        let mut anchors = Vec::new();
+        self.collect_contact_group(group, &self.weapons, &mut anchors);
+        anchors
     }
 
-    /// Resolve the same markers for a prepared replacement weapon group.
-    pub fn contact_group_anchors_with_weapons(
+    fn collect_contact_group(
         &self,
         group: u8,
         weapons: &[Arc<WeaponDefinition>],
-    ) -> Vec<crate::MeleeAnchor> {
-        let mut anchors = Vec::new();
+        anchors: &mut Vec<crate::MeleeAnchor>,
+    ) {
         let mut collect = |resource, skeleton: &Skeleton, digit: usize, primary_group: u8| {
             for (bone, source) in skeleton.bones.iter().enumerate() {
                 let name = source.name.as_bytes();
@@ -607,7 +619,6 @@ impl ModelDefinition {
             let primary = &weapon.layers[0];
             collect(primary.resource, &primary.skeleton, 2, slot.0);
         }
-        anchors
     }
     /// Validate the selected pose, secondary chains and attachment slots.
     pub fn validate_bindings(&self) -> Result<()> {
