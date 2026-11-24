@@ -37,6 +37,9 @@ impl Battle {
             let actor = &mut self.actors[target.index()];
             actor.availability = ActorAvailability::Active;
         }
+        if cure == Cure::All {
+            self.set_haste(target, Default::default());
+        }
         let actor = &mut self.actors[target.index()];
         if actor.conditions.cure(cure) {
             actor.elements.enchantment = None;

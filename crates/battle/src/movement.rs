@@ -186,13 +186,17 @@ impl crate::Actor {
             profile
         };
         let bonus = f32::from(u8::from(conditions.contains(Condition::MovementBoost)));
-        (profile * scale) * 0.1_f32.mul_add(bonus, self.equipment.speed_multiplier)
+        (profile * scale)
+            * 0.1_f32.mul_add(bonus, self.equipment.speed_multiplier)
+            * self.haste.multiplier()
     }
 
     /// Keep acceleration at 0.5 while scaling only the live speed ceiling.
     pub(crate) fn run_limit(&self, profile: f32, conditions: ConditionSet) -> f32 {
         let bonus = f32::from(u8::from(conditions.contains(Condition::MovementBoost)));
-        let speed = profile * 0.2_f32.mul_add(bonus, self.equipment.speed_multiplier);
+        let speed = profile
+            * 0.2_f32.mul_add(bonus, self.equipment.speed_multiplier)
+            * self.haste.multiplier();
         if conditions.contains(Condition::Heavy) {
             speed * 0.5
         } else {
@@ -203,7 +207,9 @@ impl crate::Actor {
     /// Bind animation speed when entering the movement state.
     pub(crate) fn motion_rate(&self, base: f32, conditions: ConditionSet) -> f32 {
         let bonus = f32::from(u8::from(conditions.contains(Condition::MovementBoost)));
-        let rate = base * 0.1_f32.mul_add(bonus, self.equipment.speed_multiplier);
+        let rate = base
+            * 0.1_f32.mul_add(bonus, self.equipment.speed_multiplier)
+            * self.haste.multiplier();
         if conditions.contains(Condition::Heavy) {
             rate * 0.5
         } else {

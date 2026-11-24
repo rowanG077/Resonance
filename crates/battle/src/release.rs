@@ -11,6 +11,7 @@ const REVEALED_NOTICE_TICKS: u16 = 90;
 
 #[derive(Debug, Clone)]
 pub struct PreparedSpell {
+    pub sounds: Vec<(u16, Sound)>,
     pub summon: Option<Arc<crate::PreparedSummon>>,
     pub policy: SpellPolicy,
     /// Projectile births, measured in scene ticks from release.
@@ -233,6 +234,10 @@ pub enum SpellBenefit {
         maximum_penalty: u8,
     },
     Tp(u16),
+    Haste {
+        percent: u8,
+        updates: u16,
+    },
     Cure(crate::conditions::Cure),
     Buff(crate::conditions::Buff),
     Resurrect(u8),
@@ -262,6 +267,7 @@ impl SpellBenefit {
                 maximum_penalty,
             } => percent > 0 && distance_step > 0 && penalty_per_step > 0 && maximum_penalty > 0,
             Self::Tp(amount) => amount > 0,
+            Self::Haste { percent, updates } => percent <= 100 && updates > 0,
             Self::Cure(_) | Self::Buff(_) | Self::Sacrifice(_) | Self::DefenseDown { .. } => true,
             Self::Resurrect(percent) => percent <= 100,
             Self::Stat {
@@ -298,6 +304,9 @@ impl SpellBenefit {
     ) -> Result<()> {
         match self {
             Self::Hp(percent) => battle.recover(target, i16::from(percent), cues)?,
+            Self::Haste { percent, updates } => {
+                battle.set_haste(target, crate::ActionRate::new(percent, updates)?)
+            }
             Self::HpByDistance {
                 percent,
                 distance_step,
@@ -535,6 +544,7 @@ impl SpellOrigin {
 impl PreparedSpell {
     pub fn new(origin: SpellOrigin, duration: u16) -> Self {
         Self {
+            sounds: vec![],
             summon: None,
             policy: SpellPolicy::Static,
             projectiles: vec![],
@@ -622,6 +632,7 @@ impl PreparedSpell {
             (!self.projectiles.is_empty()
                 || !self.recovery.is_empty()
                 || !self.effects.is_empty()
+                || !self.sounds.is_empty()
                 || self.startup.is_some()
                 || self.summon.is_some()
                 || matches!(self.policy, SpellPolicy::TransferRecovery { .. }))
@@ -656,6 +667,8 @@ impl PreparedSpell {
                             _ => true,
                         }
                 })
+                && self.sounds.windows(2).all(|pair| pair[0].0 <= pair[1].0)
+                && self.sounds.iter().all(|(at, _)| *at <= self.duration)
                 && self.transition_ticks <= self.duration
                 && self.stage_tint.is_none_or(|tint| {
                     tint.duration > 0
@@ -858,6 +871,18 @@ fn resolve_recipient(
 }
 
 impl Volley {
+    fn emit_sounds(&self, origin: [f32; 3], cues: &mut Vec<Cue>) {
+        for &(at, sound) in &self.definition.sounds {
+            if self.age == u32::from(at) {
+                cues.push(Cue::Sound {
+                    actor: self.actor,
+                    sound,
+                    position: origin,
+                    priority: 2,
+                });
+            }
+        }
+    }
     pub(crate) fn advancing_cast_pose(&self, battle: &Battle) -> Option<ActorId> {
         let pose = self.cast_pose.as_ref()?;
         (self.age > 0 && pose.owns(battle, self.actor)).then_some(self.actor)
@@ -973,10 +998,18 @@ impl Volley {
         if self.definition.origin.waits_for_scene()
             && self.age <= u32::from(self.definition.transition_ticks)
         {
+            self.emit_sounds(
+                match self.definition.origin {
+                    SpellOrigin::SceneFixed { position } => position,
+                    _ => self.projectile_target,
+                },
+                cues,
+            );
             self.age += 1;
             return Ok(false);
         }
         if self.age == 0 && self.definition.origin.waits_for_target() {
+            self.emit_sounds(self.projectile_target, cues);
             self.age = 1;
             return Ok(false);
         }
@@ -1297,6 +1330,7 @@ impl Volley {
             let offset = crate::geometry::rotate(offset, self.heading);
             std::array::from_fn(|axis| origin[axis] + offset[axis])
         };
+        self.emit_sounds(origin, cues);
         for effect in &self.definition.effects {
             if self.age == u32::from(effect.at) && has_recipient {
                 let mut emit = |target, position, heading, follow| {
