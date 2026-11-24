@@ -82,19 +82,19 @@ pub(super) fn party_positions(menus: &MenuData, party: &Party) -> Result<Vec<[f3
         .formation
         .iter()
         .take(4)
-        .map(|&character| {
-            let index = usize::from(
-                character
-                    .checked_sub(1)
-                    .context("invalid party character")?,
-            );
-            let member = party.members.get(index).context("missing party member")?;
+        .enumerate()
+        .map(|(slot, character)| {
             ensure!(
-                index < menus.strategy.default_positions.len(),
+                !party.formation[..slot].contains(character),
+                "duplicate battle character {character}"
+            );
+            let member = party.member(character).context("missing party member")?;
+            ensure!(
+                menus.strategy.default_positions.contains_key(character),
                 "missing character battle position strategy"
             );
             ensure!(member.strategy[2] < 7, "invalid battle position strategy");
-            let lane = menus.strategy.lane(index, member.strategy[2]);
+            let lane = menus.strategy.lane(character, member.strategy[2]);
             ensure!(lane < 3, "invalid party lane");
             Ok(lane)
         })

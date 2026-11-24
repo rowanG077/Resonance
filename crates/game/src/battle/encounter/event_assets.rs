@@ -14,10 +14,11 @@ pub fn load(files: &Files, scene: Arc<Scene>) -> Result<crate::battle::event::Pr
         .context("battle event has no captured blink cycle")?;
     blink.validate()?;
     let mut resources = ResourceLibrary {
+        library: files.library().cloned(),
+        text: Arc::new(resonance_content::session::GameText::load(files)?),
         joint_mappings: scene.joint_mappings.clone(),
         blink: Some(blink),
         messages: files.json_or_default(scene.messages.as_deref())?,
-        actor_names: ResourceLibrary::character_names(),
         ..Default::default()
     };
     for (&resource, model) in &scene.actors {
@@ -86,8 +87,6 @@ pub fn load(files: &Files, scene: Arc<Scene>) -> Result<crate::battle::event::Pr
             .insert(resource as i32, (ResourceKind::Model, resource));
         resources.models.insert(resource, prepared);
     }
-    let program = Arc::new(symphonia_script::Program::decode(
-        &files.read(&scene.script)?,
-    )?);
+    let program = resonance_content::scenario::program(files, &scene.script)?;
     Ok(crate::battle::event::Prepared::new(program, Arc::new(resources)).with_scene(scene))
 }
