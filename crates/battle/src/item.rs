@@ -51,13 +51,12 @@ impl Provider for Unavailable {
 
 #[must_use = "a validated release must consume its inventory loan"]
 pub struct ItemLoan<'a> {
-    stack: OccupiedEntry<'a, u16, u8>,
-    remaining: u8,
+    consume: Box<dyn FnOnce() + 'a>,
     gel_history: Option<&'a mut bool>,
 }
 impl<'a> ItemLoan<'a> {
-    pub fn new(
-        stack: OccupiedEntry<'a, u16, u8>,
+    pub fn new<K: Ord + 'a>(
+        mut stack: OccupiedEntry<'a, K, u8>,
         gel_history: Option<&'a mut bool>,
     ) -> Result<Self> {
         let remaining = stack
@@ -65,8 +64,13 @@ impl<'a> ItemLoan<'a> {
             .checked_sub(1)
             .context("empty battle item stack")?;
         Ok(Self {
-            stack,
-            remaining,
+            consume: Box::new(move || {
+                if remaining == 0 {
+                    stack.remove();
+                } else {
+                    *stack.get_mut() = remaining;
+                }
+            }),
             gel_history,
         })
     }
@@ -75,12 +79,8 @@ impl<'a> ItemLoan<'a> {
             **history = true;
         }
     }
-    pub fn consume(mut self) {
-        if self.remaining == 0 {
-            self.stack.remove();
-        } else {
-            *self.stack.get_mut() = self.remaining;
-        }
+    pub fn consume(self) {
+        (self.consume)();
     }
 }
 
@@ -136,6 +136,10 @@ pub enum Effect {
     Buff(crate::conditions::Buff),
     Scan,
     AllDivide,
+    AllMultiply,
+    Haste { percent: u8, updates: u16 },
+    UnisonGauge,
+    Overlimit,
     Hourglass,
 }
 
@@ -143,6 +147,7 @@ pub enum Effect {
 pub struct Policy {
     pub effect: Effect,
     pub records_gel_use: bool,
+    pub records_potion_use: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -170,6 +175,7 @@ pub(crate) struct State {
     pub cooldown: u16,
     /// All-Divide remains active until the battle ends.
     pub all_divide: bool,
+    pub all_multiply: bool,
     pub revealed: crate::ActorSet,
 }
 
@@ -181,8 +187,13 @@ impl PreparedBattle {
                 && definition.targets.len() == self.actors.len(),
             "item/actor count differs"
         );
-        for (&item, policy) in definition.policies.iter() {
-            ensure!(item != 0, "empty inventory item identity");
+        for policy in definition.policies.values() {
+            if let Effect::Haste { percent, updates } = policy.effect {
+                ensure!(
+                    percent <= 100 && updates > 0,
+                    "invalid action speed benefit"
+                );
+            }
             if let Effect::Recover { hp, tp } | Effect::PartyRecover { hp, tp } = policy.effect {
                 ensure!(
                     hp <= 100 && tp <= 100 && (hp != 0 || tp != 0),
@@ -213,6 +224,9 @@ impl Battle {
     }
     pub fn all_divide_active(&self) -> bool {
         self.items.all_divide
+    }
+    pub fn all_multiply_active(&self) -> bool {
+        self.items.all_multiply
     }
     /// Longest remaining actor freeze; no separate shared clock.
     pub fn hourglass_remaining(&self) -> u16 {
@@ -261,10 +275,14 @@ impl Battle {
                         actor.availability,
                         crate::ActorAvailability::Active | crate::ActorAvailability::Petrified
                     )
-                    && cure.eligible_base(actor.conditions.base())
+                    && (cure.eligible_base(actor.conditions.base())
+                        || cure == crate::conditions::Cure::All && actor.haste.remaining() > 0)
             }
             Effect::Revive => {
                 actor.side == Side::Party && actor.availability == crate::ActorAvailability::Dead
+            }
+            Effect::Overlimit => {
+                actor.side == Side::Party && actor.available() && !actor.overlimit.is_active()
             }
             _ => actor.side == Side::Party && actor.available(),
         })
