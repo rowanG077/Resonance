@@ -336,6 +336,7 @@ pub(crate) fn cast(duration: u32, cost: u16) -> ActionDefinition {
         normal: None,
         tp_cost: cost,
         execution: ActionExecution::Casting(Arc::new(CastingDefinition {
+            release_voice: None,
             armor: None,
             incantation_lead: None,
             chant: vec![],
@@ -1369,6 +1370,43 @@ pub(crate) fn equip(battle: &mut Battle, actor: ActorId, replacement: Actor) -> 
 }
 
 /// Count-only fixtures use an explicit catalogue with no automatic learning recipes.
+pub(crate) fn arte_key(id: u16) -> resonance_content::arte::document::Key {
+    resonance_content::arte::document::Key::new(format!("battle/artes/test-{id:05}")).unwrap()
+}
+pub(crate) fn learning_owner() -> resonance_content::characters::Key {
+    resonance_content::characters::Key::new("characters/learner").unwrap()
+}
+#[derive(Clone)]
+pub(crate) struct LearningFixture {
+    pub rules: Vec<resonance_content::arte::Definition>,
+    pub allowed: Vec<resonance_content::arte::document::Key>,
+}
+impl LearningFixture {
+    pub fn build(self) -> resonance_content::arte::Catalogue {
+        let entries = self.rules.into_iter().enumerate().map(|(id, rules)| {
+            let key = arte_key(id.try_into().unwrap());
+            let entry = resonance_content::arte::document::Entry {
+                action: resonance_content::action::Key::new(key.as_str()).unwrap(),
+                rules,
+                menu: Default::default(),
+                text: Default::default(),
+            };
+            (key, entry)
+        });
+        resonance_content::arte::Catalogue::new(
+            resonance_content::resources::Catalogue::new(entries).unwrap(),
+            [(learning_owner(), self.allowed)].into(),
+        )
+        .unwrap()
+    }
+}
+pub(crate) fn learning_catalogue(count: usize, allowed: &[u16]) -> LearningFixture {
+    LearningFixture {
+        rules: vec![Default::default(); count],
+        allowed: allowed.iter().copied().map(arte_key).collect(),
+    }
+}
+
 pub(crate) fn counted_techniques(
     actor: ActorId,
     current: &[u16],
@@ -1379,15 +1417,16 @@ pub(crate) fn counted_techniques(
         .copied()
         .chain(counts.iter().map(|&(id, _)| id))
         .collect();
-    let catalogue = resonance_content::arte::Catalogue {
-        definitions: vec![Default::default(); usize::from(ids.last().copied().unwrap_or(0)) + 1],
-        learning: vec![ids.into_iter().collect()],
-    };
+    let catalogue = learning_catalogue(
+        usize::from(ids.last().copied().unwrap_or(0)) + 1,
+        &ids.into_iter().collect::<Vec<_>>(),
+    );
     crate::learning::TechniqueLearningMember {
         actor,
-        member: crate::learning::LearningCatalogue::new(Arc::new(catalogue))
+        member: crate::learning::LearningCatalogue::new(Arc::new(catalogue.build()))
+            .unwrap()
             .prepare_member(crate::learning::LearningEntry {
-                character: crate::Character::Lloyd,
+                character: learning_owner(),
                 level: 1,
                 balance: 0,
                 story_unlocked: true,

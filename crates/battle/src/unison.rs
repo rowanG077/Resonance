@@ -685,8 +685,7 @@ impl Battle {
                         && recipe
                             .ingredients
                             .iter()
-                            .all(|row| (2..=crate::PARTY_CAPACITY).contains(&row.len())
-                                && row.iter().all(|id| id.0 != 0)),
+                            .all(|row| (2..=crate::PARTY_CAPACITY).contains(&row.len())),
                     "invalid Unison combination recipe"
                 );
                 if let Some(execution) = &recipe.execution {

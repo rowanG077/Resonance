@@ -77,17 +77,20 @@ pub(crate) fn prepared() -> Result<PreparedBattle> {
                     normals,
                 })),
                 companion: Some(CompanionDefinition {
-                    character: crate::Character::Lloyd,
+                    character: Some(crate::Character::Lloyd),
                     target_strategies: crate::TargetPolicy::PARTY,
                     positioning: crate::tests::companion_positioning(),
                     normal_selection: crate::tests::companion_normal_selection(),
                     initial_policy: [0; 3],
                     defaults: [1, 5, 2],
-                    limits: std::array::from_fn(|i| PolicyLimits {
-                        tp_reserve_percent: i as u8 * 10,
-                        healing_threshold_percent: 90 - i as u8 * 10,
-                        buff_max_level_advantage: 8,
-                        idle_tp_reserve_percent: i as u8 * 10,
+                    limits: std::array::from_fn(|index| {
+                        let i = index + 1;
+                        PolicyLimits {
+                            tp_reserve_percent: i as u8 * 10,
+                            healing_threshold_percent: 90 - i as u8 * 10,
+                            buff_max_level_advantage: 8,
+                            idle_tp_reserve_percent: i as u8 * 10,
+                        }
                     }),
                 }),
                 decision: Some(DecisionDefinition {
@@ -404,10 +407,10 @@ fn save_frontlines_selects_support_buffs_by_level_and_known_weakness() -> Result
         let owner = ActorId(2);
         let setup = &mut prepared.resources.actor_setup[owner.index()];
         let policy = setup.companion.as_mut().unwrap();
-        policy.character = caster;
+        policy.character = Some(caster);
         policy.initial_policy = [1, 4, 1]; // Nearest, Save, Frontlines.
-        policy.limits[4].tp_reserve_percent = 75;
-        policy.limits[4].buff_max_level_advantage = 0;
+        policy.limits[3].tp_reserve_percent = 75;
+        policy.limits[3].buff_max_level_advantage = 0;
         let spell = setup.techniques[0].action;
         prepared.resources.actions.entries[spell.0] = Arc::new(recovery_cast(
             crate::SpellBenefit::Buff(buff),
@@ -617,7 +620,7 @@ fn grounded_companion_falls_back_to_normals_with_only_an_aerial_arte_enabled() -
     let mut prepared = prepared_combo_arte(true)?;
     let setup = &mut prepared.resources.actor_setup[owner.index()];
     let companion = setup.companion.as_mut().unwrap();
-    companion.character = crate::Character::Regal;
+    companion.character = Some(crate::Character::Regal);
     companion.initial_policy = [1, 1, 6];
     setup.techniques[0].capabilities.regal_family = Some(crate::RegalArteFamily::Aerial);
     let battle = prepared.finish()?;
@@ -690,7 +693,7 @@ fn sheenas_summon_filter_applies_to_autonomous_choices_but_not_explicit_orders()
         .companion
         .as_mut()
         .unwrap();
-    companion.character = crate::Character::Sheena;
+    companion.character = Some(crate::Character::Sheena);
     companion.initial_policy = [1, 1, 6];
     let mut battle = prepared.finish()?;
     let mut random = battle.random;
@@ -822,7 +825,11 @@ fn automatic_normal_requests_use_the_authored_fallback_after_sampling() -> Resul
 #[test]
 fn unchanged_approach_does_not_query_geometry_or_consume_randomness() -> Result<()> {
     let prepared = prepared()?;
-    for character in [crate::Character::Lloyd, crate::Character::Colette] {
+    for character in [
+        None,
+        Some(crate::Character::Lloyd),
+        Some(crate::Character::Colette),
+    ] {
         let mut policy = prepared.resources.actor_setup[2]
             .companion
             .as_ref()

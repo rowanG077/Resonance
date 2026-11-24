@@ -180,6 +180,8 @@ pub(crate) struct BattleResources {
     pub(crate) grade_rank: crate::Difficulty,
     pub(crate) arena_boundary: bool,
     pub(crate) actions: ActionDefinitions,
+    pub(crate) elemental_variants:
+        std::collections::BTreeMap<(crate::TechniqueId, crate::Element), crate::TechniqueId>,
 }
 
 impl PreparedBattle {
@@ -447,6 +449,7 @@ impl PreparedBattle {
                 unison_available: false,
                 arena_boundary: false,
                 actions,
+                elemental_variants: Default::default(),
             },
         })
     }

@@ -6,7 +6,7 @@ pub use resonance_content::battle_action::EnemyRequirements;
 
 /// An entry in the enemy catalogue, independent of its live actor slot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct EnemyId(pub u8);
+pub struct EnemyId(pub u32);
 
 /// An actor's prepared enemy-choice row, distinct from its executable action.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -37,7 +37,7 @@ pub struct EnemyChoice {
     pub weight: u8,
     pub chain_group: u8,
     pub followup_chance: u8,
-    pub requirements: EnemyRequirements,
+    pub requirements: EnemyRequirements<u32>,
     pub target_policy: Option<TargetPolicy>,
     pub target_allies: bool,
     pub return_to_formation: bool,
@@ -358,9 +358,7 @@ impl Battle {
                                 && self.prepared.actor_setup[other_index]
                                     .enemy_decision
                                     .as_ref()
-                                    .is_some_and(|definition| {
-                                        u16::from(definition.enemy_id.0) == enemy
-                                    })
+                                    .is_some_and(|definition| definition.enemy_id.0 == enemy)
                         })
                     }
                 }
@@ -933,6 +931,7 @@ mod tests {
                 tp_cost: 0,
                 execution: crate::ActionExecution::Casting(std::sync::Arc::new(
                     crate::CastingDefinition {
+                        release_voice: None,
                         armor: None,
                         incantation_lead: None,
                         chant: vec![],
@@ -1380,15 +1379,15 @@ mod tests {
             .enemy_decision
             .as_mut()
             .unwrap();
-        owner.enemy_id = EnemyId(10);
+        owner.enemy_id = EnemyId(70_000);
         owner.choices[0].requirements.max_enemies = None;
         owner.choices[0].requirements.predicates =
-            vec![resonance_content::battle_action::EnemyPredicate::AllyAbsent(10)];
+            vec![resonance_content::battle_action::EnemyPredicate::AllyAbsent(70_000)];
         battle.prepared.actor_setup[2]
             .enemy_decision
             .as_mut()
             .unwrap()
-            .enemy_id = EnemyId(10);
+            .enemy_id = EnemyId(70_000);
         battle.actors[2].availability = crate::ActorAvailability::Active;
         assert_eq!(
             battle.choose_enemy_action(ActorId(1))?,

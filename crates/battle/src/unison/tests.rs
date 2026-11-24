@@ -374,7 +374,6 @@ fn companion_kill_during_unison_leaves_the_hud_with_the_opener_until_it_returns(
                 },
             },
             model: ResourceId(0),
-            effects: ResourceId(0),
             speaker: None,
             speaker_model: None,
         }],
@@ -433,6 +432,10 @@ fn unison_elemental_conversion_keeps_base_counts_and_recipe_identity() {
 
     for variant in elemental::VARIANTS {
         let mut battle = fixture(true);
+        battle.prepared.elemental_variants.insert(
+            (TechniqueId(variant.base), variant.element),
+            TechniqueId(variant.id),
+        );
         battle.actors[0].equipment.base_element = Some(variant.element);
         let action = battle.prepared.actions.insert(ActionDefinition {
             normal: None,
@@ -489,6 +492,10 @@ fn unison_elemental_hammer_rolls_once_and_preserves_lucky_toss() {
 
     for luck in [0, 800] {
         let mut battle = fixture(false);
+        battle.prepared.elemental_variants.insert(
+            (TechniqueId(40), crate::Element::Ice),
+            TechniqueId(elemental::ICE_HAMMER),
+        );
         battle.actors[0].equipment.base_element = Some(crate::Element::Ice);
         battle.actors[0].equipment.luck = luck;
         let variants = [24, 30, 40].map(|duration| {

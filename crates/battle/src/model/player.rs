@@ -161,7 +161,7 @@ pub enum ModelRequest {
     },
     Equip {
         actor: ActorId,
-        items: [u16; 2],
+        items: [Option<u16>; 2],
     },
 }
 
@@ -171,6 +171,8 @@ pub(crate) enum UpdatePhase {
     Complete,
     PoseOnly,
     FinishPose,
+    ActionPose,
+    ActionFinish,
 }
 
 impl ModelRequest {
@@ -245,6 +247,7 @@ pub struct Models {
     advanced_update: Option<u64>,
     pub(super) draw_update: Option<u64>,
     hit_stopped: Vec<bool>,
+    pose_eligible: crate::ActorSet,
     pub(super) approach_centers: Vec<Vec<[f32; 3]>>,
     pub(super) approach_geometry_active: bool,
     weapon_overrides: BTreeMap<ActorId, SavedWeapons>,
@@ -304,6 +307,7 @@ impl Models {
             advanced_update: None,
             draw_update: None,
             hit_stopped: vec![false; actors.len()],
+            pose_eligible: Default::default(),
             weapon_overrides: BTreeMap::new(),
         })
     }
@@ -568,7 +572,9 @@ impl Models {
         phase: UpdatePhase,
         hosted: &[crate::HostedParticipant],
     ) -> Result<()> {
-        let pose_only = phase == UpdatePhase::PoseOnly;
+        let pose_only = matches!(phase, UpdatePhase::PoseOnly | UpdatePhase::ActionPose);
+        let action_phase = matches!(phase, UpdatePhase::ActionPose | UpdatePhase::ActionFinish);
+        let finish_pose = matches!(phase, UpdatePhase::FinishPose | UpdatePhase::ActionFinish);
         // Unison charge scenes own the final pose until the attack takes over.
         let settle = settle
             && !frame.unison.as_ref().is_some_and(|scene| {
@@ -600,7 +606,10 @@ impl Models {
             });
         }
         let already_advanced = self.advanced_update == Some(frame.update);
-        if !pose_only {
+        if !action_phase && pose_only {
+            self.pose_eligible = Default::default();
+        }
+        if !pose_only && !action_phase {
             self.advanced_update = Some(frame.update);
         }
         let mut requests = std::mem::take(&mut frame.model_requests);
@@ -614,6 +623,7 @@ impl Models {
         };
         for (index, actor) in frame.actors.iter().enumerate().take(self.models.len()) {
             let ticking = !already_advanced
+                && !action_phase
                 && (clock == BattleClock::Running
                     || clock == BattleClock::SummonTransition
                     || clock == BattleClock::Rescue(ActorId(index as u8))
@@ -632,10 +642,14 @@ impl Models {
             if ticking && !pose_only {
                 self.hit_stopped[index] = !cinematic && paused && actor.time_stop == 0;
             }
-            let advance = ticking
+            let advance = (ticking || action_phase)
+                && (!action_phase || self.pose_eligible.contains(ActorId(index as u8)))
                 && (cinematic || !paused && !resuming)
                 && actor.availability != crate::ActorAvailability::Petrified;
-            let advance_pose = advance && phase != UpdatePhase::FinishPose;
+            if !action_phase && pose_only && advance {
+                self.pose_eligible.insert(ActorId(index as u8));
+            }
+            let advance_pose = advance && !finish_pose;
             let mut advance_outgoing = advance_pose;
             let inherited_world = hosted
                 .iter()
@@ -658,7 +672,7 @@ impl Models {
                 })
                 .transpose()?;
             if let Some(model) = &mut self.models[index] {
-                if !already_advanced && phase != UpdatePhase::FinishPose {
+                if !already_advanced && !action_phase && !finish_pose {
                     model.shown.particle_world = model.shown.world;
                     model.outgoing_pose_finished = false;
                 }
@@ -770,9 +784,9 @@ impl Models {
                 model.step_with_phases(
                     actor,
                     advance_pose,
-                    advance,
+                    advance && !action_phase,
                     ticking,
-                    advance || releasing,
+                    (advance && !action_phase) || releasing,
                     draw_offset,
                 )?;
                 let mut tint = model.definition.tint;
@@ -908,10 +922,11 @@ impl Models {
     pub fn equipment_for_items(
         &self,
         actor: ActorId,
-        items: [u16; 2],
+        items: [Option<u16>; 2],
     ) -> Vec<Arc<WeaponDefinition>> {
         items
             .into_iter()
+            .flatten()
             .filter_map(|item| self.equipment.get(&(actor, item)))
             .flatten()
             .cloned()
@@ -1136,6 +1151,7 @@ impl Models {
             Equip { items, .. } => {
                 let definitions = items
                     .into_iter()
+                    .flatten()
                     .filter_map(|item| self.equipment.get(&(actor, item)))
                     .flatten()
                     .cloned()
