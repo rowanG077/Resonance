@@ -332,7 +332,7 @@ fn locomotion_keeps_airborne_momentum_and_resumes_run_after_guard() -> Result<()
 
 fn companion_policy(technique: u8) -> crate::CompanionDefinition {
     crate::CompanionDefinition {
-        character: crate::Character::Lloyd,
+        character: Some(crate::Character::Lloyd),
         target_strategies: crate::TargetPolicy::PARTY,
         positioning: crate::tests::companion_positioning(),
         normal_selection: crate::tests::companion_normal_selection(),
@@ -343,7 +343,7 @@ fn companion_policy(technique: u8) -> crate::CompanionDefinition {
             healing_threshold_percent: 65,
             buff_max_level_advantage: 8,
             idle_tp_reserve_percent: 30,
-        }; 9],
+        }; 8],
     }
 }
 
@@ -439,7 +439,7 @@ fn colette_approach(control: Control, normal: NormalAttack, target_x: f32) -> Ba
     thrust.minimum_reach = 320.;
     thrust.reach = 400.;
     setup.companion = Some(crate::CompanionDefinition {
-        character: crate::Character::Colette,
+        character: Some(crate::Character::Colette),
         initial_policy: [
             0,
             0,

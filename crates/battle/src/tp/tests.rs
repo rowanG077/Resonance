@@ -58,6 +58,33 @@ fn modified_cost_admission_rejects_insufficient_tp_without_payment() {
         assert_eq!(frame.actions.len(), 1);
         assert_eq!(battle.actors[0].tp, 0);
     }
+    let mut battle = battle(false, Side::Party, 40);
+    battle.actors[0].equipment.free_arte_chance = 100;
+    let mut expected_random = battle.random;
+    battle.step(request()).unwrap();
+    expected_random.next_u16();
+    assert_eq!(battle.random, expected_random);
+    assert_eq!(battle.actors[0].tp, 12);
+    assert!(battle.free_arte_pending(ActorId(0)));
+    // A benefit survives unequipping; previews draw nothing and agree with payment.
+    battle.actors[0].equipment.free_arte_chance = 0;
+    for _ in 0..3 {
+        assert_eq!(
+            battle.technique_tp_cost(ActorId(0), crate::ActionKey(0)),
+            Some(0)
+        );
+    }
+    assert_eq!(battle.random, expected_random);
+    let id = battle.snapshot().actions[0].0;
+    battle.interrupt_actor(ActorId(0), &mut vec![]);
+    battle.enter_idle(ActorId(0));
+    expected_random.next_u16(); // The existing idle transition resets automatic guard chance.
+    assert_eq!(battle.random, expected_random);
+    battle.step(request()).unwrap();
+    assert_eq!(battle.actors[0].tp, 12);
+    assert!(!battle.free_arte_pending(ActorId(0)));
+    assert_eq!(battle.random, expected_random);
+    assert_ne!(battle.snapshot().actions[0].0, id);
 }
 
 #[test]
