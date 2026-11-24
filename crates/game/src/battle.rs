@@ -1,9 +1,8 @@
 //! Battle sequence preparation. Filesystem integrity and rendering resource
 //! preparation belong to the caller, before this batch can be activated.
-mod advanced_ground_spells;
 pub mod ai;
-mod aqua_laser;
 pub mod audio;
+pub mod authored;
 mod colette_spells;
 pub mod command;
 pub mod companion;
@@ -38,7 +37,6 @@ pub mod normal;
 pub mod nurse;
 pub mod party;
 mod pattern_spells;
-mod photon;
 mod prism;
 pub mod profile;
 mod projectile;

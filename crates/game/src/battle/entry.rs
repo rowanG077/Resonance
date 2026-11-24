@@ -5,14 +5,15 @@ use anyhow::{Context, Result, ensure};
 use resonance_battle::{Playback, Random, Side};
 use resonance_content::{
     animation::Motion,
-    battle_profile::{Entry, Profile},
+    battle_profile::{Entry, ProfileBody},
 };
 use std::{collections::BTreeMap, sync::Arc};
+use symphonia_constants::{MusicBankId, MusicId};
 
 pub fn initial_playback(
     random: &mut Random,
     entry: &Entry,
-    profile: &Profile,
+    profile: &ProfileBody,
     side: Side,
     motions: &BTreeMap<u16, Arc<Motion>>,
     (hp, max_hp): (i32, i32),
@@ -69,21 +70,29 @@ pub fn initial_playback(
 }
 
 /// Ordinary battle themes eligible for the fixed startup recording cache.
-pub const COMMON_MUSIC: [u16; 3] = [85, 86, 92];
+pub const COMMON_MUSIC: [u16; 3] = [
+    MusicId::FullForce.raw(),
+    MusicId::LikeAGlintOfLight.raw(),
+    MusicId::KeenEdgedBlade.raw(),
+];
 
 /// An encounter override takes precedence over the map and world themes.
-pub fn music(setup: &resonance_events::battle::Setup, map: u32, world_selection: i32) -> u16 {
-    setup.music.unwrap_or({
-        if map == 0x20c {
-            COMMON_MUSIC[2]
-        } else {
-            match world_selection {
-                1 => COMMON_MUSIC[1],
-                2 => COMMON_MUSIC[2],
-                _ => COMMON_MUSIC[0],
-            }
-        }
-    })
+pub fn music(
+    setup: &resonance_events::battle::Setup,
+    field_music: Option<&resonance_content::music::Key>,
+    world_selection: i32,
+    bindings: &resonance_content::resources::NativeBindings<resonance_content::music::Definition>,
+) -> Result<resonance_content::music::Key> {
+    if let Some(key) = setup.music.as_ref().or(field_music) {
+        return Ok(key.clone());
+    }
+    Ok(bindings
+        .target(u32::from(match MusicBankId::try_from(world_selection) {
+            Ok(MusicBankId::TetheAlla) => COMMON_MUSIC[1],
+            Ok(MusicBankId::TetheAllaLate) => COMMON_MUSIC[2],
+            _ => COMMON_MUSIC[0],
+        }))?
+        .clone())
 }
 
 pub(super) fn camera_leader(controls: impl Iterator<Item = resonance_battle::Control>) -> usize {
@@ -115,24 +124,39 @@ mod tests {
     }
     #[test]
     fn music_selection_preserves_precedence() -> Result<()> {
+        let key = |id| resonance_content::music::Key::new(format!("audio/music/theme-{id}"));
+        let bindings = resonance_content::resources::NativeBindings::new(
+            [85, 86, 92]
+                .into_iter()
+                .map(|id| Ok((id, key(id)?)))
+                .collect::<Result<Vec<_>>>()?,
+        )?;
         let mut setup = resonance_events::battle::Setup {
             route: [0; 5],
-            encounter: resonance_events::battle::Encounter::Formation(0),
-            arena: 0,
+            encounter: resonance_events::battle::Encounter::Formation(
+                resonance_content::battle_rules::FormationKey::new("battle/formations/unused")?,
+            ),
+            arena: resonance_content::battle_stage::document::Key::new("battle/arenas/unused")?,
+            native_arena: None,
             defeat: resonance_events::battle::DefeatPolicy::GameOver,
             music: None,
         };
         assert_eq!(
             [
-                music(&setup, 1, 0),
-                music(&setup, 1, 1),
-                music(&setup, 1, 2)
+                music(&setup, None, 0, &bindings)?,
+                music(&setup, None, 1, &bindings)?,
+                music(&setup, None, 2, &bindings)?
             ],
-            [85, 86, 92]
+            [key(85)?, key(86)?, key(92)?]
         );
-        assert_eq!(music(&setup, 0x20c, 1), 92);
-        setup.music = Some(12);
-        assert_eq!(music(&setup, 0x20c, 2), 12);
+        // The field's explicit battle theme replaces the old map-number special case.
+        let field_theme = key(92)?;
+        assert_eq!(
+            music(&setup, Some(&field_theme), 1, &bindings)?,
+            field_theme
+        );
+        setup.music = Some(key(12)?);
+        assert_eq!(music(&setup, Some(&field_theme), 2, &bindings)?, key(12)?);
         Ok(())
     }
 }

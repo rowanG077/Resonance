@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 /// caller-owned snapshot for the full encounter preparation boundary.
 pub fn prepare_named(
     library: &resonance_content::library::Library,
-    arena: u16,
+    arena: &battle_stage::document::Key,
 
     diagnostics: resonance_content::diagnostics::Diagnostics,
     cancelled: impl Fn() -> bool,
@@ -36,19 +36,22 @@ impl Model {
         stage
             .layers
             .iter()
-            .map(|(&slot, layer)| {
+            .enumerate()
+            .map(|(index, layer)| {
+                let slot = u8::try_from(index)?;
                 let skeleton = resonance_content::animation::Skeleton::from_glb(
-                    &files.read(&layer.scene.mesh)?,
+                    &files.read(&layer.model.scene.mesh)?,
                 )?;
                 ensure!(
                     skeleton
                         .bones
                         .iter()
                         .map(|b| &b.name)
-                        .eq(layer.scene.bone_names.iter()),
+                        .eq(layer.model.scene.bone_names.iter()),
                     "stage bone indices differ from its mesh"
                 );
                 let motion = layer
+                    .model
                     .selected_clip()?
                     .map(|(_, clip)| {
                         let motion =
@@ -62,7 +65,7 @@ impl Model {
                     Self {
                         skeleton,
                         motion,
-                        rate: stage.animation_rates.get(&slot).copied().unwrap_or(0.),
+                        rate: layer.animation_rate.unwrap_or(0.5),
                     },
                 ))
             })
@@ -96,17 +99,16 @@ mod tests {
         let root =
             std::env::var_os("RESONANCE_TEST_ASSETS").context("set RESONANCE_TEST_ASSETS")?;
         let library = resonance_content::library::Library::open(std::path::Path::new(&root), &[])?;
-        let mappings = library
-            .snapshot()
-            .mappings(battle_stage::document::MAPPINGS)?
-            .clone();
+        let mappings = library.document::<resonance_content::resources::NativeBindings<
+            battle_stage::document::Definition,
+        >>(battle_stage::document::MAPPINGS)?;
         let diagnostics = resonance_content::diagnostics::Diagnostics::new(true);
         let mut count = 0;
         let mut joints = 0;
-        for (id, _) in mappings.iter() {
+        for (_, key) in mappings.iter() {
             let mut snapshot = library.snapshot();
             let stage =
-                battle_stage::document::capture(&mut snapshot, id as u16, &diagnostics, &|| false)?;
+                battle_stage::document::capture(&mut snapshot, key, &diagnostics, &|| false)?;
             let files = Files::from_snapshot(snapshot, || false, diagnostics.clone())?;
             let models = Model::load(&files, &stage)?;
             for tick in [0, 1, 120] {
@@ -119,15 +121,24 @@ mod tests {
                         pose.iter().flatten().flatten().all(|v| v.is_finite()),
                         "nonfinite arena pose"
                     );
-                    assert_eq!(pose.len(), stage.layers[&slot].scene.bone_names.len());
+                    assert_eq!(
+                        pose.len(),
+                        stage.layers[usize::from(slot)].model.scene.bone_names.len()
+                    );
                 }
-                for (&slot, &joint) in &stage.scenery_bones {
-                    assert!(poses.contains_key(&slot));
-                    assert!(poses[&0].get(usize::from(joint)).is_some());
+                for (slot, layer) in stage.layers.iter().enumerate() {
+                    if let Some(joint) = layer.joint {
+                        assert!(poses.contains_key(&u8::try_from(slot)?));
+                        assert!(poses[&0].get(usize::from(joint)).is_some());
+                    }
                 }
             }
             count += models.len();
-            joints += stage.scenery_bones.len();
+            joints += stage
+                .layers
+                .iter()
+                .filter(|layer| layer.joint.is_some())
+                .count();
         }
         assert_eq!((mappings.iter().count(), count, joints), (86, 415, 305));
         eprintln!(
