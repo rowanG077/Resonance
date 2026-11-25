@@ -99,8 +99,8 @@ impl Rig {
         &self,
         actor: &resonance_events::Actor,
         world: &resonance_events::GameWorld,
-        tick: u32,
         scale: Vec3,
+        carrier: Option<GlobalTransform>,
         pose_chains: &[String],
         mut authored_pose: impl FnMut(Entity) -> Option<(GlobalTransform, bool)>,
     ) -> Option<PredictedPose> {
@@ -120,6 +120,7 @@ impl Rig {
             .collect::<Option<BTreeMap<_, _>>>()?;
         let mut branch = self.clone();
         branch.controls(actor, world);
+        let tick = world.tick;
         let steps = tick
             .saturating_sub(self.tick?)
             .min(resonance_events::projectile::CHAIN_HISTORY_TICKS);
@@ -132,8 +133,15 @@ impl Rig {
                     .unwrap_or_default()
             })
             .collect();
-        let yaw = actor.appearance.fixed_heading.unwrap_or(actor.heading);
-        let worlds = branch.evaluate(&authored, scale, yaw, pose_chains, &forces);
+        let model_rotation = model_rotation(actor);
+        let worlds = branch.evaluate_in_field(
+            authored,
+            scale,
+            model_rotation,
+            carrier,
+            pose_chains,
+            &forces,
+        );
         let pins = self
             .chains
             .iter()
@@ -212,7 +220,8 @@ impl Rig {
     pub(super) fn advance(
         &mut self,
         helper: &TransformHelper,
-        yaw: f32,
+        model_rotation: Quat,
+        carrier: Option<GlobalTransform>,
         tick: u32,
         settle: bool,
         pose_chains: &[String],
@@ -237,7 +246,14 @@ impl Rig {
                     .unwrap_or_default()
             })
             .collect();
-        self.pose = self.evaluate(&authored, actor.scale, yaw, pose_chains, &forces);
+        self.pose = self.evaluate_in_field(
+            authored,
+            actor.scale,
+            model_rotation,
+            carrier,
+            pose_chains,
+            &forces,
+        );
         self.tick = Some(tick);
         Some(())
     }
@@ -324,15 +340,40 @@ impl Rig {
             .collect()
     }
 
+    fn evaluate_in_field(
+        &mut self,
+        mut authored: BTreeMap<u16, Authored>,
+        actor_scale: Vec3,
+        model_rotation: Quat,
+        carrier: Option<GlobalTransform>,
+        pose_chains: &[String],
+        forces: &[Vec3],
+    ) -> BTreeMap<u16, GlobalTransform> {
+        // The actor root is attached after skinning. Solve under the moving
+        // carrier so gravity and inertia act in the same field as free actors.
+        if let Some(frame) = carrier {
+            for bone in authored.values_mut() {
+                bone.world = frame * bone.world;
+            }
+        }
+        let mut pose = self.evaluate(&authored, actor_scale, model_rotation, pose_chains, forces);
+        if let Some(frame) = carrier {
+            let inverse = GlobalTransform::from(frame.affine().inverse());
+            for world in pose.values_mut() {
+                *world = inverse * *world;
+            }
+        }
+        pose
+    }
+
     fn evaluate(
         &mut self,
         authored: &BTreeMap<u16, Authored>,
         actor_scale: Vec3,
-        yaw: f32,
+        model_rotation: Quat,
         pose_chains: &[String],
         forces: &[Vec3],
     ) -> BTreeMap<u16, GlobalTransform> {
-        let actor_rotation = Quat::from_rotation_z(yaw.to_radians());
         let mut output = BTreeMap::new();
         for driven in &mut self.chains {
             let chain = &driven.chain;
@@ -351,7 +392,7 @@ impl Rig {
                 simulation.previous[1..].copy_from_slice(&targets[1..]);
                 simulation.rotations.fill(Default::default());
                 simulation.targets = targets;
-                simulation.heading = Some(actor_rotation);
+                simulation.heading = Some(model_rotation);
                 continue;
             }
             let plane = chain.collision_plane.as_ref().map(|p| {
@@ -370,7 +411,7 @@ impl Rig {
             } else {
                 chain.attraction
             };
-            simulation.advance(chain, &targets, plane, attraction, forces, actor_rotation);
+            simulation.advance(chain, &targets, plane, attraction, forces, model_rotation);
             // Keep the terminal guide at its animated world pose.
             let tip = chain.joints.last().unwrap().node;
             output.entry(tip).or_insert(authored[&tip].world);
@@ -382,10 +423,17 @@ impl Rig {
                 );
                 pose.translation = simulation.positions[index];
                 if !chain.preserve_rotation {
-                    let correction =
-                        Quat::from_array(simulation.rotations[index].orientation().to_array());
-                    pose.rotation =
-                        actor_rotation * correction * actor_rotation.inverse() * pose.rotation;
+                    let inverse = model_rotation.inverse();
+                    if chain.rotation_locks == [false; 2] {
+                        let correction = simulation.rotations[index].orientation().to_array();
+                        pose.rotation =
+                            model_rotation * Quat::from_array(correction) * inverse * pose.rotation;
+                    } else {
+                        let rest = inverse * (targets[index + 1] - targets[index]);
+                        let solved = inverse
+                            * (simulation.positions[index + 1] - simulation.positions[index]);
+                        pose.rotation *= locked_rotation(chain.rotation_locks, rest, solved);
+                    }
                 }
                 output.insert(joint.node, GlobalTransform::from(pose));
             }
@@ -435,6 +483,32 @@ impl Rig {
         }
 
         locals
+    }
+}
+
+fn model_rotation(actor: &resonance_events::Actor) -> Quat {
+    let [x, y] = actor.tilt_degrees();
+    Quat::from_euler(
+        EulerRot::ZYX,
+        actor.model_heading().to_radians(),
+        y.to_radians(),
+        x.to_radians(),
+    )
+}
+
+/// A locked segment measures its change of elevation or azimuth in model
+/// coordinates, then turns about the corresponding axis of the authored bone.
+fn locked_rotation(locks: [bool; 2], rest: Vec3, solved: Vec3) -> Quat {
+    match locks {
+        [false, true] => {
+            let elevation = |v: Vec3| v.y.atan2(v.x.hypot(v.z));
+            Quat::from_rotation_x(elevation(solved) - elevation(rest))
+        }
+        [true, false] => {
+            let azimuth = |v: Vec3| v.x.atan2(v.z);
+            Quat::from_rotation_y(azimuth(solved) - azimuth(rest))
+        }
+        _ => Quat::IDENTITY,
     }
 }
 
@@ -529,6 +603,7 @@ pub(super) fn apply(
     art: Res<Art>,
     mut rigs: Query<(&ActorPart, &mut Rig)>,
     parts: Query<&ActorPart>,
+    frames: Query<&crate::field_pose::AttachmentFrame>,
     mut transforms: ParamSet<(TransformHelper, (Query<&mut Transform>, ResMut<Locals>))>,
     mut applied: ResMut<super::field_audit::Applied>,
 ) {
@@ -556,10 +631,22 @@ pub(super) fn apply(
                 .and_then(|index| art.models[&part.resource][part.part].spec.clips.get(index))
                 .map(|clip| clip.pose_chains.as_slice())
                 .unwrap_or_default();
-            let yaw = actor.appearance.fixed_heading.unwrap_or(actor.heading);
+            let model_rotation = model_rotation(actor);
+            let carrier = crate::field_pose::carrier_frame(
+                &state.get().events,
+                actor,
+                frames.get(rig.root).ok(),
+            );
             if culled
                 || rig
-                    .advance(&helper, yaw, tick, state.checkpoint.is_some(), pose_chains)
+                    .advance(
+                        &helper,
+                        model_rotation,
+                        carrier,
+                        tick,
+                        state.checkpoint.is_some(),
+                        pose_chains,
+                    )
                     .is_some()
             {
                 primary.insert(part.actor, rig.root);
@@ -681,7 +768,7 @@ impl Simulation {
                     (self.positions[index] - self.previous[index]) * joint.damping;
                 self.previous[index] = self.positions[index];
             }
-            if !chain.preserve_rotation {
+            if !chain.preserve_rotation && chain.rotation_locks == [false; 2] {
                 // Transport the basis through every simulated direction, including catch-up ticks.
                 let inverse = previous_heading.slerp(heading, t).inverse();
                 for ((rotation, rest), solved) in self
@@ -778,14 +865,39 @@ mod tests {
                 )
             })
             .collect();
+        // The carried rig returns poses relative to its carrier, while the
+        // reference advances the same joints directly in field coordinates.
+        let carrier = GlobalTransform::from(
+            Transform::from_xyz(5., -3., 7.).with_rotation(Quat::from_rotation_x(0.75)),
+        );
+        let field_targets = authored
+            .iter()
+            .map(|(&node, bone)| {
+                (
+                    node,
+                    Authored {
+                        world: carrier * bone.world,
+                        affine: bone.affine,
+                    },
+                )
+            })
+            .collect();
         let mut real = rig.clone();
-        let expected = real.evaluate(&authored, Vec3::ONE, 0., &[], &[Vec3::ZERO]);
+        let expected = real.evaluate(
+            &field_targets,
+            Vec3::ONE,
+            Quat::IDENTITY,
+            &[],
+            &[Vec3::ZERO],
+        );
+        let mut next_world = resonance_events::GameWorld::default();
+        next_world.tick = 31;
         let mut storage = resonance_game::field::PredictionBuffer::new().unwrap();
         let counts = resonance_simulation_memory::system_calls();
         for _ in 0..120 {
             let pose = storage
                 .execute(|| {
-                    rig.predict(&actor, &Default::default(), 31, Vec3::ONE, &[], |e| {
+                    rig.predict(&actor, &next_world, Vec3::ONE, Some(carrier), &[], |e| {
                         let i = entities.iter().position(|&n| n == e)?;
                         Some((authored[&(i as u16)].world, false))
                     })
@@ -793,7 +905,11 @@ mod tests {
                 })
                 .unwrap();
             for (node, target) in &expected {
-                assert_eq!(pose.worlds[node], *target);
+                assert!(
+                    (carrier * pose.worlds[node])
+                        .affine()
+                        .abs_diff_eq(target.affine(), 1e-5)
+                );
             }
         }
         assert_eq!(counts, resonance_simulation_memory::system_calls());
@@ -803,6 +919,16 @@ mod tests {
             real.chains[0].simulation.positions
         );
         assert_eq!(rig.chains[0].simulation.targets, targets);
+    }
+
+    #[test]
+    fn locked_hair_measures_elevation_when_the_segment_swings_past_the_shoulder() {
+        // During the Ozette abduction the segment crosses the model's XY
+        // plane. Its elevation rises slightly as its azimuth changes sharply.
+        let rest = Vec3::new(5.663, 1.596, 9.864);
+        let solved = Vec3::new(10.423, 3.984, -2.717);
+        let rotation = locked_rotation([false, true], rest, solved);
+        assert!(rotation.abs_diff_eq(Quat::from_rotation_x(12.31_f32.to_radians()), 0.0001));
     }
 
     #[test]
@@ -1110,7 +1236,7 @@ fn named_pose_selection_uses_the_chain_setting_without_changing_the_solver() {
             impulses: BTreeMap::new(),
             disabled: false,
         };
-        rig.evaluate(&authored, Vec3::ONE, 0., &selected, &forces);
+        rig.evaluate(&authored, Vec3::ONE, Quat::IDENTITY, &selected, &forces);
         let mut direct = Simulation::default();
         direct.advance(
             &chain,
