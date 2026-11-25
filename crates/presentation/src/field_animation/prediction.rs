@@ -74,6 +74,7 @@ pub(crate) fn prepare(
         Option<&crate::secondary_motion::Rig>,
     )>,
     helper: Helper,
+    frames: Query<&crate::field_pose::AttachmentFrame>,
 ) {
     let _timer = crate::performance::smoothing_profile::Timer::start(1);
     if prediction.field().is_none() || prediction.poses().is_some() {
@@ -136,8 +137,8 @@ pub(crate) fn prepare(
                 && let Some(pose) = secondary.predict(
                     actor,
                     world,
-                    world.tick,
                     target_root.scale,
+                    crate::field_pose::carrier_frame(&next.events, actor, frames.get(root).ok()),
                     &animated_roots,
                     |entity| {
                         Some((
