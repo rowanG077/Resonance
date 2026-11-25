@@ -104,6 +104,7 @@ impl Rig {
         pose_chains: &[String],
         mut authored_pose: impl FnMut(Entity) -> Option<(GlobalTransform, bool)>,
     ) -> Option<PredictedPose> {
+        self.tick?;
         let authored = self
             .authored_nodes
             .iter()
@@ -120,21 +121,9 @@ impl Rig {
             .collect::<Option<BTreeMap<_, _>>>()?;
         let mut branch = self.clone();
         branch.controls(actor, world);
-        let tick = world.tick;
-        let steps = tick
-            .saturating_sub(self.tick?)
-            .min(resonance_events::projectile::CHAIN_HISTORY_TICKS);
-        let forces: Vec<_> = (0..steps)
-            .map(|i| {
-                branch
-                    .impulses
-                    .get(&(tick - steps + i + 1))
-                    .copied()
-                    .unwrap_or_default()
-            })
-            .collect();
+        let forces = branch.forces(world.tick, false);
         let model_rotation = model_rotation(actor);
-        let worlds = branch.evaluate_in_field(
+        let worlds = branch.evaluate(
             authored,
             scale,
             model_rotation,
@@ -230,23 +219,8 @@ impl Rig {
             panic!("secondary-motion actor root must expose its scale")
         };
         let authored = self.authored(helper)?;
-        let steps = if self.tick.is_none() && settle {
-            SETTLE_UPDATES
-        } else {
-            self.tick.map_or(1, |previous| {
-                tick.saturating_sub(previous)
-                    .min(resonance_events::projectile::CHAIN_HISTORY_TICKS)
-            })
-        };
-        let forces: Vec<_> = (0..steps)
-            .map(|step| {
-                tick.checked_sub(steps - step - 1)
-                    .and_then(|tick| self.impulses.get(&tick))
-                    .copied()
-                    .unwrap_or_default()
-            })
-            .collect();
-        self.pose = self.evaluate_in_field(
+        let forces = self.forces(tick, settle);
+        self.pose = self.evaluate(
             authored,
             actor.scale,
             model_rotation,
@@ -256,6 +230,25 @@ impl Rig {
         );
         self.tick = Some(tick);
         Some(())
+    }
+
+    fn forces(&self, tick: u32, settle: bool) -> Vec<Vec3> {
+        let steps = if self.tick.is_none() && settle {
+            SETTLE_UPDATES
+        } else {
+            self.tick.map_or(1, |previous| {
+                tick.saturating_sub(previous)
+                    .min(resonance_events::projectile::CHAIN_HISTORY_TICKS)
+            })
+        };
+        (0..steps)
+            .map(|step| {
+                tick.checked_sub(steps - step - 1)
+                    .and_then(|tick| self.impulses.get(&tick))
+                    .copied()
+                    .unwrap_or_default()
+            })
+            .collect()
     }
 
     /// The same world-space overlay can be bound to an equipment outline.
@@ -340,7 +333,7 @@ impl Rig {
             .collect()
     }
 
-    fn evaluate_in_field(
+    fn evaluate(
         &mut self,
         mut authored: BTreeMap<u16, Authored>,
         actor_scale: Vec3,
@@ -356,24 +349,6 @@ impl Rig {
                 bone.world = frame * bone.world;
             }
         }
-        let mut pose = self.evaluate(&authored, actor_scale, model_rotation, pose_chains, forces);
-        if let Some(frame) = carrier {
-            let inverse = GlobalTransform::from(frame.affine().inverse());
-            for world in pose.values_mut() {
-                *world = inverse * *world;
-            }
-        }
-        pose
-    }
-
-    fn evaluate(
-        &mut self,
-        authored: &BTreeMap<u16, Authored>,
-        actor_scale: Vec3,
-        model_rotation: Quat,
-        pose_chains: &[String],
-        forces: &[Vec3],
-    ) -> BTreeMap<u16, GlobalTransform> {
         let mut output = BTreeMap::new();
         for driven in &mut self.chains {
             let chain = &driven.chain;
@@ -436,6 +411,13 @@ impl Rig {
                     }
                 }
                 output.insert(joint.node, GlobalTransform::from(pose));
+            }
+        }
+
+        if let Some(frame) = carrier {
+            let inverse = GlobalTransform::from(frame.affine().inverse());
+            for world in output.values_mut() {
+                *world = inverse * *world;
             }
         }
 
@@ -603,7 +585,7 @@ pub(super) fn apply(
     art: Res<Art>,
     mut rigs: Query<(&ActorPart, &mut Rig)>,
     parts: Query<&ActorPart>,
-    frames: Query<&crate::field_pose::AttachmentFrame>,
+    attachments: crate::field_pose::AttachedActors,
     mut transforms: ParamSet<(TransformHelper, (Query<&mut Transform>, ResMut<Locals>))>,
     mut applied: ResMut<super::field_audit::Applied>,
 ) {
@@ -611,6 +593,7 @@ pub(super) fn apply(
     let mut primary = BTreeMap::new();
     {
         let helper = transforms.p0();
+        let mut frames = None;
         for (part, mut rig) in &mut rigs {
             if part.part != 0 {
                 continue;
@@ -632,11 +615,20 @@ pub(super) fn apply(
                 .map(|clip| clip.pose_chains.as_slice())
                 .unwrap_or_default();
             let model_rotation = model_rotation(actor);
-            let carrier = crate::field_pose::carrier_frame(
-                &state.get().events,
-                actor,
-                frames.get(rig.root).ok(),
-            );
+            let carrier = if !culled && actor.attachment.is_some() {
+                frames
+                    .get_or_insert_with(|| {
+                        attachments.carrier_frames(
+                            &state.get().events.world,
+                            |root, _| helper.local(root).ok(),
+                            |_, bone, parents| helper.global_with(bone, parents, None).ok(),
+                        )
+                    })
+                    .get(&rig.root)
+                    .copied()
+            } else {
+                None
+            };
             if culled
                 || rig
                     .advance(
@@ -884,9 +876,10 @@ mod tests {
             .collect();
         let mut real = rig.clone();
         let expected = real.evaluate(
-            &field_targets,
+            field_targets,
             Vec3::ONE,
             Quat::IDENTITY,
+            None,
             &[],
             &[Vec3::ZERO],
         );
@@ -1204,20 +1197,6 @@ fn named_pose_selection_uses_the_chain_setting_without_changing_the_solver() {
         Vec3::new(8., 0., 40.),
         Vec3::new(16., 0., 40.),
     ];
-    let authored = chain
-        .joints
-        .iter()
-        .zip(targets)
-        .map(|(joint, p)| {
-            (
-                joint.node,
-                Authored {
-                    world: GlobalTransform::from_translation(p),
-                    affine: false,
-                },
-            )
-        })
-        .collect();
     let forces = [Vec3::X; 30];
     let mut results = Vec::new();
     for selected in [vec![], vec!["cape-left".into()]] {
@@ -1236,7 +1215,28 @@ fn named_pose_selection_uses_the_chain_setting_without_changing_the_solver() {
             impulses: BTreeMap::new(),
             disabled: false,
         };
-        rig.evaluate(&authored, Vec3::ONE, Quat::IDENTITY, &selected, &forces);
+        let authored = chain
+            .joints
+            .iter()
+            .zip(targets)
+            .map(|(joint, p)| {
+                (
+                    joint.node,
+                    Authored {
+                        world: GlobalTransform::from_translation(p),
+                        affine: false,
+                    },
+                )
+            })
+            .collect();
+        rig.evaluate(
+            authored,
+            Vec3::ONE,
+            Quat::IDENTITY,
+            None,
+            &selected,
+            &forces,
+        );
         let mut direct = Simulation::default();
         direct.advance(
             &chain,
