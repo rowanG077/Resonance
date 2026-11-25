@@ -8,9 +8,9 @@ use std::{collections::BTreeMap, sync::Arc};
 mod effects;
 pub(crate) use effects::{EffectCache, EffectModels};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ModelSource {
-    Party(super::party::Character),
+    Party(resonance_content::characters::Key),
     Enemy(u8),
     /// Equipment or a battle-only weapon resource ID.
     Weapon(u16),
@@ -128,7 +128,7 @@ pub(super) fn body(
     files: &Files,
     rig: &battle_model::Rig,
     scene: &resonance_content::ScenePart,
-    profile: &resonance_content::battle_profile::Profile,
+    profile: &resonance_content::battle_profile::ProfileBody,
     motions: BTreeMap<u16, Arc<Motion>>,
     actor: &Actor,
     setup: ModelSetup,
