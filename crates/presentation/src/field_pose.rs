@@ -221,6 +221,24 @@ pub(super) struct AttachmentFrame {
     parent: Transform,
 }
 
+pub(super) fn carrier_frame(
+    events: &resonance_events::EventRuntime,
+    actor: &resonance_events::Actor,
+    retained: Option<&AttachmentFrame>,
+) -> Option<GlobalTransform> {
+    let attachment = actor.attachment.as_ref()?;
+    events
+        .world
+        .attachment_parent(events.resources(), attachment)
+        .ok()
+        .map(|matrix| GlobalTransform::from(Mat4::from_cols_array_2d(&matrix)))
+        .or_else(|| {
+            retained
+                .filter(|frame| frame.actor == attachment.actor && frame.bone == attachment.bone)
+                .map(|frame| frame.parent.into())
+        })
+}
+
 #[derive(bevy::ecs::system::SystemParam)]
 pub(super) struct AttachedActors<'w, 's> {
     actors: Query<'w, 's, (Entity, &'static ActorPart, Option<&'static AttachmentFrame>)>,

@@ -109,7 +109,8 @@ impl GameWorld {
         Ok(frame[3][..3].try_into().unwrap())
     }
 
-    pub(crate) fn attachment_parent(
+    /// The animated carrier bone's rigid transform in field coordinates.
+    pub fn attachment_parent(
         &self,
         resources: &ResourceLibrary,
         attachment: &Attachment,
