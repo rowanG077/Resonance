@@ -2,108 +2,107 @@
 use super::{ActionResources, EffectResource};
 use anyhow::{Context, Result};
 use resonance_battle::{
-    PreparedSpell, RecoveryEffectPlacement, RecoveryTargets, SpellBenefit, SpellOrigin,
-    SpellPolicy, SpellRecovery, conditions::Condition,
+    Element, PreparedSpell, RecoveryTargets, SpellBenefit, SpellEffect, SpellEffectPlacement,
+    SpellOrigin, SpellPolicy, SpellRecovery,
+    conditions::{Buff, Cure},
 };
-use resonance_content::battle_projectile::Table;
-use symphonia_constants::SupportSpellId;
-use symphonia_constants::TechniqueEffect;
+use resonance_content::{
+    battle_effect::Tints,
+    battle_projectile::{SupportBenefit, SupportSpell},
+};
 
 pub fn prepare(
-    spell: SupportSpellId,
-    parameters: &Table,
+    rule: &SupportSpell,
+    element: Option<Element>,
+    tints: Option<&Tints>,
     bank: &EffectResource,
+    common: &EffectResource,
     resources: &mut ActionResources,
 ) -> Result<PreparedSpell> {
-    let limit = if spell == SupportSpellId::PurgatorySeal {
-        // Revival is immediate and occupies only the release visit.
-        0
+    let effect_bank = match rule.benefit {
+        SupportBenefit::Resurrect { .. } => common,
+        _ => bank,
+    };
+    let effect = resources.effect_member(effect_bank, rule.effect)?;
+    // Immediate pulses select the recipient directly and need no retained point.
+    let origin = if rule.at == 0 {
+        SpellOrigin::Caster
     } else {
-        *parameters
-            .support_durations
-            .get(&spell.raw())
-            .context("missing support spell duration")?
+        SpellOrigin::Target
     };
-    let buff = |condition| SpellBenefit::Stat {
-        condition,
-        percent: 10,
-        duration: Some(1800),
-    };
-    let distance_healing = |percent| SpellBenefit::HpByDistance {
-        percent,
-        distance_step: 200,
-        penalty_per_step: 5,
-        maximum_penalty: 25,
-    };
-    let (member, at, benefit) = match spell {
-        SupportSpellId::Recover => (
-            Some(TechniqueEffect::Recover),
-            0,
-            SpellBenefit::Cure(resonance_battle::conditions::Cure::Physical),
-        ),
-        SupportSpellId::Dispel => (
-            Some(TechniqueEffect::Dispel),
-            0,
-            SpellBenefit::Cure(resonance_battle::conditions::Cure::AntiMagic),
-        ),
-        SupportSpellId::Sharpness => (
-            Some(TechniqueEffect::Sharpness),
-            0,
-            buff(Condition::AttackUp),
-        ),
-        SupportSpellId::Barrier => (
-            Some(TechniqueEffect::Barrier),
-            0,
-            buff(Condition::DefenseUp),
-        ),
-        SupportSpellId::Charge => (Some(TechniqueEffect::Charge), 0, SpellBenefit::Tp(15)),
-        SupportSpellId::PurgatorySeal => (None, 0, SpellBenefit::Resurrect(0)),
-        SupportSpellId::Healer => (Some(TechniqueEffect::Healing), 11, distance_healing(25)),
-        SupportSpellId::ChiHealer => (Some(TechniqueEffect::Healing), 11, SpellBenefit::Hp(35)),
-        SupportSpellId::GrandHealer => (Some(TechniqueEffect::Healing), 11, distance_healing(45)),
-    };
-    let effect = member
-        .map(|member| resources.effect_member(bank, member.raw()))
-        .transpose()?;
-    let delayed = at != 0;
-    let transfer = spell == SupportSpellId::Charge;
-    Ok(PreparedSpell {
-        policy: if transfer {
-            SpellPolicy::TransferRecovery {
-                appearance: effect.context("missing transfer artwork")?,
-                apex: 1100.,
-                speed: 15.,
-                benefit,
-            }
+    let mut prepared = PreparedSpell::new(origin, rule.duration);
+    let mut tint = Default::default();
+    let mut targets = RecoveryTargets::Target;
+    let benefit = match rule.benefit {
+        SupportBenefit::Inspect { scan_effect } => {
+            // The lens helper and the scan each attach an effect.
+            prepared.effects.push(SpellEffect {
+                at: rule.at,
+                appearance: resources.effect_member(bank, scan_effect)?,
+                placement: SpellEffectPlacement::TargetCenter,
+                deferred: true,
+                captured_heading_offset: None,
+            });
+            targets = RecoveryTargets::OpponentTarget;
+            SpellBenefit::Scan { location: true }
+        }
+        SupportBenefit::Cure { magical } => SpellBenefit::Cure(if magical {
+            Cure::AntiMagic
         } else {
-            Default::default()
+            Cure::Physical
+        }),
+        SupportBenefit::Stat {
+            condition,
+            percent,
+            duration,
+        } => SpellBenefit::Stat {
+            condition,
+            percent,
+            duration,
         },
-        recovery: if transfer {
-            vec![]
-        } else {
-            vec![SpellRecovery {
-                duration: 1,
-                flash: None,
-                at,
-                benefit,
-                targets: RecoveryTargets::Target,
-                effect_placement: match spell {
-                    SupportSpellId::Recover => RecoveryEffectPlacement::RecipientRoot,
-                    SupportSpellId::Dispel => RecoveryEffectPlacement::CasterFacingCenter,
-                    SupportSpellId::Barrier => RecoveryEffectPlacement::RecipientFacingCenter,
-                    _ => Default::default(),
-                },
-                effect: effect.map(|effect| (effect, Default::default())),
-            }]
+        SupportBenefit::Charge {
+            amount,
+            apex,
+            speed,
+        } => {
+            prepared.policy = SpellPolicy::TransferRecovery {
+                appearance: effect,
+                apex,
+                speed,
+                benefit: SpellBenefit::Tp(amount),
+            };
+            return Ok(prepared);
+        }
+        SupportBenefit::Resurrect { percent } => SpellBenefit::Resurrect(percent),
+        SupportBenefit::Enchant { duration } => {
+            let element = element.context("missing enchantment element")?;
+            tint = tints
+                .and_then(|tints| tints.effect(element as usize + 1))
+                .context("missing enchantment colors")?;
+            SpellBenefit::Buff(Buff::Enchant { element, duration })
+        }
+        SupportBenefit::Hp { percent } => SpellBenefit::Hp(percent),
+        SupportBenefit::HpByDistance {
+            percent,
+            distance_step,
+            penalty_per_step,
+            maximum_penalty,
+        } => SpellBenefit::HpByDistance {
+            percent,
+            distance_step,
+            penalty_per_step,
+            maximum_penalty,
         },
-        ..super::resident_spells::release(
-            // Immediate pulses select the recipient directly and need no retained point.
-            if delayed {
-                SpellOrigin::Target
-            } else {
-                SpellOrigin::Caster
-            },
-            limit,
-        )?
-    })
+    };
+    prepared.aid_response = rule.aid_response;
+    prepared.recovery.push(SpellRecovery {
+        duration: 1,
+        flash: rule.flash,
+        at: rule.at,
+        benefit,
+        targets,
+        effect_placement: rule.placement,
+        effect: Some((effect, tint)),
+    });
+    Ok(prepared)
 }
