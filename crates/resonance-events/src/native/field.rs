@@ -1630,10 +1630,11 @@ impl NativeHost<'_> {
             | NativeCall::CreateAreaTrigger
             | NativeCall::CreateConfirmedTriangleTrigger
             | NativeCall::CreateConfirmedAreaTrigger => {
-                require(
-                    self.world.triggers.len() < 200,
-                    "field trigger limit exceeded",
-                )?;
+                // A script can keep registering the same proximity trigger while
+                // the player moves. Occupied slots remain live until removed.
+                if self.world.triggers.len() >= 200 {
+                    return Ok(NativeResult::Continue(None));
+                }
                 let confirmed = matches!(
                     op,
                     NativeCall::CreateScriptRecordVariant
