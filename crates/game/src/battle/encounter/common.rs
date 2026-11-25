@@ -1,6 +1,7 @@
 //! Immutable playable battle inputs. Scene snapshots share their startup bytes;
 //! no dependency adoption or encounter state is stored here.
 use super::*;
+use symphonia_constants::EquipmentClass;
 #[path = "common_audio.rs"]
 mod audio;
 use crate::battle::model;
@@ -8,15 +9,14 @@ use anyhow::{Context, Result, ensure};
 use resonance_content::{
     ScenePart,
     animation::Motion,
+    battle_audio::Selection,
     battle_effect::{SourceBank, document as effects},
     battle_model::{self, document as models},
-    battle_scene::{
-        self,
-        document::{self as scenes, Kind},
-    },
+    battle_scene::document as scenes,
     diagnostics::Diagnostics,
     library::Snapshot,
     preparation::{ASSET_LIMIT, JSON_LIMIT},
+    sound::Role,
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -24,8 +24,8 @@ use std::{
 };
 
 pub struct Body {
-    pub character: u8,
-    pub costume: u8,
+    pub character: resonance_content::characters::Key,
+    pub costume: resonance_content::costumes::Key,
     pub files: Arc<Files>,
     inputs: Vec<String>,
     pub(super) victory_motions: Arc<crate::battle::victory::PreparedMotions>,
@@ -36,20 +36,24 @@ pub struct Body {
 
 /// One equipped item's captured inputs; retired when no party member selects it.
 pub struct Equipment {
-    pub item: u16,
+    pub item: resonance_content::items::Key,
     pub files: Arc<Files>,
     pub attachment: battle_model::Attachment,
     inputs: Vec<String>,
 }
 
 impl Equipment {
-    fn capture(common: &Files, item: u16, cancelled: &impl Fn() -> bool) -> Result<Arc<Self>> {
+    fn capture(
+        common: &Files,
+        item: &resonance_content::items::Key,
+        cancelled: &impl Fn() -> bool,
+    ) -> Result<Arc<Self>> {
         let mut snapshot = common
             .library()
             .context("common equipment library missing")?
             .snapshot_with(common)?;
         let attachment =
-            models::capture_equipment(&mut snapshot, item, common.diagnostics(), cancelled)?;
+            Self::capture_attachment(&mut snapshot, item, common.diagnostics(), cancelled)?;
         let files = Arc::new(Files::from_snapshot(
             snapshot,
             cancelled,
@@ -61,11 +65,31 @@ impl Equipment {
             .cloned()
             .collect();
         Ok(Arc::new(Self {
-            item,
+            item: item.clone(),
             files,
             attachment,
             inputs,
         }))
+    }
+
+    pub(super) fn capture_attachment(
+        snapshot: &mut Snapshot,
+        item: &resonance_content::items::Key,
+        diagnostics: &Diagnostics,
+        cancelled: &impl Fn() -> bool,
+    ) -> Result<battle_model::Attachment> {
+        let entry = snapshot.capture_resource(item)?;
+        let Some(key) = entry.model else {
+            return Ok(battle_model::Attachment::Nonvisual);
+        };
+        let model = models::capture_equipment(snapshot, &key, diagnostics, cancelled)?;
+        Ok(
+            if entry.category.equipment_kind() == Some(EquipmentClass::Arm) {
+                battle_model::Attachment::Shield(model)
+            } else {
+                battle_model::Attachment::Weapon(model)
+            },
+        )
     }
 
     pub fn parts(&self) -> impl Iterator<Item = &ScenePart> {
@@ -118,45 +142,55 @@ pub enum ModelKind {
 pub struct Common {
     pub files: Arc<Files>,
     pub ui: resonance_content::battle_ui::Art,
-    pub bodies: BTreeMap<u8, Arc<Body>>,
-    alternates: RwLock<BTreeMap<u8, Arc<Body>>>,
-    equipment: RwLock<BTreeMap<u16, Arc<Equipment>>>,
+    pub bodies: BTreeMap<
+        (
+            resonance_content::characters::Key,
+            resonance_content::costumes::Key,
+        ),
+        Arc<Body>,
+    >,
+    alternates: RwLock<
+        BTreeMap<
+            (
+                resonance_content::characters::Key,
+                resonance_content::costumes::Key,
+            ),
+            Arc<Body>,
+        >,
+    >,
+    equipment: RwLock<BTreeMap<resonance_content::items::Key, Arc<Equipment>>>,
     pub banks: BTreeMap<String, Arc<SourceBank>>,
-    pub scenes: BTreeMap<(u8, u16), (battle_scene::Scene, Arc<SourceBank>)>,
+    pub scenes: BTreeMap<scenes::Key, super::EncounterScene<Option<Arc<SourceBank>>>>,
     pub rules: resonance_content::battle_rules::Captured<resonance_content::arte::Catalogue>,
     pub audio: Arc<resonance_content::battle_audio::document::Catalogue>,
-    pub actions: BTreeMap<u16, resonance_content::battle_martial::AuthoredAction>,
-    extra_sounds: BTreeSet<resonance_content::battle_voice::Sound>,
+    pub actions: BTreeSet<resonance_content::action::Key>,
+    extra_sounds: Selection,
     pub(super) effect_models: Arc<model::EffectCache>,
     pub(super) effect_programs: Arc<crate::battle::effect_program::cache::Cache>,
 }
 
 impl Common {
-    pub fn common_music(&self) -> impl Iterator<Item = u16> {
+    pub fn common_music(&self) -> impl Iterator<Item = resonance_content::music::Key> + '_ {
         crate::battle::entry::COMMON_MUSIC
             .into_iter()
             .chain(std::iter::once(crate::battle::lifecycle::VICTORY_MUSIC))
+            .filter_map(|id| self.audio.bindings.music.find(u32::from(id)).cloned())
     }
-
-    /// Fixed player/common cues, including recorded cues used by player voices.
-    /// Enemy/arena-only audio remains encounter-selected.
-    pub fn body(&self, character: u8, costume: u8) -> Option<Arc<Body>> {
-        if costume == 0 {
-            self.bodies.get(&character).cloned()
-        } else {
-            self.alternates
-                .read()
-                .unwrap()
-                .get(&character)
-                .filter(|body| body.costume == costume)
-                .cloned()
-        }
+    pub fn body(
+        &self,
+        owner: &resonance_content::characters::Key,
+        costume: &resonance_content::costumes::Key,
+    ) -> Option<Arc<Body>> {
+        let key = (owner.clone(), costume.clone());
+        self.bodies
+            .get(&key)
+            .cloned()
+            .or_else(|| self.alternates.read().unwrap().get(&key).cloned())
     }
-
     pub fn prepare_costume(
         &self,
-        character: u8,
-        costume: u8,
+        character: &resonance_content::characters::Key,
+        costume: &resonance_content::costumes::Key,
         cancelled: &impl Fn() -> bool,
     ) -> Result<Arc<Body>> {
         let mut snapshot = self
@@ -168,14 +202,12 @@ impl Common {
             &mut snapshot,
             character,
             costume,
-            &self.rules.techniques,
-            &self.actions,
             self.files.diagnostics(),
             cancelled,
         )?;
         let victory = resonance_content::battle_victory::document::capture(
             &mut snapshot,
-            [(character, costume, &captured.selection)],
+            [(character.clone(), costume.clone(), &captured.selection)],
             self.files.diagnostics(),
             cancelled,
         )?;
@@ -191,19 +223,22 @@ impl Common {
         self.alternates
             .write()
             .unwrap()
-            .insert(body.character, body);
+            .insert((body.character.clone(), body.costume.clone()), body);
     }
-    pub fn retire_costume(&self, character: u8) {
-        self.alternates.write().unwrap().remove(&character);
+    pub fn retire_costume(&self, character: &resonance_content::characters::Key) {
+        self.alternates
+            .write()
+            .unwrap()
+            .retain(|(owner, _), _| owner != character);
     }
 
-    pub fn equipment(&self, item: u16) -> Option<Arc<Equipment>> {
-        self.equipment.read().unwrap().get(&item).cloned()
+    pub fn equipment(&self, item: &resonance_content::items::Key) -> Option<Arc<Equipment>> {
+        self.equipment.read().unwrap().get(item).cloned()
     }
 
     pub fn prepare_equipment(
         &self,
-        item: u16,
+        item: &resonance_content::items::Key,
         cancelled: &impl Fn() -> bool,
     ) -> Result<Arc<Equipment>> {
         Equipment::capture(&self.files, item, cancelled)
@@ -213,11 +248,11 @@ impl Common {
         self.equipment
             .write()
             .unwrap()
-            .insert(equipment.item, equipment);
+            .insert(equipment.item.clone(), equipment);
     }
 
-    pub fn retire_equipment(&self, item: u16) {
-        self.equipment.write().unwrap().remove(&item);
+    pub fn retire_equipment(&self, item: &resonance_content::items::Key) {
+        self.equipment.write().unwrap().remove(item);
     }
 
     pub(super) fn adopt_body(
@@ -227,38 +262,6 @@ impl Common {
         cancelled: &impl Fn() -> bool,
     ) -> Result<()> {
         adopt_inputs(snapshot, &body.files, &body.inputs, "costume", cancelled)
-    }
-
-    pub fn effect_sounds(&self) -> BTreeSet<u16> {
-        let mut sounds: BTreeSet<u16> = self
-            .banks
-            .values()
-            .chain(self.scenes.values().map(|scene| &scene.1))
-            .flat_map(|bank| bank.programs.iter().flatten())
-            .filter_map(|event| match event.operation {
-                resonance_content::battle_effect::EffectOperation::Sound { id, .. } if id != 0 => {
-                    Some(id)
-                }
-                _ => None,
-            })
-            .collect();
-        sounds.extend(
-            audio::player_sounds(self)
-                .into_iter()
-                .filter_map(audio::cue),
-        );
-        sounds
-    }
-
-    /// Player speech, including victory groups, before live speaker selection.
-    pub fn voice_streams(&self) -> BTreeSet<u16> {
-        audio::player_sounds(self)
-            .into_iter()
-            .filter_map(|sound| match sound {
-                resonance_content::battle_voice::Sound::Stream(id) => Some(id),
-                _ => None,
-            })
-            .collect()
     }
 
     /// The same source geometry can have an additive layer recipe (notably
@@ -291,7 +294,7 @@ impl Common {
         let weapons = self
             .scenes
             .values()
-            .filter_map(|scene| scene.0.weapon.as_ref());
+            .filter_map(|scene| scene.choreography.weapon.as_ref());
         self.effect_banks()
             .flat_map(|bank| bank.art.iter().flat_map(|art| art.models.values()))
             .map(|part| (part, ModelKind::Particle))
@@ -305,7 +308,6 @@ impl Common {
     pub fn render_images(&self) -> Vec<&str> {
         self.banks
             .values()
-            .chain(self.scenes.values().map(|scene| &scene.1))
             .flat_map(|bank| bank.art.iter())
             .flat_map(|art| art.textures.values().flatten())
             .flat_map(|texture| &texture.images)
@@ -317,9 +319,7 @@ impl Common {
     }
 
     pub fn effect_banks(&self) -> impl Iterator<Item = &Arc<SourceBank>> {
-        self.banks
-            .values()
-            .chain(self.scenes.values().map(|(_, bank)| bank))
+        self.banks.values()
     }
 
     /// The checkpoint prepares all common declarations without a disposable encounter.
@@ -333,7 +333,6 @@ impl Common {
         self.banks
             .iter()
             .map(|(path, bank)| (bank, path == effects::COMMON || path == effects::TECHNIQUES))
-            .chain(self.scenes.values().map(|(_, bank)| (bank, false)))
             .enumerate()
             .filter_map(|(index, (bank, tinted))| {
                 let programs = (0..bank.programs.len())
@@ -385,52 +384,78 @@ impl Common {
                 banks.insert(path.to_owned(), Arc::new(bank));
             }
         }
-        let actions = capture_actions(snapshot, &mut rules, &mut banks, diagnostics, cancelled)?;
+        let (actions, mut extra_sounds) = capture_actions(
+            snapshot,
+            &mut rules,
+            &mut banks,
+            &audio,
+            diagnostics,
+            cancelled,
+        )?;
+        let owners: Vec<_> = snapshot
+            .catalogue::<resonance_content::characters::Entry>()?
+            .iter()
+            .filter_map(|(key, entry)| {
+                entry
+                    .initial
+                    .as_ref()
+                    .filter(|_| entry.battle.is_some())
+                    .map(|initial| (key.clone(), initial.costume.clone()))
+            })
+            .collect();
         let mut inputs = Vec::new();
-        for character in Character::ALL {
-            let character = character as u8;
-            let captured = diagnostics.preload(
-                &format!("common battle character {character}"),
+        for (character, costume) in &owners {
+            if let Some(body) = diagnostics.preload(
+                &format!("common battle body {character}/{costume}"),
                 cancelled,
-                || {
-                    BodyInputs::capture(
-                        snapshot,
-                        character,
-                        0,
-                        &rules.techniques,
-                        &actions,
-                        diagnostics,
-                        cancelled,
-                    )
-                },
-            )?;
-            if let Some(body) = captured {
+                || BodyInputs::capture(snapshot, character, costume, diagnostics, cancelled),
+            )? {
                 inputs.push(body);
             }
         }
-        // Scene discovery depends on character identities, not on whether their
-        // optional model preload succeeded.
-        let (spell_ids, skill_ids) = assets::choreography_ids(
+        let learned = assets::learned_actions(
+            snapshot.library(),
             &rules.techniques,
-            &rules.unison,
-            Character::ALL,
-            &BTreeMap::new(),
+            owners.iter().map(|(key, _)| key),
         )?;
+        let mut native_scenes: BTreeSet<_> = assets::choreography_keys(snapshot, learned)?
+            .into_iter()
+            .flat_map(BTreeMap::into_values)
+            .collect();
+        let mut scene_keys = native_scenes.clone();
+        for row in &rules.unison.combinations {
+            scene_keys.insert(row.scene.clone());
+            if row.native.is_some() {
+                native_scenes.insert(row.scene.clone());
+            }
+        }
         let scenes = capture_scenes(
             snapshot,
-            [(Kind::Technique, spell_ids), (Kind::Skill, skill_ids)],
-            banks.get(effects::COMMON).map(Arc::as_ref),
+            scene_keys,
+            &native_scenes,
+            &mut banks,
             diagnostics,
             cancelled,
         )?;
         let victory = resonance_content::battle_victory::document::capture(
             snapshot,
-            inputs
-                .iter()
-                .map(|body| (body.character, body.costume, &body.selection)),
+            inputs.iter().map(|body| {
+                (
+                    body.character.clone(),
+                    body.costume.clone(),
+                    &body.selection,
+                )
+            }),
             diagnostics,
             cancelled,
         )?;
+        for key in victory
+            .groups
+            .iter()
+            .filter_map(|group| group.voice.as_ref())
+        {
+            audio.select_key(&mut extra_sounds, key, Role::ActionVoice)?;
+        }
         snapshot.read(resonance_content::battle_effect::TINTS_PATH, JSON_LIMIT)?;
         snapshot.read(
             resonance_content::model_preview::document::TOON_RAMP,
@@ -443,20 +468,15 @@ impl Common {
         )?);
         let mut bodies = BTreeMap::new();
         for input in inputs {
-            let character = input.character;
+            let character = (input.character.clone(), input.costume.clone());
             if let Some(body) = diagnostics.preload(
-                &format!("common battle character {character}"),
+                &format!("common battle character {character:?}"),
                 cancelled,
                 || input.prepare(files.clone(), &victory, None, cancelled),
             )? {
                 bodies.insert(character, body);
             }
         }
-        let extra_sounds = actions
-            .values()
-            .flat_map(|action| action.attack.sounds())
-            .chain(victory.groups.iter().filter_map(|group| group.voice))
-            .collect();
         ensure!(!cancelled(), "common battle preparation cancelled");
         let mut common = Self {
             files,
@@ -510,38 +530,36 @@ impl Common {
     }
 }
 
-/// Capture and bind default and alternate bodies through the same path. A body
-/// is reusable only when all of its authored motion slots have been captured.
-struct BodyInputs {
-    character: u8,
-    costume: u8,
-    source: battle_model::Party,
-    selection: resonance_content::battle_victory::document::Selection,
+/// Capture default and alternate bodies through the same path. Action-local
+/// motions are installed only on the selected encounter's model clone.
+pub(super) struct BodyInputs {
+    character: resonance_content::characters::Key,
+    costume: resonance_content::costumes::Key,
+    pub(super) source: battle_model::Party,
+    pub(super) selection: resonance_content::battle_victory::document::Selection,
 }
 
 impl BodyInputs {
-    fn capture(
+    pub(super) fn capture(
         snapshot: &mut Snapshot,
-        character: u8,
-        costume: u8,
-        techniques: &resonance_content::arte::Catalogue,
-        actions: &BTreeMap<u16, resonance_content::battle_martial::AuthoredAction>,
+        character: &resonance_content::characters::Key,
+        costume: &resonance_content::costumes::Key,
         diagnostics: &Diagnostics,
         cancelled: &impl Fn() -> bool,
     ) -> Result<Self> {
-        let (selection, mut source) =
-            models::capture_party(snapshot, character, costume, diagnostics, cancelled)?;
-        for &id in techniques.learned_by(character)? {
-            if techniques.definition(usize::from(id))?.action.is_some() {
-                let action = actions
-                    .get(&id)
-                    .with_context(|| format!("unprepared authored arte {id}"))?;
-                append_motions(snapshot, &mut source, action, cancelled)?;
-            }
-        }
+        let variant = snapshot.capture_resource(costume)?;
+        ensure!(
+            &variant.character == character,
+            "battle costume belongs to another character"
+        );
+        let model = variant
+            .battle
+            .as_ref()
+            .context("costume has no battle model")?;
+        let (selection, source) = models::capture_party(snapshot, model, diagnostics, cancelled)?;
         Ok(Self {
-            character,
-            costume,
+            character: character.clone(),
+            costume: costume.clone(),
             source,
             selection,
         })
@@ -562,8 +580,8 @@ impl BodyInputs {
         let victory_motions = Arc::new(crate::battle::victory::prepare_motions(
             &files,
             victory,
-            self.character,
-            self.costume,
+            &self.character,
+            &self.costume,
             &self.source.body.skeleton,
             cancelled,
         )?);
@@ -590,120 +608,115 @@ impl BodyInputs {
 
 fn capture_actions(
     snapshot: &mut Snapshot,
-    rules: &mut resonance_content::battle_rules::Captured<resonance_content::arte::Catalogue>,
+    rules: &mut resonance_content::battle_rules::Captured,
+    reserved: &mut BTreeMap<String, Arc<SourceBank>>,
+    audio: &resonance_content::battle_audio::document::Catalogue,
+    diagnostics: &Diagnostics,
+    cancelled: &impl Fn() -> bool,
+) -> Result<(BTreeSet<resonance_content::action::Key>, Selection)> {
+    let mut keys = snapshot
+        .catalogue::<resonance_content::arte::document::Entry>()?
+        .iter()
+        .map(|(_, entry)| entry.action.clone())
+        .collect::<BTreeSet<_>>();
+    keys.extend(rules.party.members.values().flat_map(|member| {
+        member
+            .normal_attacks
+            .values()
+            .map(|normal| normal.action.clone())
+    }));
+    keys.extend(
+        rules
+            .unison
+            .members
+            .values()
+            .map(|member| member.opener.clone()),
+    );
+    for scene in snapshot.catalogue::<scenes::Definition>()?.values() {
+        if let Some(unison) = &scene.unison {
+            keys.extend(
+                unison
+                    .roles
+                    .iter()
+                    .flatten()
+                    .map(|role| role.action.clone()),
+            );
+        }
+    }
+    let mut actions = BTreeSet::new();
+    let mut sounds = Selection::default();
+    for key in assets::native_action_closure(snapshot.library(), keys)? {
+        if let Some(captured) =
+            diagnostics.preload(&format!("common action {key}"), cancelled, || {
+                resonance_content::action::capture(snapshot, &key, cancelled)
+            })?
+        {
+            for sound in captured.sounds {
+                audio.select_key(&mut sounds, &sound, Role::ActionVoice)?;
+            }
+            for (effect, bank) in captured.effects {
+                reserved
+                    .entry(effect.entry_path())
+                    .or_insert_with(|| Arc::new(bank));
+            }
+            actions.insert(key);
+        }
+    }
+    Ok((actions, sounds))
+}
+fn capture_scenes(
+    snapshot: &mut Snapshot,
+    keys: BTreeSet<scenes::Key>,
+    native: &BTreeSet<scenes::Key>,
     banks: &mut BTreeMap<String, Arc<SourceBank>>,
     diagnostics: &Diagnostics,
     cancelled: &impl Fn() -> bool,
-) -> Result<BTreeMap<u16, resonance_content::battle_martial::AuthoredAction>> {
-    let mut ids = BTreeSet::new();
-    for character in 1..=9 {
-        ids.extend(rules.techniques.learned_by(character)?.iter().copied());
-    }
-    let mut actions = BTreeMap::new();
-    for id in ids {
-        let Some(path) = &rules.techniques.definition(usize::from(id))?.action else {
-            continue;
-        };
-        let captured = diagnostics.preload(
-            &format!("common battle action {id}"),
-            cancelled,
-            || -> Result<resonance_content::battle_martial::AuthoredAction> {
-                let action: resonance_content::battle_martial::AuthoredAction =
-                    snapshot.json(path, JSON_LIMIT)?;
-                if let Some(path) = &action.effects {
-                    if !banks.contains_key(path) {
-                        let bank = effects::capture(snapshot, path, diagnostics, cancelled)?;
-                        banks.insert(path.clone(), Arc::new(bank));
-                    }
+) -> Result<BTreeMap<scenes::Key, super::EncounterScene<Option<Arc<SourceBank>>>>> {
+    let common = banks.get(effects::COMMON).cloned();
+    let mut result = BTreeMap::new();
+    for key in keys {
+        if let Some(mut scene) =
+            diagnostics.preload(&format!("common scene {key}"), cancelled, || {
+                super::EncounterScene::capture(snapshot, &key, diagnostics, cancelled)
+            })?
+        {
+            if let Some(bank) = &mut scene.bank {
+                if native.contains(&key) {
+                    inherit_textures(bank, common.as_deref());
                 }
-                Ok(action)
-            },
-        )?;
-        if let Some(action) = captured {
-            rules.unison.placements.insert(id, action.unison);
-            actions.insert(id, action);
-        }
-    }
-    Ok(actions)
-}
-
-fn capture_scenes(
-    snapshot: &mut Snapshot,
-    selections: impl IntoIterator<Item = (Kind, BTreeSet<u16>)>,
-    common: Option<&SourceBank>,
-    diagnostics: &Diagnostics,
-    cancelled: &impl Fn() -> bool,
-) -> Result<BTreeMap<(u8, u16), (battle_scene::Scene, Arc<SourceBank>)>> {
-    let mut scenes = BTreeMap::new();
-    for (kind, ids) in selections {
-        for id in ids {
-            // A failed speculative preload remains a miss. Selected encounters
-            // still capture it normally, with their existing error policy.
-            if let Some((scene, mut bank)) = diagnostics.preload(
-                &format!("common battle scene {}:{id}", kind.mapping()),
-                cancelled,
-                || scenes::capture(snapshot, kind, id, diagnostics, cancelled),
-            )? {
-                inherit_textures(&mut bank, common);
-                scenes.insert((kind_key(kind), id), (scene, Arc::new(bank)));
+                if let Some(path) = &bank.document {
+                    banks.entry(path.clone()).or_insert_with(|| bank.clone());
+                }
             }
+            result.insert(key, scene);
         }
     }
-    Ok(scenes)
+    Ok(result)
 }
 
-pub(super) fn kind_key(kind: Kind) -> u8 {
-    match kind {
-        Kind::Technique => 0,
-        Kind::Skill => 1,
-    }
-}
-
-pub(super) fn inherit_textures(bank: &mut SourceBank, common: Option<&SourceBank>) {
-    if let (Some(art), Some(common)) = (&mut bank.art, common.and_then(|bank| bank.art.as_ref())) {
+pub(super) fn inherit_textures(bank: &mut Arc<SourceBank>, common: Option<&SourceBank>) {
+    if let (Some(art), Some(common)) = (&bank.art, common.and_then(|bank| bank.art.as_ref()))
+        && common
+            .textures
+            .keys()
+            .any(|slot| !art.textures.contains_key(slot))
+    {
+        let art = Arc::make_mut(bank).art.as_mut().unwrap();
         for (&slot, textures) in &common.textures {
             art.textures.entry(slot).or_insert_with(|| textures.clone());
         }
     }
 }
 
-pub(super) fn append_motions(
-    snapshot: &mut Snapshot,
-    source: &mut battle_model::Party,
-    action: &resonance_content::battle_martial::AuthoredAction,
-    cancelled: &impl Fn() -> bool,
-) -> Result<()> {
-    let scene = source
-        .parts
-        .first_mut()
-        .context("missing authored arte body")?;
-    for (&slot, path) in &action.motions {
-        ensure!(!cancelled(), "common battle preparation cancelled");
-        ensure!(
-            !scene.clips.iter().any(|clip| clip.resource_slot == slot),
-            "authored arte conflicts with motion slot {slot}"
-        );
-        snapshot.read(path, ASSET_LIMIT)?;
-        scene.clips.push(resonance_content::SceneClip {
-            resource_slot: slot,
-            motion: path.clone(),
-            joints: Default::default(),
-            duration_seconds: 0.,
-            animation_resource: None,
-            pose_chains: Vec::new(),
-        });
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use resonance_content::battle_scene::document::Kind;
 
     fn library() -> Result<(tempfile::TempDir, resonance_content::library::Library)> {
         let root = tempfile::tempdir()?;
         std::fs::write(
-            root.path().join("content.json"),
+            root.path().join(resonance_content::library::DESCRIPTOR),
             serde_json::to_vec(&serde_json::json!({
                 "version": resonance_content::library::VERSION,
                 "game": resonance_content::library::GAME,
@@ -722,35 +735,38 @@ mod tests {
         std::fs::create_dir_all(scenes.join("broken"))?;
         std::fs::create_dir(scenes.join("healthy"))?;
         std::fs::write(
-            scenes.join("mappings.json"),
-            br#"{"1":"missing","2":"broken","3":"healthy"}"#,
+            scenes.join("broken/scene.jsonc"),
+            br#"{"effects":"battle/scenes/broken/missing.jsonc","duration":1}"#,
         )?;
-        std::fs::write(scenes.join("broken/scene.json"), b"invalid scene")?;
-        std::fs::write(
-            scenes.join("healthy/scene.json"),
-            br#"{"effects":"effects.json","duration":1}"#,
-        )?;
-        std::fs::write(root.path().join("effects.json"), b"{}")?;
+        std::fs::write(scenes.join("healthy/scene.jsonc"), br#"{"duration":1}"#)?;
         let library = resonance_content::library::Library::open(root.path(), &[])?;
-        let selections = || [(Kind::Technique, [1, 2, 3].into())];
+        let key = |name| scenes::Key::new(format!("battle/scenes/{name}"));
+        let selections = || -> Result<BTreeSet<scenes::Key>> {
+            [key("missing"), key("broken"), key("healthy")]
+                .into_iter()
+                .collect()
+        };
 
         let diagnostics = Diagnostics::default();
         let warmed = capture_scenes(
             &mut library.snapshot(),
-            selections(),
-            None,
+            selections()?,
+            &BTreeSet::new(),
+            &mut BTreeMap::new(),
             &diagnostics,
             &|| false,
         )?;
-        assert_eq!(warmed.keys().copied().collect::<Vec<_>>(), [(0, 3)]);
+        assert_eq!(warmed.keys().collect::<Vec<_>>(), [&key("healthy")?]);
+        assert!(warmed[&key("healthy")?].bank.is_none());
         assert_eq!(diagnostics.entries().len(), 2);
 
         let strict = Diagnostics::new(true);
         assert!(
             capture_scenes(
                 &mut library.snapshot(),
-                selections(),
-                None,
+                selections()?,
+                &BTreeSet::new(),
+                &mut BTreeMap::new(),
                 &strict,
                 &|| false
             )
@@ -766,12 +782,8 @@ mod tests {
         std::fs::create_dir_all(directory.join("selected"))?;
         std::fs::create_dir(directory.join("broken"))?;
         std::fs::write(
-            directory.join("mappings.json"),
-            br#"{"1":"selected","2":"broken","3":null}"#,
-        )?;
-        std::fs::write(
-            directory.join("broken/equipment.json"),
-            b"broken unused equipment",
+            directory.join("broken/equipment.jsonc"),
+            br#"{"parts":{"0":{"layers":[{"mesh":"meshes/equipment/broken/missing.glb"}]}}}"#,
         )?;
         let mesh = "meshes/equipment/selected/body.glb";
         std::fs::write(
@@ -782,29 +794,41 @@ mod tests {
             )?,
         )?;
         std::fs::write(
-            directory.join("selected/equipment.json"),
+            directory.join("selected/equipment.jsonc"),
             serde_json::to_vec(&serde_json::json!({
-                "kind":"weapon", "parts":{"0":{"layers":[{"mesh":mesh}]}}
+                "parts":{"0":{"layers":[{"mesh":mesh}]}}
             }))?,
         )?;
+        let item = |name| resonance_content::items::Key::new(format!("items/{name}"));
+        for name in ["selected", "broken", "nonvisual"] {
+            let path = root.path().join(item(name)?.entry_path());
+            std::fs::create_dir_all(path.parent().unwrap())?;
+            std::fs::write(
+                path,
+                serde_json::to_vec(&serde_json::json!({
+                    "category":"sword", "characters":"all",
+                    "model": (name != "nonvisual").then(|| format!("meshes/equipment/{name}"))
+                }))?,
+            )?;
+        }
         let library = resonance_content::library::Library::open(root.path(), &[])?;
         let common = Files::from_snapshot(library.snapshot(), || false, Diagnostics::new(true))?;
-        let equipment = Equipment::capture(&common, 1, &|| false)?;
+        let equipment = Equipment::capture(&common, &item("selected")?, &|| false)?;
         assert_eq!(equipment.parts().count(), 1);
         assert!(equipment.files.contains_key(mesh));
         assert!(
             !equipment
                 .files
-                .contains_key("meshes/equipment/broken/equipment.json")
+                .contains_key("meshes/equipment/broken/equipment.jsonc")
         );
         assert!(
-            !common.contains_key(models::EQUIPMENT),
-            "startup must not retain the equipment catalogue"
+            !common.contains_key(mesh),
+            "startup must not retain unselected equipment media"
         );
-        assert!(Equipment::capture(&common, 2, &|| false).is_err());
-        assert!(Equipment::capture(&common, 1, &|| true).is_err());
+        assert!(Equipment::capture(&common, &item("broken")?, &|| false).is_err());
+        assert!(Equipment::capture(&common, &item("selected")?, &|| true).is_err());
         assert!(matches!(
-            Equipment::capture(&common, 3, &|| false)?.attachment,
+            Equipment::capture(&common, &item("nonvisual")?, &|| false)?.attachment,
             battle_model::Attachment::Nonvisual
         ));
 
@@ -844,11 +868,19 @@ mod tests {
         let data = resonance_content::session::SessionData::load(&common.files)?;
         let menus = data.rules.as_ref().context("menu rules missing")?;
         let mut party = resonance_events::party::Party::new(&data, Default::default())?;
-        // Exercise each of the nine preloaded base bodies before Lloyd's alternate.
-        for member in &mut party.members {
-            member.costume = 0;
-        }
-        let alternate = common.prepare_costume(1, 1, &|| false)?;
+        let owner = |id| library.native_key::<resonance_content::characters::Entry>(id);
+        let lloyd = owner(1)?;
+        let lloyd_index = party.member_index(&lloyd).map_err(anyhow::Error::msg)?;
+        let costumes = library.document::<BTreeMap<
+            resonance_content::characters::Key,
+            resonance_content::resources::NativeBindings<resonance_content::costumes::Entry>,
+        >>("bindings/costumes.jsonc")?;
+        let default_costume = costumes[&lloyd].target(0)?.clone();
+        let alternate_costume = costumes[&lloyd].target(1)?.clone();
+        let formation_key = library.native_key::<resonance_content::battle_rules::Formation>(1)?;
+        let arena =
+            library.native_key::<resonance_content::battle_stage::document::Definition>(13)?;
+        let alternate = common.prepare_costume(&lloyd, &alternate_costume, &|| false)?;
         assert!(!alternate.inputs.is_empty());
         let alternate_owner = Arc::downgrade(&alternate);
         common.install_costume(alternate);
@@ -858,11 +890,13 @@ mod tests {
             (vec![9, 2, 3, 4], 0),
             (vec![1, 2, 3, 4], 1),
         ] {
-            party.members[0].costume = costume;
-            party.formation = formation;
+            party.members[lloyd_index].costume = costumes[&lloyd].target(costume)?.clone();
+            party.formation = formation.into_iter().map(owner).collect::<Result<_>>()?;
+            party.field_leader = party.formation.first().cloned();
             let setup = resonance_events::battle::Setup {
-                encounter: resonance_events::battle::Encounter::Formation(1),
-                arena: 13,
+                encounter: resonance_events::battle::Encounter::Formation(formation_key.clone()),
+                arena: arena.clone(),
+                native_arena: Some(13),
                 route: [0; 5],
                 music: None,
                 defeat: resonance_events::battle::DefeatPolicy::GameOver,
@@ -896,8 +930,8 @@ mod tests {
                 );
                 let body = common
                     .body(
-                        cached.character as u8,
-                        party.members[cached.character as usize - 1].costume,
+                        &cached.character,
+                        &party.member(&cached.character).unwrap().costume,
                     )
                     .unwrap();
                 assert!(Arc::ptr_eq(cached.prepared_body.as_ref().unwrap(), &body));
@@ -914,12 +948,16 @@ mod tests {
                 (Kind::Skill, &fresh.skill_scenes, &cached.skill_scenes),
             ] {
                 for (&id, bank) in cached {
-                    if let Some((_, shared)) = common.scenes.get(&(kind_key(kind), id)) {
-                        assert!(Arc::ptr_eq(bank, shared));
+                    let key = common.files.document::<resonance_content::resources::NativeBindings<scenes::Definition>>(kind.mapping())?.target(u32::from(id))?;
+                    if let Some(warmed) = common.scenes.get(key)
+                        && let Some(shared) = &warmed.bank
+                    {
+                        assert!(Arc::ptr_eq(&bank.choreography, &warmed.choreography));
+                        assert!(Arc::ptr_eq(&bank.bank, shared));
                     }
                     assert_eq!(
-                        serde_json::to_value(fresh[&id].as_ref())?,
-                        serde_json::to_value(bank.as_ref())?
+                        serde_json::to_value(fresh[&id].bank.as_ref())?,
+                        serde_json::to_value(bank.bank.as_ref())?
                     );
                 }
             }
@@ -931,13 +969,16 @@ mod tests {
                 );
             }
         }
-        common.retire_costume(1);
-        assert!(common.body(1, 1).is_none());
+        common.retire_costume(&lloyd);
+        assert!(common.body(&lloyd, &alternate_costume).is_none());
         assert!(
             alternate_owner.upgrade().is_none(),
             "retired costume body leaked"
         );
-        assert!(common.body(1, 0).is_some(), "default body was evicted");
+        assert!(
+            common.body(&lloyd, &default_costume).is_some(),
+            "default body was evicted"
+        );
         let overlay = tempfile::tempdir()?;
         let reopen = || {
             resonance_content::library::Library::open_paths(
@@ -945,33 +986,13 @@ mod tests {
                 &[overlay.path().to_owned()],
             )
         };
-        let different = reopen()?;
-        let setup = resonance_events::battle::Setup {
-            encounter: resonance_events::battle::Encounter::Formation(1),
-            arena: 13,
-            route: [0; 5],
-            music: None,
-            defeat: resonance_events::battle::DefeatPolicy::ResumeEvent,
-        };
-        assert!(
-            Assets::capture_with_common(
-                &mut different.snapshot(),
-                menus,
-                &data,
-                &party,
-                setup,
-                diagnostics.clone(),
-                &|| false,
-                &common
-            )
-            .is_err(),
-            "reused inputs from another mod namespace"
-        );
-        assert!(!diagnostics.has_errors());
-
         // An unused broken character must remain a cache miss. A healthy
         // encounter still prepares, while selecting the broken character fails.
-        let broken = models::party_path(&mut library.snapshot(), 9, 0)?;
+        let last_owner = owner(9)?;
+        let last_costume = costumes[&last_owner].target(0)?;
+        let broken = common.body(&last_owner, last_costume).unwrap().source.parts[0]
+            .mesh
+            .clone();
         let write = |path: &str, bytes: &[u8]| -> Result<()> {
             let path = overlay.path().join(path);
             std::fs::create_dir_all(path.parent().unwrap())?;
@@ -980,18 +1001,41 @@ mod tests {
         write(&broken, b"invalid unused party")?;
         let different = reopen()?;
         let tolerant = Diagnostics::default();
-        let warmed = Common::capture(&mut different.snapshot(), &tolerant, &|| false)?;
+        let mut snapshot = different.snapshot();
+        resonance_content::preparation::gameplay(&mut snapshot, &tolerant, &|| false)?;
+        let warmed = Common::capture(&mut snapshot, &tolerant, &|| false)?;
+        let data = resonance_content::session::SessionData::load(&warmed.files)?;
+        let menus = data.rules.as_ref().context("overlay menu rules missing")?;
         assert_eq!(warmed.bodies.len(), 8);
-        assert!(warmed.body(9, 0).is_none());
+        assert!(warmed.body(&last_owner, last_costume).is_none());
         let setup = resonance_events::battle::Setup {
-            encounter: resonance_events::battle::Encounter::Formation(1),
-            arena: 13,
+            encounter: resonance_events::battle::Encounter::Formation(formation_key.clone()),
+            arena: arena.clone(),
+            native_arena: Some(13),
             route: [0; 5],
             music: None,
             defeat: resonance_events::battle::DefeatPolicy::ResumeEvent,
         };
-        party.members[0].costume = 0;
-        party.formation = vec![1, 2, 3, 4];
+        let mismatch = Assets::capture_with_common(
+            &mut different.snapshot(),
+            menus,
+            &data,
+            &party,
+            setup.clone(),
+            diagnostics.clone(),
+            &|| false,
+            &common,
+        )
+        .err()
+        .context("reused battle inputs from another mod namespace")?;
+        assert_eq!(
+            mismatch.to_string(),
+            "common battle inputs belong to a different content namespace"
+        );
+        assert!(!diagnostics.has_errors());
+        party.members[lloyd_index].costume = default_costume.clone();
+        party.formation = (1..=4).map(owner).collect::<Result<_>>()?;
+        party.field_leader = party.formation.first().cloned();
         Assets::capture_with_common(
             &mut different.snapshot_with(&warmed.files)?,
             menus,
@@ -1002,53 +1046,60 @@ mod tests {
             &|| false,
             &warmed,
         )?;
-        party.formation = vec![9];
+        party.formation = vec![last_owner.clone()];
+        party.field_leader = Some(last_owner.clone());
+        let error = Assets::capture_with_common(
+            &mut different.snapshot_with(&warmed.files)?,
+            menus,
+            &data,
+            &party,
+            setup,
+            tolerant,
+            &|| false,
+            &warmed,
+        )
+        .err()
+        .context("encounter prepared the deliberately corrupted party mesh")?;
         assert!(
-            Assets::capture_with_common(
-                &mut different.snapshot_with(&warmed.files)?,
-                menus,
-                &data,
-                &party,
-                setup,
-                tolerant,
-                &|| false,
-                &warmed,
-            )
-            .is_err()
+            format!("{error:#}").contains("unsupported GLB header"),
+            "{error:#}"
         );
 
-        // A failed action preload must also prevent incomplete body reuse,
-        // including alternate costumes prepared after startup.
+        // Action-local media is selected independently of immutable body inputs.
         std::fs::remove_file(overlay.path().join(&broken))?;
-        let &id = common
+        let arte = common
             .rules
             .techniques
-            .learned_by(1)?
+            .learned_by(&lloyd)?
             .first()
             .context("party technique missing")?;
-        let techniques: resonance_content::arte::document::Document =
-            common.files.json(resonance_content::arte::PATH)?;
-        let name = techniques.mappings.target(u32::from(id))?;
-        let mut rules = techniques.techniques[name].rules.clone();
-        let action = "battle/artes/broken-test/action.json";
-        rules.action = Some(action.into());
+        let action = &library
+            .catalogue::<resonance_content::arte::document::Entry>()?
+            .get(arte)?
+            .action;
+        let missing = "battle/artes/broken-test/missing.glb";
         write(
-            &format!("game/techniques/techniques/{name}/rules.json"),
-            &serde_json::to_vec(&rules)?,
+            &action.entry_path(),
+            &serde_json::to_vec(&serde_json::json!({
+                "motions":{"missing":{"file":missing}},
+                "execution":{"kind":"martial","duration":1,"recovery":0,"events":[]}
+            }))?,
         )?;
-        write(action, b"invalid unused action")?;
         let different = reopen()?;
         let warmed = Common::capture(&mut different.snapshot(), &Diagnostics::default(), &|| {
             false
         })?;
-        assert!(!warmed.actions.contains_key(&id));
-        for character in Character::ALL {
-            let character = character as u8;
-            if warmed.rules.techniques.learned_by(character)?.contains(&id) {
-                assert!(warmed.body(character, 0).is_none());
-                assert!(warmed.prepare_costume(character, 1, &|| false).is_err());
-            }
-        }
+        assert!(!warmed.actions.contains(action));
+        assert!(warmed.body(&lloyd, &default_costume).is_some());
+        assert!(
+            warmed
+                .prepare_costume(&lloyd, &alternate_costume, &|| false)
+                .is_ok()
+        );
+        let error =
+            resonance_content::action::capture(&mut different.snapshot(), action, &|| false)
+                .expect_err("selected action prepared with its motion file missing");
+        assert!(format!("{error:#}").contains(missing), "{error:#}");
         Ok(())
     }
     #[test]
