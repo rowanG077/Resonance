@@ -6,6 +6,8 @@ use anyhow::{Result, ensure};
 pub enum VoiceTiming {
     #[default]
     Immediate,
+    /// Drop this request if the speaker already has a voice playing or queued.
+    IfIdle,
     /// Preserve the selected take unless earlier speech delays this call.
     ShortIfDelayed(Sound),
     Victory,

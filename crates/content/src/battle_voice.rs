@@ -34,6 +34,39 @@ impl From<symphonia_constants::BattleStream> for Sound {
     }
 }
 
+/// Choose one line when its action executes; an absent line is intentional silence.
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    Serialize,
+    Deserialize,
+    symphonia_script::AssetSchema,
+    symphonia_script::TryMap,
+)]
+#[serde(deny_unknown_fields)]
+pub struct Choice<A = Sound> {
+    pub sounds: [Option<A>; 2],
+    pub first_chance: u8,
+}
+
+impl<A> Choice<A> {
+    pub fn validate(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(self.first_chance <= 100, "voice probability exceeds 100");
+        Ok(())
+    }
+
+    /// `roll` is in 0..100.
+    pub fn select(&self, roll: u8) -> Option<A>
+    where
+        A: Copy,
+    {
+        self.sounds[usize::from(roll >= self.first_chance)]
+    }
+}
+
 /// Authored scene time is independent of the decoded audio clip's length.
 #[derive(
     Debug,
@@ -69,7 +102,21 @@ pub struct Voices<A = Sound> {
     pub technique_command: Option<A>,
     pub item_use: Option<A>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub item_for_ally: Option<A>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aid_received: Option<A>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub healing_target_lost: Option<A>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub acquisition: Option<A>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub charge: Option<A>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub charge_failed: Option<A>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stunned: Option<A>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub item_discovery: Option<A>,
     pub entry: [Option<A>; 3],
     pub major_enemy: Option<A>,
     pub outnumbered: Option<A>,
@@ -102,7 +149,14 @@ impl<A> Default for Voices<A> {
             unison_start: None,
             technique_command: None,
             item_use: None,
+            item_for_ally: None,
+            aid_received: None,
+            healing_target_lost: None,
             acquisition: None,
+            charge: None,
+            charge_failed: None,
+            stunned: None,
+            item_discovery: None,
             entry: [None, None, None],
             major_enemy: None,
             outnumbered: None,
@@ -134,7 +188,14 @@ impl<A> Voices<A> {
             unison_start,
             technique_command,
             item_use,
+            item_for_ally,
+            aid_received,
+            healing_target_lost,
             acquisition,
+            charge,
+            charge_failed,
+            stunned,
+            item_discovery,
             entry,
             major_enemy,
             outnumbered,
@@ -159,7 +220,14 @@ impl<A> Voices<A> {
             unison_start,
             technique_command,
             item_use,
+            item_for_ally,
+            aid_received,
+            healing_target_lost,
             acquisition,
+            charge,
+            charge_failed,
+            stunned,
+            item_discovery,
             major_enemy,
             outnumbered,
             weaker_enemies,
@@ -196,6 +264,10 @@ mod tests {
         let voices = Voices {
             hurt: [Some(Sound::Cue(1)), Some(Sound::Stream(1))],
             defeat: Some(Sound::Cue(2)),
+            charge: Some(Sound::Cue(7)),
+            charge_failed: Some(Sound::Stream(8)),
+            stunned: Some(Sound::Cue(9)),
+            item_discovery: Some(Sound::Stream(10)),
             entry: [None, Some(Sound::Stream(3)), Some(Sound::Cue(4))],
             victory: vec![[Sound::Cue(5), Sound::Stream(6)]],
             ..Default::default()
@@ -208,9 +280,13 @@ mod tests {
                 Sound::Cue(2),
                 Sound::Cue(4),
                 Sound::Cue(5),
+                Sound::Cue(7),
+                Sound::Cue(9),
                 Sound::Stream(1),
                 Sound::Stream(3),
-                Sound::Stream(6)
+                Sound::Stream(6),
+                Sound::Stream(8),
+                Sound::Stream(10)
             ]
             .into_iter()
             .collect()

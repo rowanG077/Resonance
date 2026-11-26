@@ -176,14 +176,16 @@ pub fn loadout(
     for (target, value) in affinities[1..].iter_mut().zip(traits.resistance) {
         *target = affinity(value);
     }
+    // S. Guard protects against both physical and magical ailments.
+    let s_guard = compound(ex::PHYSICAL_AILMENT_GUARD_COMPOUND);
     Ok(Loadout {
         conditions: resonance_battle::conditions::Traits {
-            physical_ailment_guard: compound(ex::PHYSICAL_AILMENT_GUARD)
-                || compound(ex::PHYSICAL_AILMENT_GUARD_COMPOUND),
-            magical_ailment_guard: compound(ex::MAGICAL_AILMENT_GUARD),
+            physical_ailment_guard: s_guard || compound(ex::PHYSICAL_AILMENT_GUARD),
+            magical_ailment_guard: s_guard || compound(ex::MAGICAL_AILMENT_GUARD),
             extended_duration: compound(ex::EXTENDED_CONDITIONS),
         },
         attributes: resonance_battle::EquipmentAttributes {
+            weapon: member.equipment[0].clone(),
             max_hp: i32::from(stats.hp),
             max_tp: stats.tp,
             luck: stats.luck,
