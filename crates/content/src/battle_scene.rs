@@ -5,8 +5,12 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 pub mod document;
+mod recovery;
 mod spell;
-pub use spell::{PatternContact, PatternOrigin, PatternSpell, SpellRecipe};
+pub use recovery::*;
+mod summon;
+pub use spell::*;
+pub use summon::*;
 
 #[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(deny_unknown_fields, bound(deserialize = "W: Deserialize<'de>"))]
@@ -35,15 +39,21 @@ pub struct Scene<W = Weapon> {
     /// Active-scene framing constrains ordinary tracking after the caster close-up.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub camera: Option<CameraBounds>,
-    /// Ordered strike locations for scenes with a fixed spatial pattern.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub strike_points: Vec<[f32; 3]>,
-    /// Ground radius for recovery scenes that select nearby recipients.
+    /// Applied once at scene initialization, independently of party reservations.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub recovery_radius: Option<f32>,
+    pub caster_protection: Option<CasterProtection>,
+    /// Timed healing, support or status changes, independent of projectile choreography.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovery: Option<Recovery>,
     /// Native strategies consume these parameters after resolving all dependencies.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub spell_recipe: Option<SpellRecipe>,
+    /// Reserve actions and grant protection when a stored spell initializes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spell_reservation: Option<SpellReservation>,
+    /// Sampled scene-local emitter anchors, beginning with initialization.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub effect_paths: Vec<EffectPath>,
 }
 
 /// Ordinary team choreography addresses local recipe participants and actual actions.
@@ -82,6 +92,63 @@ impl Scene {
         if let Some(recipe) = &self.spell_recipe {
             recipe.validate(self)?;
         }
+        if let Some(reservation) = self.spell_reservation {
+            reservation.validate(self.duration)?;
+        }
+        for path in &self.effect_paths {
+            path.validate(self.duration)?;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[serde(deny_unknown_fields)]
+#[serde(rename_all = "snake_case")]
+pub enum CasterProtection {
+    Armor(u16),
+    Transition(u16),
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SpellReservation {
+    pub party_protection: u16,
+    /// The active scene tick that releases the action reservation.
+    pub release_at: u16,
+}
+
+impl SpellReservation {
+    pub fn validate(self, lifetime: u16) -> Result<()> {
+        ensure!(
+            (1..=lifetime).contains(&self.party_protection)
+                && (1..lifetime).contains(&self.release_at),
+            "invalid spell protection or admission timing"
+        );
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[serde(deny_unknown_fields)]
+pub struct EffectPath {
+    pub member: u16,
+    pub positions: Vec<[f32; 3]>,
+}
+
+impl EffectPath {
+    pub fn validate(&self, duration: u16) -> Result<()> {
+        ensure!(
+            self.member > 0
+                && !self.positions.is_empty()
+                && self.positions.len() <= usize::from(duration) + 1
+                && self
+                    .positions
+                    .iter()
+                    .flatten()
+                    .all(|value| value.is_finite()),
+            "invalid scene effect path"
+        );
         Ok(())
     }
 }
