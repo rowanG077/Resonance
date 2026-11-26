@@ -15,40 +15,47 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     sync::Arc,
 };
+use symphonia_constants::BattleCue;
+use symphonia_constants::BattleStream;
+use symphonia_constants::CommonEffect;
+use symphonia_constants::TechniqueEffect;
+use symphonia_constants::{BattleSequenceId, TechniqueId as NativeTechnique};
 
 const HAMMER_MODEL: u8 = 1;
-const HAMMER_EFFECT: u16 = 14;
 const COLETTE_WING_CENTER_RISE: f32 = 10.;
 
-fn prepare_conversation(
-    conversation: &resonance_content::battle_enemy::HealthConversation,
+fn prepare_conversation<A>(
+    conversation: &resonance_content::battle_enemy::HealthConversation<
+        resonance_content::characters::Key,
+        A,
+    >,
     sources: &[model::ModelSource],
     ids: &[resonance_battle::ActorId],
     owner: usize,
-    mut voice: impl FnMut(model::ModelSource, Option<Sound>) -> Result<Option<Sound>>,
+    mut voice: impl FnMut(&model::ModelSource, Option<&A>) -> Result<Option<Sound>>,
 ) -> Result<Option<resonance_battle::EnemyConversation>> {
     ensure!(
         conversation.hp_percent <= 100
             && conversation.branches.iter().all(|branch| {
                 !branch.lines.is_empty()
-                    && branch.party.iter().all(|id| (1..=9).contains(id))
                     && branch.lines.iter().all(|line| {
                         line.speaker
-                            .is_none_or(|speaker| branch.party.contains(&speaker))
+                            .as_ref()
+                            .is_none_or(|speaker| branch.party.contains(speaker))
                     })
             }),
         "invalid enemy conversation branch or speaker"
     );
-    let party_speaker = |character| {
-        sources.iter().position(
-            |source| matches!(source, model::ModelSource::Party(id) if u8::from(*id) == character),
-        )
+    let party_speaker = |character: &resonance_content::characters::Key| {
+        sources
+            .iter()
+            .position(|source| matches!(source, model::ModelSource::Party(key) if key == character))
     };
     let Some(branch) = conversation.branches.iter().find(|branch| {
         branch
             .party
             .iter()
-            .all(|&character| party_speaker(character).is_some())
+            .all(|character| party_speaker(character).is_some())
     }) else {
         return Ok(None);
     };
@@ -58,11 +65,12 @@ fn prepare_conversation(
         .map(|line| {
             let speaker = line
                 .speaker
-                .map_or(Some(owner), party_speaker)
+                .as_ref()
+                .map_or(Some(owner), &party_speaker)
                 .context("conversation speaker is missing")?;
             Ok(resonance_battle::EnemyConversationLine {
                 speaker: ids[speaker],
-                sound: voice(sources[speaker], line.voice.sound)?,
+                sound: voice(&sources[speaker], line.voice.sound.as_ref())?,
                 ticks: line.voice.ticks,
             })
         })
@@ -77,13 +85,14 @@ fn prepare_conversation(
 
 /// Source state observed when the field asks to enter battle. The independent
 /// battle seed is captured once; preparation may be retried without new draws.
+#[derive(Default)]
 pub struct PrepareOptions {
     pub event_flags: BTreeSet<u16>,
-    pub hunting_symbol: Option<u32>,
+    pub hunting_symbol: Option<resonance_content::field::document::ModelKey>,
     /// Field events determine when the party unlocks the Devil's Arms.
     pub devils_arms_unlocked: bool,
     pub random_seed: u64,
-    pub map: u16,
+    pub field: Option<resonance_content::field::document::Key>,
     pub world_music: i32,
     pub story: i32,
     /// Colette's angel progression starts at zero. She gains wings at the first seal.
@@ -116,17 +125,39 @@ struct EquipmentAttachments {
 }
 
 impl Assets {
+    fn native_role(&self, owner: &resonance_content::characters::Key) -> Result<Option<Character>> {
+        Ok(self
+            .files
+            .catalogue::<resonance_content::characters::Entry>()?
+            .get(owner)?
+            .native_role)
+    }
+    fn arte_handle(&self, key: &resonance_content::arte::document::Key) -> Result<u16> {
+        Ok(u16::try_from(
+            self.files
+                .catalogue::<resonance_content::arte::document::Entry>()?
+                .resolve(key)?,
+        )?)
+    }
+    fn original_arte_handle(&self, original: NativeTechnique) -> Result<u16> {
+        let key = self
+            .files
+            .library()
+            .context("battle namespace missing")?
+            .native_key::<resonance_content::arte::document::Entry>(u32::from(original))?;
+        self.arte_handle(&key)
+    }
     fn prepare_weapon(
         &self,
-        character: Character,
-        profile: &battle_profile::Profile,
+        character: Option<Character>,
+        profile: &battle_profile::ProfileBody,
         source: &battle_model::Party,
         weapon: &battle_model::Weapon,
         shield: bool,
         handles: &mut Handles,
     ) -> Result<EquipmentAttachments> {
         // Sheena's four card attachments share two prepared model parts.
-        let slots: Vec<_> = if character == Character::Sheena && !shield {
+        let slots: Vec<_> = if character == Some(Character::Sheena) && !shield {
             (0..4).map(|slot| (slot, slot / 2)).collect()
         } else {
             weapon.parts.keys().map(|&part| (part, part)).collect()
@@ -158,7 +189,7 @@ impl Assets {
                 handles,
                 &mut prepared.models,
             );
-            let playback = (character == Character::Genis).then(battle::weapon::owner_linked);
+            let playback = (character == Some(Character::Genis)).then(battle::weapon::owner_linked);
             let definition = battle::weapon::prepare(
                 &self.files,
                 part,
@@ -195,7 +226,7 @@ impl Assets {
 
 pub(super) struct ActorRow<'a> {
     actor: resonance_battle::Actor,
-    profile: &'a battle_profile::Profile,
+    profile: &'a battle_profile::ProfileBody,
     actions: Option<super::resources::PartyActions>,
     strategy: resonance_battle::TargetPolicy,
     quick_item: bool,
@@ -229,7 +260,7 @@ impl ActorRow<'_> {
             idle_variation: u32::from(profile.idle_variation),
         });
         let model = artwork.as_deref();
-        let enemy = matches!(*source, model::ModelSource::Enemy(_));
+        let enemy = matches!(source, model::ModelSource::Enemy(_));
         if let Some(model) = model {
             let motion =
                 battle::model::common_motion(Some(model), battle::model::MotionRole::Revival);
@@ -260,36 +291,45 @@ impl ActorRow<'_> {
             turn_ticks: profile.turn_ticks,
             disabled: enemy && difficulty != Difficulty::Normal,
         });
-        if let model::ModelSource::Party(character) = *source {
+        if let model::ModelSource::Party(character) = source {
+            let role = inputs.native_role(character)?;
             let actions = actions.as_ref().context("missing party actions")?;
             let techniques = &actions.techniques;
-            setup.arte_chain_limit = matches!(
-                character,
-                battle::party::Character::Zelos | battle::party::Character::Kratos
-            )
-            .then_some(3);
-            setup.techniques = battle::control::techniques(catalogue, character, techniques)?;
-            let member = &party.members[character.index()];
+            setup.arte_chain_limit =
+                matches!(role, Some(Character::Zelos | Character::Kratos)).then_some(3);
+            setup.techniques =
+                battle::control::techniques(&inputs.files, catalogue, character, role, techniques)?;
+            let member = party.member(character).context("missing party actor")?;
             setup.disabled_techniques = member
                 .disabled_techniques
                 .iter()
-                .filter_map(|catalogue| techniques.get(catalogue).copied())
+                .map(|key| Ok(techniques.get(&inputs.arte_handle(key)?).copied()))
+                .collect::<Result<Vec<_>>>()?
+                .into_iter()
+                .flatten()
                 .collect();
-            setup.companion = Some(battle::companion::prepare(table, character, member));
-            let mut definition = battle::control::party(
-                profile,
-                table
-                    .normal_attacks
-                    .get(character.index())
-                    .context("missing normal attack table")?,
-                actions.normals,
-                battle::control::motions(model),
-            )?;
+            setup.companion = Some(battle::companion::prepare(table, role, member)?);
+            let mut definition =
+                battle::control::party(profile, actions.normals, battle::control::motions(model));
             definition.shortcuts = member
                 .shortcuts
-                .map(|id| (id != 0).then_some(TechniqueId(id)));
-            let guard = battle::martial::special_guard(character);
-            setup.special_guard = Some(techniques[&guard.catalogue]);
+                .iter()
+                .map(|key| {
+                    key.as_ref()
+                        .map(|key| inputs.arte_handle(key).map(TechniqueId))
+                        .transpose()
+                })
+                .collect::<Result<Vec<_>>>()?
+                .try_into()
+                .map_err(|_| anyhow::anyhow!("invalid shortcut count"))?;
+            setup.special_guard = battle::control::native_guard(&inputs.files, role)?
+                .map(|guard| -> Result<_> {
+                    techniques
+                        .get(&inputs.arte_handle(&guard)?)
+                        .copied()
+                        .context("native special guard is not prepared")
+                })
+                .transpose()?;
             setup.control = Some(Arc::new(definition));
         }
         Ok(())
@@ -309,33 +349,49 @@ impl ActorRow<'_> {
             model: artwork,
             ..
         } = self;
-        let mut controls = if let model::ModelSource::Party(character) = *source {
+        let mut controls = if let model::ModelSource::Party(character) = &*source {
             battle::feedback::ActorFeedback {
                 acquisition_motion: model::common_motion(
                     artwork.as_deref(),
                     model::MotionRole::Acquisition,
                 ),
-                acquisition_voice: voices.select(*source, |v| v.acquisition, &mut sound)?,
-                overlimit: None,
-                overlimit_voice: voices.absolute(
-                    *source,
-                    voices
-                        .party_table()
-                        .overlimit_voices
-                        .get(character.index())
-                        .copied()
-                        .flatten(),
+                acquisition_voice: voices.select(
+                    source.clone(),
+                    |v| v.acquisition.clone(),
                     &mut sound,
                 )?,
-                technique_command: voices.select(*source, |v| v.technique_command, &mut sound)?,
-                taunt: voices.select(*source, |v| v.taunt, &mut sound)?,
-                charge: voices.absolute(*source, Some(Sound::Stream(753)), &mut sound)?,
-                charge_failed: voices.absolute(*source, Some(Sound::Cue(1258)), &mut sound)?,
-                backstep: sound(Sound::Cue(137))?,
-                knockdown: sound(Sound::Cue(72))?,
+                overlimit: None,
+                overlimit_voice: voices.absolute_keyed(
+                    source.clone(),
+                    voices
+                        .party_table()
+                        .member(character)?
+                        .overlimit_voice
+                        .as_ref(),
+                    &mut sound,
+                )?,
+                technique_command: voices.select(
+                    source.clone(),
+                    |v| v.technique_command.clone(),
+                    &mut sound,
+                )?,
+                taunt: voices.select(source.clone(), |v| v.taunt.clone(), &mut sound)?,
+                charge: voices.absolute(
+                    source.clone(),
+                    Some(Sound::from(BattleStream::PreseaCharge)),
+                    &mut sound,
+                )?,
+                charge_failed: voices.absolute(
+                    source.clone(),
+                    Some(Sound::from(BattleCue::PreseaChargeFailed)),
+                    &mut sound,
+                )?,
+                backstep: sound(Sound::from(BattleCue::Backstep))?,
+                knockdown: sound(Sound::from(BattleCue::Knockdown))?,
             }
         } else {
-            setup.enemy_victory_voice = voices.select(*source, |v| v.enemy_victory, &mut sound)?;
+            setup.enemy_victory_voice =
+                voices.select(source.clone(), |v| v.enemy_victory.clone(), &mut sound)?;
             if !profile.traits.suppress_victory_motion && !profile.traits.body_motion_disabled {
                 setup.enemy_victory_motion =
                     model::common_motion(artwork.as_deref(), MotionRole::EnemyVictory)
@@ -357,7 +413,7 @@ impl ActorRow<'_> {
             controls.overlimit = Some(battle::feedback::OverLimitFeedback {
                 appearance: resonance_battle::EffectAppearance {
                     resource: common_id,
-                    member: 45,
+                    member: CommonEffect::OverLimit.raw(),
                 },
                 bone: bone
                     .try_into()
@@ -374,7 +430,7 @@ impl ActorRow<'_> {
             expression: expressions.then(|| profile.expression_frames(|e| e.rescue)),
             appearance: resonance_battle::EffectAppearance {
                 resource: common_id,
-                member: 19,
+                member: CommonEffect::LethalRescue.raw(),
             },
             sound: unison_ready,
         };
@@ -382,10 +438,10 @@ impl ActorRow<'_> {
             Some(battle::feedback::BreakfallFeedback {
                 effect: resonance_battle::EffectAppearance {
                     resource: common_id,
-                    member: 15,
+                    member: CommonEffect::Breakfall.raw(),
                 },
-                voice: voices.select(*source, |v| v.contact_recovery, &mut sound)?,
-                sound: sound(Sound::Cue(137))?,
+                voice: voices.select(source.clone(), |v| v.contact_recovery.clone(), &mut sound)?,
+                sound: sound(Sound::from(BattleCue::Backstep))?,
             })
         } else {
             None
@@ -398,10 +454,11 @@ impl ActorRow<'_> {
 /// One complete actor and its equipped components, prepared from the encounter snapshot.
 pub struct PreparedPartyMember {
     pub loadout: battle::party::Loadout,
-    pub character: Character,
+    pub character: resonance_content::characters::Key,
     pub actor: resonance_battle::Actor,
     pub model: Option<Arc<resonance_battle::ModelDefinition>>,
-    equipment: BTreeMap<u16, Vec<Arc<resonance_battle::WeaponDefinition>>>,
+    equipment:
+        BTreeMap<resonance_content::items::Key, Vec<Arc<resonance_battle::WeaponDefinition>>>,
     performances: Vec<battle::victory::Performance>,
     models: Vec<RenderModel>,
     render_trails: Vec<super::RenderTrail>,
@@ -435,8 +492,10 @@ impl Assets {
         if let Some(reason) = &spawn.unsupported_reason {
             anyhow::bail!("{reason}");
         }
-        let monster = &self.enemies.resources[spawn.resource].monster;
-        let definition = &self.enemy_definitions[&monster.id];
+        let enemy = &self.enemies.resources[spawn.resource];
+        let monster = &enemy.monster;
+        let enemy_slot = u8::try_from(spawn.resource)?;
+        let definition = &self.enemy_definitions[&enemy_slot];
         let stats = battle::enemy::statistics(
             monster
                 .statistics
@@ -447,29 +506,31 @@ impl Assets {
         let stats = stats.with_fixed_hp(definition.actions.policy.fixed_hp)?;
         let mut actor = battle::enemy::actor(
             monster,
-            &definition.profile,
+            &definition.profile.body,
+            definition.body_collider,
             definition.guard_recovery_bonus,
             stats,
             &self.recoil,
         )?;
-        if let Some(knowledge) = self.party.monsters.get(&monster.id) {
+        if let Some(knowledge) = self.party.monsters.get(&enemy.monster_key) {
             actor.weakness_known |= knowledge.scanned || knowledge.weakness_known;
             actor.resistance_known |= knowledge.scanned || knowledge.resistance_known;
         }
-        if monster.id == 191 {
+        if definition.sword_dancer {
             actor.body.scale = battle::enemy_stage::sword_scale(spawn.variant, actor.body.scale)?;
         }
         let mut model = self
             .enemy_models
-            .get(&monster.id)
-            .map(|(source, motions)| {
+            .get(&enemy_slot)
+            .map(|(captured, motions)| {
+                let source = &captured.source;
                 let body = (|| {
                     ensure!(
                         definition.profile.traits.secondary_body_entry
                             == source.secondary_body.is_some(),
                         "secondary body metadata is not prepared"
                     );
-                    let scene = &monster
+                    let scene = &captured
                         .preview
                         .parts
                         .first()
@@ -479,7 +540,7 @@ impl Assets {
                         &self.files,
                         &source.body,
                         scene,
-                        &definition.profile,
+                        &definition.profile.body,
                         motions.clone(),
                         &actor,
                         model::ModelSetup {
@@ -487,7 +548,7 @@ impl Assets {
                             initial: entry::initial_playback(
                                 random,
                                 &self.party_profiles.entry,
-                                &definition.profile,
+                                &definition.profile.body,
                                 actor.side,
                                 motions,
                                 (actor.hp, actor.equipment.max_hp),
@@ -506,9 +567,10 @@ impl Assets {
         let mut render_trails = Vec::new();
         let mut weapon_groups = Vec::new();
         if let Some(model) = &mut model {
-            let source = &self.enemy_models[&monster.id].0;
+            let captured = &self.enemy_models[&enemy_slot].0;
+            let source = &captured.source;
             let mut body_parts = render::enemy_body_parts(
-                &monster.preview.parts,
+                &captured.preview.parts,
                 source.body_variant,
                 spawn.texture_variant,
             )?;
@@ -521,32 +583,18 @@ impl Assets {
                         .any(|layer| layer.scene.mesh == part.scene.mesh)
                 });
             }
-            models.push(RenderModel {
+            models.push(RenderModel::body(
                 resource,
-                skeleton: source.body.skeleton.clone(),
-                parts: body_parts,
-                instances: render::RenderInstances::Fixed(1),
-                lit: true,
-                texture_channels: render::texture_channels(
-                    &definition.profile.expressions,
-                    &monster
-                        .preview
-                        .parts
-                        .first()
-                        .context("missing enemy body")?
-                        .scene,
-                )?,
-                target_anchor: Some(render::TargetAnchor::prepare(
-                    &definition.profile.target_anchor,
-                    &definition.profile.head_anchor,
-                    &source.body.skeleton,
-                )?),
-                suppressed_nodes: render::suppressed_body_nodes(
-                    &source.body.skeleton,
-                    definition.profile.traits.show_body_attachments,
-                ),
-                weapon_style: None,
-            });
+                &source.body.skeleton,
+                body_parts,
+                &captured
+                    .preview
+                    .parts
+                    .first()
+                    .context("missing enemy body")?
+                    .scene,
+                &definition.profile.body,
+            )?);
             if let Some(secondary) = &source.secondary_body {
                 let primary = secondary
                     .model
@@ -698,7 +746,7 @@ impl Assets {
                         trail,
                         false,
                         self.common_effects.as_deref(),
-                        self.enemy_effects.get(&monster.id).map(Arc::as_ref),
+                        self.enemy_effects.get(&enemy_slot).map(Arc::as_ref),
                     )?
                 {
                     render_trails.push(render);
@@ -787,12 +835,10 @@ impl Assets {
         victory: Option<&resonance_content::battle_victory::Performances>,
     ) -> Result<PreparedPartyMember> {
         let input = self.party_actors.get(slot).context("missing party input")?;
-        let profile = self
-            .party_profiles
-            .records
-            .get(input.character.index())
-            .context("missing party actor profile")?;
-        let character = input.character;
+        let settings = self.party_profiles.member(&input.character)?;
+        let profile = &settings.profile.body;
+        let character = input.character.clone();
+        let original = self.native_role(&character)?;
         let actor = battle::party::prepare_actor(
             &self.recoil,
             menus,
@@ -803,7 +849,8 @@ impl Assets {
             setup.heading,
             devils_arms_unlocked,
             profile,
-            self.party_profiles.body_colliders[character.index()],
+            settings.body_collider,
+            &battle::party::native_formation(self.files.catalogue()?, &self.party.formation)?,
         )?;
         let mut models = Vec::new();
         let mut body = None;
@@ -820,38 +867,25 @@ impl Assets {
                     &actor,
                     setup,
                 )?;
-                let render = RenderModel {
+                let parts = source
+                    .parts
+                    .iter()
+                    .cloned()
+                    .map(|scene| PreviewPart {
+                        scene,
+                        animation: None,
+                        attached_to: None,
+                        additive: false,
+                        uv_offsets: vec![],
+                    })
+                    .collect();
+                let render = RenderModel::body(
                     resource,
-                    skeleton: source.body.skeleton.clone(),
-                    instances: render::RenderInstances::Fixed(1),
-                    lit: true,
-                    texture_channels: render::texture_channels(
-                        &profile.expressions,
-                        source.parts.first().context("missing party body")?,
-                    )?,
-                    target_anchor: Some(render::TargetAnchor::prepare(
-                        &profile.target_anchor,
-                        &profile.head_anchor,
-                        &source.body.skeleton,
-                    )?),
-                    suppressed_nodes: render::suppressed_body_nodes(
-                        &source.body.skeleton,
-                        profile.traits.show_body_attachments,
-                    ),
-                    weapon_style: None,
-                    parts: source
-                        .parts
-                        .iter()
-                        .cloned()
-                        .map(|scene| PreviewPart {
-                            scene,
-                            animation: None,
-                            attached_to: None,
-                            additive: false,
-                            uv_offsets: vec![],
-                        })
-                        .collect(),
-                };
+                    &source.body.skeleton,
+                    parts,
+                    source.parts.first().context("missing party body")?,
+                    profile,
+                )?;
                 Ok((body, render))
             })();
             let (prepared, render) =
@@ -859,13 +893,16 @@ impl Assets {
             body = Some(prepared);
             models.push(render);
         }
-        let current = &self.party.members[character.index()];
+        let current = self
+            .party
+            .member(&character)
+            .context("missing party member")?;
         let performances = if let (Some(victory), Some(model)) = (victory, &body) {
             let (prepared, performances) = battle::victory::prepare_with_motions(
                 &self.files,
                 victory,
-                character,
-                current.costume,
+                character.clone(),
+                current.costume.clone(),
                 model,
                 input
                     .prepared_body
@@ -882,23 +919,23 @@ impl Assets {
         let mut equipment = BTreeMap::new();
         if let Some(body) = &mut body {
             let body = Arc::get_mut(body).context("party body shared before attachment")?;
-            for (&item, &kind) in &input.equipment {
+            for (item, &kind) in &input.equipment {
                 let shield = matches!(kind, EquipmentKind::Shield);
                 let weapon = self
                     .weapons
-                    .get(&item)
+                    .get(item)
                     .context("missing selected weapon descriptor")?;
                 let component =
-                    self.prepare_weapon(character, profile, source, weapon, shield, &mut handles);
+                    self.prepare_weapon(original, profile, source, weapon, shield, &mut handles);
                 let mut component = component.with_context(|| {
                     format!("equipment item {item} for character {character:?}")
                 })?;
                 models.append(&mut component.models);
                 render_trails.append(&mut component.render_trails);
-                if current.equipment[if shield { 5 } else { 0 }] == item {
+                if current.equipment[if shield { 5 } else { 0 }].as_ref() == Some(item) {
                     body.weapons.extend(component.weapons.iter().cloned());
                 }
-                equipment.insert(item, component.weapons);
+                equipment.insert(item.clone(), component.weapons);
             }
         }
         Ok(PreparedPartyMember {
@@ -970,7 +1007,7 @@ impl Assets {
         };
         let common_id = handles.resource();
         let techniques_id = handles.resource();
-        for cue in [1, 2, 3, 4, 6, 7, 38] {
+        for cue in battle::audio::MENU_CUES {
             let _ = sound(battle::voice::Sound::Cue(cue))?;
         }
         let mut models = Vec::new();
@@ -978,36 +1015,52 @@ impl Assets {
         let mut rows = Vec::new();
         let mut bindings = battle::ActionDefinitions::default();
         let mut feedback = battle::feedback::Feedback {
-            target_changed: sound(battle::voice::Sound::Cue(battle::audio::TARGET_CHANGED))?,
+            target_changed: sound(battle::voice::Sound::from(BattleCue::TargetChanged))?,
             result_advancement: Some(resonance_battle::EffectAppearance {
                 resource: common_id,
-                member: 20,
+                member: CommonEffect::ResultAdvancement.raw(),
             }),
-            result_advancement_sound: sound(Sound::Cue(battle::audio::RESULT_ADVANCEMENT))?,
+            result_advancement_sound: sound(Sound::from(BattleCue::ResultAdvancement))?,
             acquisition: Some(resonance_battle::EffectAppearance {
                 resource: common_id,
-                member: 13,
+                member: CommonEffect::Acquisition.raw(),
             }),
-            acquisition_sound: sound(Sound::Cue(77))?,
+            acquisition_sound: sound(Sound::from(BattleCue::Acquisition))?,
             ..Default::default()
         };
-        let mut common_members =
-            BTreeSet::from([9, 13, 14, 15, 17, 19, 20, 42, 43, 44, 45, 46, 48, 50]);
+        let mut common_members = BTreeSet::from(
+            [
+                CommonEffect::ItemUse,
+                CommonEffect::Acquisition,
+                CommonEffect::Defeat,
+                CommonEffect::Breakfall,
+                CommonEffect::TakeoffLanding,
+                CommonEffect::LethalRescue,
+                CommonEffect::ResultAdvancement,
+                CommonEffect::Revival,
+                CommonEffect::HolySong,
+                CommonEffect::Poison,
+                CommonEffect::OverLimit,
+                CommonEffect::OverLimitAura,
+                CommonEffect::Counter,
+                CommonEffect::SkillReady,
+            ]
+            .map(CommonEffect::raw),
+        );
         let mut performances = Vec::new();
         let colette_state = ColetteState::from(
             u32::try_from(options.colette_state).context("negative Colette state")?,
         );
+        let colette_has_wings = colette_state != ColetteState::Normal;
         let [_, presea_recovered] = options.victory_story_flags;
         let mut prepared_equipment = BTreeMap::new();
         let mut postures = Vec::new();
         for (slot, input) in self.party_actors.iter().enumerate() {
-            let character = input.character;
-            let profile = table
-                .records
-                .get(character.index())
-                .context("missing party actor profile")?;
-            let member = &party.members[character.index()];
-            let loadout = battle::party::loadout(menus, member, character)?;
+            let character = input.character.clone();
+            let original = self.native_role(&character)?;
+            let profile = &table.member(&character)?.profile.body;
+            let member = party.member(&character).context("missing party member")?;
+            let loadout = battle::party::loadout(menus, member, original)?;
             let motions = &input.motions;
             let initial = self.files.diagnostics().attempt(
                 "party entry pose",
@@ -1041,16 +1094,15 @@ impl Assets {
                 handles.resource,
                 style.celebrate.then_some(victory),
             )?;
-            if let Some(eyes) =
-                resonance_content::appearance::forced_face(character as u32, options.colette_state)
-                && let Some(model) = &mut prepared.model
+            if let Some(eyes) = original.and_then(|role| {
+                resonance_content::appearance::forced_face(role.into(), options.colette_state)
+            }) && let Some(model) = &mut prepared.model
             {
                 Arc::make_mut(model).forced_eye_frame = Some(eyes);
             }
-            if let Some(name) = resonance_content::appearance::hidden_accessory(
-                character as u32,
-                &options.event_flags,
-            ) && let Some(body) = prepared
+            if let Some(name) = original.and_then(|role| {
+                resonance_content::appearance::hidden_accessory(role.into(), &options.event_flags)
+            }) && let Some(body) = prepared
                 .models
                 .iter_mut()
                 .find(|body| body.resource == resource)
@@ -1062,10 +1114,9 @@ impl Assets {
             {
                 body.suppressed_nodes.insert(node);
             }
-            let costume_frame = resonance_content::appearance::costume_frame(
-                character as u32,
-                &options.event_flags,
-            );
+            let costume_frame = original.map_or(0, |role| {
+                resonance_content::appearance::costume_frame(role.into(), &options.event_flags)
+            });
             if let Some(body) = prepared
                 .models
                 .iter_mut()
@@ -1090,21 +1141,21 @@ impl Assets {
                     }
                 }
             }
-            prepared.actor.neutral_portrait = match character {
-                Character::Colette => colette_state == ColetteState::Sealed,
-                Character::Presea => !presea_recovered,
+            prepared.actor.neutral_portrait = match original {
+                Some(Character::Colette) => colette_state == ColetteState::Sealed,
+                Some(Character::Presea) => !presea_recovered,
                 _ => false,
             };
-            if character == Character::Colette && options.colette_state != 0 {
+            if original == Some(Character::Colette) && colette_has_wings {
                 prepared.actor.body.center_offset[1] += COLETTE_WING_CENTER_RISE;
             }
-            if self.events.is_some() && character == Character::Kratos {
+            if self.events.is_some() && original == Some(Character::Kratos) {
                 prepared.actor.availability = resonance_battle::ActorAvailability::Absent;
             }
             handles.resource = prepared.next_resource;
             models.append(&mut prepared.models);
             render_trails.append(&mut prepared.render_trails);
-            let strategy = table.target_strategy(character.index(), member.strategy[0])?;
+            let strategy = table.target_strategy(&character, member.strategy[0])?;
             let member = prepared;
             performances.extend(member.performances);
             prepared_equipment.extend(
@@ -1115,14 +1166,14 @@ impl Assets {
             );
             postures.push(battle::victory::prepare_posture(
                 &self.files,
-                member.character,
+                member.character.clone(),
                 member.model.as_deref(),
             )?);
             let spell_charge = member
                 .loadout
                 .spell_charge
                 .then_some(SpellChargeDefinition {
-                    automatic: character != Character::Genis,
+                    automatic: original != Some(Character::Genis),
                     enabled: true,
                 });
             rows.push(ActorRow {
@@ -1132,11 +1183,10 @@ impl Assets {
                 strategy,
                 quick_item: member.loadout.quick_item,
                 extended_overlimit: member.loadout.extended_overlimit,
-                source: model::ModelSource::Party(character),
+                source: model::ModelSource::Party(character.clone()),
                 model: member.model,
                 setup: resonance_battle::ActorSetup {
-                    floating_backstep: character == Character::Colette
-                        && options.colette_state != 0,
+                    floating_backstep: original == Some(Character::Colette) && colette_has_wings,
                     spell_charge,
                     aerial_spells: member.loadout.aerial_spells,
                     ..Default::default()
@@ -1144,18 +1194,33 @@ impl Assets {
             });
         }
         let mut unison_weapons = BTreeMap::new();
-        for &native in self
-            .spell_scenes
-            .keys()
-            .filter(|id| matches!(id, 301 | 312 | 314))
-        {
-            let scene = resonance_content::battle_scene::document::load(
-                &self.files,
-                resonance_content::battle_scene::document::Kind::Technique,
-                native,
-            )?;
-            let mut weapon = scene.weapon.context("missing combination weapon")?;
-            if native == 301 {
+        let native_unison_scenes: BTreeSet<_> = self
+            .unison
+            .combinations
+            .iter()
+            .filter(|row| self.scenes.contains_key(&row.scene))
+            .filter_map(|row| {
+                row.native
+                    .and_then(|native| BattleSequenceId::try_from(native.scene).ok())
+                    .map(|sequence| (row.scene.clone(), sequence))
+            })
+            .filter(|(_, original)| {
+                matches!(
+                    original,
+                    BattleSequenceId::PowBlade
+                        | BattleSequenceId::PowDevastation
+                        | BattleSequenceId::PowSpear
+                )
+            })
+            .collect();
+        for (scene_key, original) in native_unison_scenes {
+            let scene = &self
+                .scenes
+                .get(&scene_key)
+                .with_context(|| format!("uncaptured native Unison scene {scene_key}"))?
+                .choreography;
+            let mut weapon = scene.weapon.clone().context("missing combination weapon")?;
+            if original == BattleSequenceId::PowBlade {
                 // Pow Blade equips the same hammer in both of Lloyd's hands.
                 let part = weapon
                     .parts
@@ -1171,16 +1236,20 @@ impl Assets {
                 }
             }
             for (slot, input) in self.party_actors.iter().enumerate() {
+                let native_role = self.native_role(&input.character)?;
                 if !matches!(
-                    (native, input.character),
-                    (301, Character::Lloyd)
-                        | (312, Character::Presea)
-                        | (314, Character::Zelos | Character::Kratos)
+                    (original, native_role),
+                    (BattleSequenceId::PowBlade, Some(Character::Lloyd))
+                        | (BattleSequenceId::PowDevastation, Some(Character::Presea))
+                        | (
+                            BattleSequenceId::PowSpear,
+                            Some(Character::Zelos | Character::Kratos)
+                        )
                 ) {
                     continue;
                 }
                 let mut prepared = self.prepare_weapon(
-                    input.character,
+                    native_role,
                     rows[slot].profile,
                     &input.source,
                     &weapon,
@@ -1192,34 +1261,29 @@ impl Assets {
                 unison_weapons
                     .entry(slot)
                     .or_insert_with(BTreeMap::new)
-                    .insert(native, prepared.weapons);
+                    .insert((scene_key.clone(), original.raw()), prepared.weapons);
             }
         }
         let mut skill_weapons = BTreeMap::new();
-        for &catalogue in self.skill_scenes.keys() {
-            let scene = resonance_content::battle_scene::document::load(
-                &self.files,
-                resonance_content::battle_scene::document::Kind::Skill,
-                catalogue,
-            )?;
-            let Some(weapon) = scene.weapon else { continue };
+        for (&catalogue, selected) in &self.skill_scenes {
+            let Some(weapon) = &selected.choreography.weapon else {
+                continue;
+            };
             for (slot, input) in self.party_actors.iter().enumerate() {
-                if !super::resources::party_techniques(&self.catalogue, input.character)?
-                    .contains_key(&catalogue)
-                {
+                if !input.native_skills.contains(&catalogue) {
                     continue;
                 }
                 let mut prepared = self.prepare_weapon(
-                    input.character,
+                    self.native_role(&input.character)?,
                     rows[slot].profile,
                     &input.source,
-                    &weapon,
+                    weapon,
                     false,
                     &mut handles,
                 )?;
                 models.append(&mut prepared.models);
                 render_trails.append(&mut prepared.render_trails);
-                skill_weapons.insert((input.character, catalogue), prepared.weapons);
+                skill_weapons.insert((input.character.clone(), catalogue), prepared.weapons);
             }
         }
         let mut technique_models = BTreeMap::new();
@@ -1241,8 +1305,8 @@ impl Assets {
         // Resident slot zero draws Colette's current chakram, including equipment swaps.
         let mut thrown_weapons = None;
         if let Some(slot) = rows.iter().position(|row| {
-            matches!(row.source, model::ModelSource::Party(character)
-                if character == battle::party::Character::Colette)
+            matches!(&row.source, model::ModelSource::Party(character)
+                if self.native_role(character).is_ok_and(|role|role==Some(Character::Colette)))
         }) && let Some(body) = &rows[slot].model
         {
             let equipped = body
@@ -1252,8 +1316,8 @@ impl Assets {
                 .context("Colette has no prepared primary weapon")?
                 .primary_resource();
             let mut variants = BTreeMap::new();
-            for (&(owner, item), weapons) in &prepared_equipment {
-                if owner != slot {
+            for ((owner, item), weapons) in &prepared_equipment {
+                if *owner != slot {
                     continue;
                 }
                 let Some(weapon) = weapons
@@ -1262,7 +1326,7 @@ impl Assets {
                 else {
                     continue;
                 };
-                let part = self.weapons[&item]
+                let part = self.weapons[item]
                     .parts
                     .get(&0)
                     .context("Colette's primary weapon artwork is missing")?;
@@ -1289,18 +1353,13 @@ impl Assets {
         let hammer_effect = technique_models.contains_key(&HAMMER_MODEL).then_some(
             resonance_battle::EffectAppearance {
                 resource: techniques_id,
-                member: HAMMER_EFFECT,
+                member: TechniqueEffect::Hammer.raw(),
             },
         );
         feedback.hammer = hammer_effect;
         let mut enemy_banks = BTreeMap::new();
         let mut passive_effects = Vec::new();
-        for enemy in self
-            .enemies
-            .resources
-            .iter()
-            .map(|resource| resource.monster.id)
-        {
+        for (&enemy, definition) in &self.enemy_definitions {
             let bank = self.enemy_effects.get(&enemy);
             let resource = handles.resource();
             let mut prepared = BTreeMap::new();
@@ -1321,20 +1380,15 @@ impl Assets {
                     models.push(render);
                 }
             }
-            let mut members: BTreeSet<_> = self.enemy_definitions[&enemy]
+            let mut members: BTreeSet<_> = definition
                 .profile
                 .passive_effects
                 .iter()
                 .map(|effect| effect.program)
                 .collect();
+            members.extend(definition.profile.idle_effect.map(|effect| effect.program));
             members.extend(
-                self.enemy_definitions[&enemy]
-                    .profile
-                    .idle_effect
-                    .map(|effect| effect.program),
-            );
-            members.extend(
-                self.enemy_definitions[&enemy]
+                definition
                     .profile
                     .movement_effect
                     .map(|effect| effect.program),
@@ -1342,18 +1396,20 @@ impl Assets {
             if let Some(resonance_content::battle_action::EnemyBehavior::ActionWeapons {
                 effect,
                 ..
-            }) = &self.enemy_definitions[&enemy].actions.policy.behavior
+            }) = &definition.actions.policy.behavior
             {
                 members.insert(*effect);
             }
             if let Some((model, _)) = self.enemy_models.get(&enemy) {
-                members.extend(model.uv_animation.iter().filter_map(|(&slot, animation)| {
-                    animation
-                        .effect_every_ticks
-                        .is_some()
-                        .then_some(u16::from(slot))
-                }));
-                if model.weapon_variants.values().any(|variant| {
+                members.extend(model.source.uv_animation.iter().filter_map(
+                    |(&slot, animation)| {
+                        animation
+                            .effect_every_ticks
+                            .is_some()
+                            .then_some(u16::from(slot))
+                    },
+                ));
+                if model.source.weapon_variants.values().any(|variant| {
                     variant
                         .animation
                         .as_ref()
@@ -1361,17 +1417,6 @@ impl Assets {
                 }) {
                     members.insert(0);
                 }
-            }
-            if let Some(resonance_content::battle_enemy::Opening::Entrance(entrance)) = self
-                .enemy_definitions[&enemy]
-                .presentation
-                .as_ref()
-                .and_then(|presentation| presentation.opening.as_ref())
-            {
-                members.extend(entrance.cues.iter().filter_map(|(_, cue)| match cue {
-                    resonance_content::battle_enemy::EntranceCue::Effect(member) => Some(*member),
-                    _ => None,
-                }));
             }
             enemy_banks.insert(
                 enemy,
@@ -1383,40 +1428,65 @@ impl Assets {
                 },
             );
         }
-        let mut prepare_scene = |bank: &Arc<resonance_content::battle_effect::SourceBank>| {
-            render::scene_bank(
-                &self.files,
-                bank,
-                handles.resource(),
-                || handles.resource(),
-                &mut models,
-                &self.effect_models,
-            )
-        };
-        let spell_scenes = self
-            .spell_scenes
-            .iter()
-            .map(|(&id, bank)| Ok((id, prepare_scene(bank)?)))
-            .collect::<Result<BTreeMap<_, _>>>()?;
-        let skill_scenes = self
-            .skill_scenes
-            .iter()
-            .map(|(&id, bank)| Ok((id, prepare_scene(bank)?)))
-            .collect::<Result<BTreeMap<_, _>>>()?;
+        // Aliases retain the same captured bank. Allocate render resources only once per bank.
+        let mut prepared_banks = BTreeMap::new();
+        let mut prepare_scene =
+            |bank: &Arc<resonance_content::battle_effect::SourceBank>| -> Result<EffectResource> {
+                let id = Arc::as_ptr(bank);
+                if let Some(prepared) = prepared_banks.get(&id) {
+                    return Ok(EffectResource::clone(prepared));
+                }
+                let prepared = render::scene_bank(
+                    &self.files,
+                    bank,
+                    handles.resource(),
+                    || handles.resource(),
+                    &mut models,
+                    &self.effect_models,
+                )?;
+                prepared_banks.insert(id, prepared.clone());
+                Ok(prepared)
+            };
+        let mut prepare_native =
+            |scenes: &BTreeMap<_, super::EncounterScene<_>>| -> Result<BTreeMap<_, _>> {
+                scenes
+                    .iter()
+                    .map(|(&id, scene)| Ok((id, scene.map_bank(&mut prepare_scene)?)))
+                    .collect()
+            };
+        let spell_scenes = prepare_native(&self.spell_scenes)?;
+        let skill_scenes = prepare_native(&self.skill_scenes)?;
         let authored_effects = self
             .authored_effects
             .iter()
-            .map(|(&id, bank)| Ok((id, prepare_scene(bank)?)))
+            .map(|(id, bank)| Ok((id.clone(), prepare_scene(bank)?)))
+            .collect::<Result<BTreeMap<_, _>>>()?;
+        let unison_scenes = self
+            .scenes
+            .iter()
+            .map(|(key, scene)| {
+                Ok((
+                    key.clone(),
+                    scene.map_bank(|bank| bank.as_ref().map(&mut prepare_scene).transpose())?,
+                ))
+            })
+            .collect::<Result<BTreeMap<_, _>>>()?;
+        let presentation_effects = self
+            .presentation_effects
+            .iter()
+            .map(|(key, bank)| Ok((key.clone(), prepare_scene(bank)?)))
             .collect::<Result<BTreeMap<_, _>>>()?;
         let mut enemy_resources = BTreeMap::new();
         let mut enemy_weapon_groups = BTreeMap::new();
         let mut result_enemies = Vec::new();
         let mut enemy_entry_rows = Vec::new();
         for (spawn_index, spawn) in self.enemies.spawns.iter().enumerate() {
-            let monster = &self.enemies.resources[spawn.resource].monster;
-            let source = &self.enemy_definitions[&monster.id];
+            let enemy_slot = u8::try_from(spawn.resource)?;
+            let enemy = &self.enemies.resources[spawn.resource];
+            let monster = &enemy.monster;
+            let source = &self.enemy_definitions[&enemy_slot];
             let resource = *enemy_resources
-                .entry(monster.id)
+                .entry(enemy_slot)
                 .or_insert_with(|| handles.resource());
             let prepared = self.prepare_enemy_member(
                 spawn_index,
@@ -1465,9 +1535,13 @@ impl Assets {
                 actor: resonance_battle::ActorId::from_index(rows.len())?,
                 level: actor.equipment.stats.level,
                 grade: monster.grade,
-                steal: monster.steal,
+                steal: monster.steal.clone(),
                 steal_chance: monster.steal_chance,
-                reward: battle::rewards::EnemyReward::from_monster(monster, spawn.variant)?,
+                reward: battle::rewards::EnemyReward::from_monster(
+                    &enemy.monster_key,
+                    monster,
+                    spawn.variant,
+                )?,
             });
             for (effect, idle_only) in source
                 .profile
@@ -1485,7 +1559,7 @@ impl Assets {
                 passive_effects.push(resonance_battle::PassiveEffect {
                     actor: resonance_battle::ActorId::from_index(rows.len())?,
                     appearance: resonance_battle::EffectAppearance {
-                        resource: enemy_banks[&monster.id].resource,
+                        resource: enemy_banks[&enemy_slot].resource,
                         member: effect.program,
                     },
                     interval: effect.interval,
@@ -1498,7 +1572,7 @@ impl Assets {
                     passive_effects.push(resonance_battle::PassiveEffect {
                         actor: resonance_battle::ActorId::from_index(rows.len())?,
                         appearance: resonance_battle::EffectAppearance {
-                            resource: enemy_banks[&monster.id].resource,
+                            resource: enemy_banks[&enemy_slot].resource,
                             member: u16::from(slot.0),
                         },
                         interval,
@@ -1511,12 +1585,12 @@ impl Assets {
                 actor,
                 quick_item: false,
                 extended_overlimit: false,
-                profile: &source.profile,
+                profile: &source.profile.body,
                 actions: None,
                 strategy: source
                     .target_strategy
                     .context("unsupported enemy target strategy")?,
-                source: model::ModelSource::Enemy(monster.id),
+                source: model::ModelSource::Enemy(enemy_slot),
                 model,
                 setup: resonance_battle::ActorSetup {
                     target_excluded: source.profile.hosted_body.is_some(),
@@ -1524,7 +1598,7 @@ impl Assets {
                     movement_effect: source.profile.movement_effect.map(|effect| {
                         (
                             resonance_battle::EffectAppearance {
-                                resource: enemy_banks[&monster.id].resource,
+                                resource: enemy_banks[&enemy_slot].resource,
                                 member: effect.program,
                             },
                             effect.interval,
@@ -1561,19 +1635,52 @@ impl Assets {
             self.enemy_definitions
                 .iter()
                 .map(|(&id, enemy)| (id, &enemy.profile)),
-        )
+        )?
         .with_colette_state(colette_state);
+        let mut authored_motions = battle::authored::MotionBindings::default();
+        for (slot, row) in rows.iter_mut().enumerate() {
+            let enemy_keys;
+            let keys = match &row.source {
+                model::ModelSource::Party(_) => &self.party_actors[slot].actions,
+                model::ModelSource::Enemy(enemy) => {
+                    enemy_keys = self.enemy_definitions[enemy]
+                        .actions
+                        .rows
+                        .iter()
+                        .filter_map(|row| row.execution.clone())
+                        .collect();
+                    &enemy_keys
+                }
+                _ => unreachable!(),
+            };
+            for key in keys {
+                let selected = self
+                    .actions
+                    .get(key)
+                    .context("selected action was not captured")?;
+                match &mut row.model {
+                    Some(model) => {
+                        authored_motions.bind(&self.files, key, &selected.definition, model)?
+                    }
+                    None => ensure!(
+                        selected.definition.motions.is_empty(),
+                        "action {key} requires a model"
+                    ),
+                }
+            }
+        }
+        let item_policies = Arc::new(battle::items::policies(menus)?);
         let mut resources = Resources {
             files: &self.files,
             recoil: &self.recoil,
             catalogue,
-            unison: &self.unison,
             party_null_motions: self
                 .party_actors
                 .iter()
-                .map(|actor| (actor.character, &actor.source.null_motions))
+                .map(|actor| (actor.character.clone(), &actor.source.null_motions))
                 .collect(),
             projectiles: &self.projectiles,
+            item_policies: item_policies.clone(),
             tints: tints.as_ref(),
             voices: &voices,
             common: EffectResource {
@@ -1589,6 +1696,11 @@ impl Assets {
                 models: technique_models,
             },
             authored_effects,
+            actions: &self.actions,
+            authored_motions: &authored_motions,
+            current_source: None,
+            current_arte: None,
+            unison_scenes,
             enemy_effects: enemy_banks,
             spell_scenes,
             skill_scenes,
@@ -1607,21 +1719,21 @@ impl Assets {
             resources.prepared.effect(resource.clone())?;
         }
         for (row_index, row) in rows.iter_mut().enumerate() {
-            match row.source {
+            match row.source.clone() {
                 model::ModelSource::Party(character) => {
                     let null_motions = &self.party_actors[row_index].source.null_motions;
                     let actions = resources.party(
-                        character,
+                        &character,
                         row.model.as_deref(),
                         null_motions,
                         &mut bindings,
                     )?;
-                    let member = &party.members[character.index()];
-                    for technique in member
-                        .techniques
-                        .iter()
-                        .filter(|id| !actions.techniques.contains_key(id))
-                    {
+                    let member = party.member(&character).context("missing party member")?;
+                    let original = self.native_role(&character)?;
+                    for technique in member.techniques.iter().filter(|key| {
+                        self.arte_handle(key)
+                            .is_ok_and(|id| !actions.techniques.contains_key(&id))
+                    }) {
                         self.files.diagnostics().report("battle technique preparation",
                             anyhow::anyhow!("learned technique {technique} for character {character:?} has no executable action"))?;
                     }
@@ -1630,40 +1742,53 @@ impl Assets {
                     }) {
                         row.setup.spell_charge = None;
                     }
-                    if character == battle::party::Character::Colette {
-                        use battle::colette_spells::{HOLY_JUDGMENT, HOLY_SONG, JUDGMENT};
+                    if original == Some(Character::Colette) {
                         const TRAINED_SPELL_USES: u16 = 50;
                         const HOLY_JUDGMENT_ONE_IN: u16 = 16;
                         row.setup.cast_replacement = Some(resonance_battle::CastReplacement {
                             input: *actions
                                 .techniques
-                                .get(&HOLY_SONG)
+                                .get(&self.original_arte_handle(NativeTechnique::HolySong)?)
                                 .context("Holy Song is not prepared")?,
                             output: *actions
                                 .techniques
-                                .get(&HOLY_JUDGMENT)
+                                .get(&self.original_arte_handle(NativeTechnique::HolyJudgment)?)
                                 .context("Holy Judgment is not prepared")?,
-                            required_uses: &[
-                                (TechniqueId(HOLY_SONG), TRAINED_SPELL_USES),
-                                (TechniqueId(JUDGMENT), TRAINED_SPELL_USES),
+                            required_uses: vec![
+                                (
+                                    TechniqueId(
+                                        self.original_arte_handle(NativeTechnique::HolySong)?,
+                                    ),
+                                    TRAINED_SPELL_USES,
+                                ),
+                                (
+                                    TechniqueId(self.original_arte_handle(
+                                        NativeTechnique::JudgmentColetteAndZelos,
+                                    )?),
+                                    TRAINED_SPELL_USES,
+                                ),
                             ],
                             trigger: resonance_battle::CastReplacementTrigger::Chance {
                                 one_in: HOLY_JUDGMENT_ONE_IN,
                             },
                         });
-                    } else if character == battle::party::Character::Genis {
-                        use battle::elemental_spells::{INDIGNATION, INDIGNATION_JUDGMENT};
+                    } else if original == Some(Character::Genis) {
                         const TRAINED_SPELL_USES: u16 = 50;
                         row.setup.cast_replacement = Some(resonance_battle::CastReplacement {
                             input: *actions
                                 .techniques
-                                .get(&INDIGNATION)
+                                .get(&self.original_arte_handle(NativeTechnique::Indignation)?)
                                 .context("Indignation is not prepared")?,
                             output: *actions
                                 .techniques
-                                .get(&INDIGNATION_JUDGMENT)
+                                .get(&self.original_arte_handle(NativeTechnique::IndignationJudg)?)
                                 .context("Indignation Judgment is not prepared")?,
-                            required_uses: &[(TechniqueId(INDIGNATION), TRAINED_SPELL_USES)],
+                            required_uses: vec![(
+                                TechniqueId(
+                                    self.original_arte_handle(NativeTechnique::Indignation)?,
+                                ),
+                                TRAINED_SPELL_USES,
+                            )],
                             trigger: resonance_battle::CastReplacementTrigger::Overlimit,
                         });
                     }
@@ -1680,11 +1805,12 @@ impl Assets {
                         &mut bindings,
                     )?;
                     let mut decision = battle::ai::definition(
-                        enemy,
+                        &self.enemies.resources[usize::from(enemy)].key,
                         source,
                         &actions,
                         difficulty,
                         row.model.as_deref(),
+                        &self.files,
                     )?;
                     decision.walk_motion =
                         model::common_motion(row.model.as_deref(), MotionRole::Walk);
@@ -1698,7 +1824,7 @@ impl Assets {
                     }) = &source.actions.policy.behavior
                     {
                         let model = row.model.as_ref().context("missing enemy weapon model")?;
-                        let body = &self.enemy_models[&enemy].0.body;
+                        let body = &self.enemy_models[&enemy].0.source.body;
                         let anchor = |slot| -> Result<_> {
                             Ok(resonance_battle::MeleeAnchor {
                                 group: None,
@@ -1726,7 +1852,7 @@ impl Assets {
                                 .transpose()?,
                         });
                     }
-                    if enemy == 191 {
+                    if source.sword_dancer {
                         battle::enemy_stage::apply_sword(
                             self.enemies.spawns[row_index - self.party_actors.len()].variant,
                             row.model.as_deref(),
@@ -1751,7 +1877,11 @@ impl Assets {
             .party_actors
             .iter()
             .enumerate()
-            .find(|(_, input)| input.character == Character::Colette && options.colette_state != 0)
+            .find(|(_, input)| {
+                self.native_role(&input.character)
+                    .is_ok_and(|role| role == Some(Character::Colette))
+                    && colette_has_wings
+            })
             .filter(|(slot, _)| rows[*slot].model.is_some())
             .map(|(slot, input)| -> Result<_> {
                 let (wings, render) = render::wings(
@@ -1779,7 +1909,7 @@ impl Assets {
             let Some((source, _)) = self.enemy_models.get(&enemy) else {
                 continue;
             };
-            for binding in &source.attached_models {
+            for binding in &source.source.attached_models {
                 let wing = self
                     .enemy_effects
                     .get(&enemy)
@@ -1806,9 +1936,12 @@ impl Assets {
         let defense_members: Vec<_> = rows
             .iter()
             .zip(&ids)
-            .filter_map(|(row, &actor)| match row.source {
-                model::ModelSource::Enemy(enemy) if self.defense_system.contains(enemy) => {
-                    Some((actor, enemy))
+            .filter_map(|(row, &actor)| match &row.source {
+                model::ModelSource::Enemy(slot) => {
+                    let key = &self.enemies.resources[usize::from(*slot)].key;
+                    self.defense_system
+                        .contains(key)
+                        .then_some((actor, key.clone()))
                 }
                 _ => None,
             })
@@ -1818,16 +1951,19 @@ impl Assets {
         } else {
             let core = defense_members
                 .iter()
-                .find(|(_, enemy)| *enemy == self.defense_system.core.enemy)
-                .context("Defense System formation is missing its core")?
+                .find(|(_, key)| key == &self.defense_system.core.enemy)
+                .context("Defense System core is absent")?
                 .0;
+            let source = self.defense_system.clone().try_map(Ok, |key| {
+                voices.sound(&key, resonance_content::sound::Role::Effect)
+            })?;
             Some(battle::defense_system::definition(
-                &self.defense_system,
+                &source,
                 &defense_members,
                 rows[core.index()]
                     .model
                     .as_deref()
-                    .context("Defense System core body is not prepared")?,
+                    .context("Defense System core model is absent")?,
                 &mut *resources.sound,
             )?)
         };
@@ -1870,35 +2006,54 @@ impl Assets {
             }
         }
         let empty_weapons = BTreeMap::new();
-        let unison_members: Vec<_> = rows
-            .iter()
-            .enumerate()
-            .filter_map(|(slot, row)| {
-                let model::ModelSource::Party(character) = row.source else {
-                    return None;
-                };
-                Some(battle::unison::HostMember {
-                    actor: ids[slot],
-                    character,
-                    model: row.model.as_deref()?,
-                    null_motions: &self.party_actors[slot].source.null_motions,
-                    techniques: &row.actions.as_ref()?.techniques,
-                    temporary_weapons: unison_weapons.get(&slot).unwrap_or(&empty_weapons),
-                    short_weapon: row.actor.equipment.dagger_reach,
-                    selected: party.members[character.index()].unison_arte,
-                })
-            })
-            .collect();
-        let active_compounds: BTreeSet<_> = self
-            .party_actors
-            .iter()
-            .flat_map(|input| {
-                let index = input.character.index();
-                menus.ex_skills.characters[index]
-                    .equipped_compounds(&party.members[index].ex_skills)
-                    .map(|(_, recipe)| recipe.skill)
-            })
-            .collect();
+        let mut unison_members = Vec::new();
+        for (slot, row) in rows.iter().enumerate() {
+            let model::ModelSource::Party(character) = &row.source else {
+                continue;
+            };
+            if !self.unison.members.contains_key(character) {
+                continue;
+            }
+            let Some(model) = row.model.as_deref() else {
+                continue;
+            };
+            unison_members.push(battle::unison::HostMember {
+                actor: ids[slot],
+                character,
+                model,
+                null_motions: &self.party_actors[slot].source.null_motions,
+                techniques: &row
+                    .actions
+                    .as_ref()
+                    .context("missing prepared party actions")?
+                    .techniques,
+                temporary_weapons: unison_weapons.get(&slot).unwrap_or(&empty_weapons),
+                short_weapon: row.actor.equipment.dagger_reach,
+                selected: party
+                    .member(character)
+                    .context("missing Unison party owner")?
+                    .unison_arte
+                    .as_ref(),
+            });
+        }
+        let mut active_compounds = BTreeSet::new();
+        for input in &self.party_actors {
+            let member = party
+                .member(&input.character)
+                .context("missing party owner")?;
+            for key in member.active_compound_ex(&menus.ex_skills) {
+                active_compounds.extend(
+                    menus
+                        .ex_skills
+                        .skills
+                        .get(&key)
+                        .context("missing equipped compound EX skill")?
+                        .effects
+                        .iter()
+                        .copied(),
+                );
+            }
+        }
         let immune_targets = rows
             .iter()
             .zip(&ids)
@@ -1909,8 +2064,7 @@ impl Assets {
             })
             .collect();
         use resonance_content::menu_data::ex_effect;
-        let unison = if unison_members.len() < 2 || unison_members.len() != self.party_actors.len()
-        {
+        let unison = if unison_members.len() < 2 {
             None
         } else {
             Some(battle::unison::prepare_host(
@@ -1924,7 +2078,6 @@ impl Assets {
             )?)
         };
         let mut action_resources = resources.prepared;
-        let enemy_effects = resources.enemy_effects;
         let ambient_effect = if let Some(interval) = self.stage.recurring_interval {
             let resource = handles.resource();
             action_resources.effect(EffectResource {
@@ -1943,35 +2096,25 @@ impl Assets {
         } else {
             None
         };
-        let mut effect_banks = action_resources.prepare_effects(
-            &self.effect_programs,
-            &mut |id| (sound)(battle::voice::Sound::Cue(id)),
-            self.files.diagnostics(),
-        )?;
-        if let Some((slot, variants)) = thrown_weapons {
-            effect_banks
-                .iter_mut()
-                .find(|bank| bank.resource() == techniques_id)
-                .context("Colette's resident effect bank is not prepared")?
-                .bind_weapon_models(0, ids[slot], WeaponSlot(0), variants)?;
-        }
         let party_roster: Vec<_> = ids
             .iter()
             .copied()
-            .zip(rows.iter().filter_map(|row| match row.source {
-                model::ModelSource::Party(character) => Some(character),
+            .zip(rows.iter().filter_map(|row| match &row.source {
+                model::ModelSource::Party(character) => Some(character.clone()),
                 _ => None,
             }))
             .collect();
         let characters: Vec<_> = party_roster
             .iter()
-            .map(|&(_, character)| character)
+            .map(|(_, character)| character.clone())
             .collect();
         let equipment = prepared_equipment
             .into_iter()
-            .map(|((slot, item), component)| ((ids[slot], item), component))
-            .collect();
-        let sources: Vec<_> = rows.iter().map(|row| row.source).collect();
+            .map(|((slot, item), component)| {
+                Ok(((ids[slot], menus.item_ui_handle(&item)?), component))
+            })
+            .collect::<Result<_>>()?;
+        let sources: Vec<_> = rows.iter().map(|row| row.source.clone()).collect();
         let level_difference = ((rows
             .iter()
             .take(self.party_actors.len())
@@ -1986,11 +2129,11 @@ impl Assets {
             .clamp(-8, 8) as i8;
         let mut enemy_presentations = Vec::new();
         let mut enemy_conversations = Vec::new();
-        for (index, source) in sources.iter().copied().enumerate() {
+        for (index, source) in sources.iter().enumerate() {
             let model::ModelSource::Enemy(enemy) = source else {
                 continue;
             };
-            if let Some(mut presentation) = self.enemy_definitions[&enemy].presentation.clone() {
+            if let Some(mut presentation) = self.enemy_definitions[enemy].presentation.clone() {
                 use resonance_content::battle_enemy::{EntranceCue, Opening};
                 if let Some(conversation) = presentation.conversation.take()
                     && let Some(conversation) = prepare_conversation(
@@ -1998,26 +2141,22 @@ impl Assets {
                         &sources,
                         &ids,
                         index,
-                        |source, line| voices.absolute(source, line, &mut sound),
+                        |source, line| voices.absolute_keyed(source.clone(), line, &mut sound),
                     )?
                 {
                     enemy_conversations.push(conversation);
                 }
                 let speaker_source = match &presentation.opening {
-                    Some(Opening::Entrance(entrance)) => {
-                        entrance.staging.as_ref().and_then(|staging| {
-                            staging
-                                .character
-                                .try_into()
-                                .ok()
-                                .map(model::ModelSource::Party)
-                        })
-                    }
+                    Some(Opening::Entrance(entrance)) => entrance
+                        .staging
+                        .as_ref()
+                        .map(|staging| model::ModelSource::Party(staging.character.clone())),
                     _ => None,
                 };
                 let speaker = speaker_source
-                    .and_then(|speaker| sources.iter().position(|source| *source == speaker))
-                    .map(|index| ids[index]);
+                    .as_ref()
+                    .and_then(|speaker| sources.iter().position(|source| source == speaker))
+                    .map(|slot| ids[slot]);
                 if speaker_source.is_some() && speaker.is_none() {
                     presentation.opening = match &presentation.opening {
                         Some(Opening::Entrance(entrance)) => entrance
@@ -2030,68 +2169,80 @@ impl Assets {
                 }
                 let speaker_model =
                     speaker.and_then(|speaker| rows[speaker.index()].model.as_ref());
-                match &mut presentation.opening {
-                    Some(Opening::Voice(opening)) => {
-                        opening.sound = voices.absolute(source, opening.sound, &mut sound)?;
-                    }
-                    Some(Opening::Entrance(entrance)) => {
-                        if speaker_source.is_some_and(|speaker| voices.muted(speaker)) {
-                            entrance
-                                .cues
-                                .retain(|(_, cue)| !matches!(cue, EntranceCue::PartyVoice(_)));
-                        }
-                        for (_, cue) in &mut entrance.cues {
-                            match cue {
-                                EntranceCue::Voice(line) => {
-                                    *line = voices
-                                        .absolute(source, Some(*line), &mut sound)?
-                                        .context("entrance voice is unavailable")?
-                                }
-                                EntranceCue::PartyVoice(line) => {
-                                    *line = voices
-                                        .absolute(
-                                            speaker_source
-                                                .context("entrance speaker is missing")?,
-                                            Some(*line),
-                                            &mut sound,
-                                        )?
-                                        .context("entrance party voice is unavailable")?
-                                }
-                                EntranceCue::Sound(line) => {
-                                    *line =
-                                        sound(*line)?.context("entrance sound is unavailable")?
-                                }
-                                EntranceCue::Pose { clip, .. } => ensure!(
-                                    rows[index]
-                                        .model
-                                        .as_ref()
-                                        .is_some_and(|model| model.motions.contains_key(clip)),
-                                    "entrance motion {clip} is unavailable"
-                                ),
-                                EntranceCue::PartyPose { clip, .. } => ensure!(
-                                    speaker_model
-                                        .is_some_and(|model| model.motions.contains_key(clip)),
-                                    "entrance party motion {clip} is unavailable"
-                                ),
-                                _ => {}
-                            }
+                if let Some(Opening::Entrance(entrance)) = &presentation.opening {
+                    for (_, cue) in &entrance.cues {
+                        match cue {
+                            EntranceCue::Pose { clip, .. } => ensure!(
+                                rows[index]
+                                    .model
+                                    .as_ref()
+                                    .is_some_and(|model| model.motions.contains_key(clip)),
+                                "entrance pose is absent"
+                            ),
+                            EntranceCue::PartyPose { clip, .. } => ensure!(
+                                speaker_model.is_some_and(|model| model.motions.contains_key(clip)),
+                                "entrance speaker pose is absent"
+                            ),
+                            _ => {}
                         }
                     }
-                    None => {}
                 }
+                let own_voices = voices.available_voices(source)?.is_some();
+                let speaker_voices = speaker_source
+                    .as_ref()
+                    .filter(|_| speaker.is_some())
+                    .map(|source| voices.available_voices(source))
+                    .transpose()?
+                    .flatten()
+                    .is_some();
+                match &mut presentation.opening {
+                    Some(Opening::Voice(voice)) if !own_voices => voice.sound = None,
+                    Some(Opening::Entrance(entrance)) => {
+                        entrance.cues.retain(|(_, cue)| match cue {
+                            EntranceCue::Voice(_) => own_voices,
+                            EntranceCue::PartyVoice(_) => speaker_voices,
+                            _ => true,
+                        })
+                    }
+                    _ => {}
+                }
+                let presentation = presentation.try_map(
+                    Ok,
+                    |key| {
+                        sound(voices.sound(&key, resonance_content::sound::Role::ActionVoice)?)?
+                            .context("required entrance sound was suppressed")
+                    },
+                    |effect| {
+                        let resource = presentation_effects
+                            .get(&effect.bank)
+                            .context("entrance effect bank was not captured")?;
+                        action_resources.effect_member(resource, effect.program)
+                    },
+                )?;
                 enemy_presentations.push(resonance_battle::EnemyPresentation {
                     actor: ids[index],
                     definition: presentation,
                     model: rows[index]
                         .model
                         .as_ref()
-                        .context("enemy presentation model is missing")?
+                        .context("enemy presentation model absent")?
                         .resource,
-                    effects: enemy_effects[&enemy].resource,
                     speaker,
                     speaker_model: speaker_model.map(|model| model.resource),
                 });
             }
+        }
+        let mut effect_banks = action_resources.prepare_effects(
+            &self.effect_programs,
+            &mut |id| (sound)(battle::voice::Sound::Cue(id)),
+            self.files.diagnostics(),
+        )?;
+        if let Some((slot, variants)) = thrown_weapons {
+            effect_banks
+                .iter_mut()
+                .find(|bank| bank.resource() == techniques_id)
+                .context("Colette's resident effect bank is not prepared")?
+                .bind_weapon_models(0, ids[slot], WeaponSlot(0), variants)?;
         }
         if self.enemies.settings.entry_voice && self.events.is_none() {
             let mut choices = Vec::new();
@@ -2103,18 +2254,20 @@ impl Assets {
                 if !row.actor.available() || row.actor.hp == 0 {
                     continue;
                 }
-                let Some(profile) = &row.profile.voices else {
+                let Some(profile) = &voices.profile(row.source.clone())?.voices else {
                     continue;
                 };
-                for &line in battle::voice::entry_lines(
+                for line in battle::voice::entry_lines(
                     profile,
-                    party.battles.previous_formation == Some(self.setup.formation()?),
+                    party.battles.previous_formation.as_ref() == Some(self.setup.formation()?),
                     major,
                     self.party_actors.len(),
                     result_enemies.len(),
                     i32::from(level_difference),
                 ) {
-                    if let Some(voice) = voices.absolute(row.source, line, &mut sound)? {
+                    if let Some(voice) =
+                        voices.absolute_keyed(row.source.clone(), line.as_ref(), &mut sound)?
+                    {
                         choices.push((ids[index], voice));
                     }
                 }
@@ -2133,26 +2286,31 @@ impl Assets {
                 strategy: row.strategy,
             })
             .collect();
-        let unison_ready = sound(Sound::Cue(77))?;
+        let unison_ready = sound(Sound::from(BattleCue::Acquisition))?;
         feedback.unison_ready = unison_ready;
         feedback.overlimit_sound = unison_ready;
         feedback.takeoff = Some(resonance_battle::EffectAppearance {
             resource: common_id,
-            member: 17,
+            member: CommonEffect::TakeoffLanding.raw(),
         });
         feedback.skill_ready = Some(resonance_battle::EffectAppearance {
             resource: common_id,
-            member: 50,
+            member: CommonEffect::SkillReady.raw(),
         });
         feedback.counter = Some(resonance_battle::EffectAppearance {
             resource: common_id,
-            member: 48,
+            member: CommonEffect::Counter.raw(),
         });
         for row in &mut rows {
             row.prepare_control(self, difficulty)?;
             row.prepare_feedback(&voices, common_id, unison_ready, &mut feedback, &mut sound)?;
         }
-        prepare_assists(party, &mut rows[..self.party_actors.len()], &ids);
+        prepare_assists(
+            &self.files,
+            party,
+            &mut rows[..self.party_actors.len()],
+            &ids,
+        )?;
         let camera_leader = entry::camera_leader(
             rows.iter()
                 .take(self.party_actors.len())
@@ -2190,13 +2348,14 @@ impl Assets {
             tints.as_ref(),
             rows.iter().map(|row| {
                 (
-                    row.source,
+                    row.source.clone(),
                     row.model.as_deref(),
                     row.profile,
                     row.quick_item,
                 )
             }),
             common_id,
+            item_policies,
             &mut sound,
         )?;
         if items_forbidden {
@@ -2208,8 +2367,27 @@ impl Assets {
             .any(|row| row.actor.equipment.recovery.common.self_cure)
         {
             let notice = menus.ex_skill_text().and_then(|text| {
+                let key = party
+                    .members
+                    .iter()
+                    .flat_map(|member| {
+                        member
+                            .ex_skills
+                            .iter()
+                            .flatten()
+                            .cloned()
+                            .chain(member.active_compound_ex(&menus.ex_skills))
+                    })
+                    .find(|key| {
+                        menus.ex_skills.skills.get(key).is_some_and(|skill| {
+                            skill
+                                .effects
+                                .contains(&resonance_content::menu_data::ex_effect::SELF_CURE)
+                        })
+                    })
+                    .context("missing equipped Self Cure source")?;
                 text.skills
-                    .get(&77)
+                    .get(&key)
                     .context("missing Self Cure notice")
                     .map(|skill| skill.name.clone())
             });
@@ -2294,6 +2472,36 @@ impl Assets {
                 })
             })
             .collect::<Result<Vec<_>>>()?;
+        let selected_artes = rows
+            .iter()
+            .flat_map(|row| {
+                row.setup
+                    .techniques
+                    .iter()
+                    .map(|technique| technique.catalogue)
+            })
+            .collect::<BTreeSet<_>>();
+        let mut elemental_variants = Vec::new();
+        for (key, entry) in self
+            .files
+            .catalogue::<resonance_content::arte::document::Entry>()?
+            .iter()
+        {
+            let Some(base) = &entry.menu.elemental_base else {
+                continue;
+            };
+            let variant = TechniqueId(self.arte_handle(key)?);
+            if selected_artes.contains(&variant) {
+                elemental_variants.push((
+                    TechniqueId(self.arte_handle(base)?),
+                    entry
+                        .rules
+                        .element
+                        .context("elemental arte has no element")?,
+                    variant,
+                ));
+            }
+        }
         let model_definitions = rows.iter().map(|row| row.model.clone()).collect();
         let participants = rows.into_iter().map(|row| (row.actor, row.setup)).collect();
         let mut core =
@@ -2304,11 +2512,16 @@ impl Assets {
                 .with_hosted_participants(hosted_participants)?
                 .with_entry_choices(entry_choices)?
                 .with_arena_boundary()
-                .with_stun_sound(sound(Sound::Cue(battle::audio::STUN_CHIRP))?)
+                .with_stun_sound(sound(Sound::from(BattleCue::StunChirp))?)
                 .with_hover_bobbing(hover_bobbing)?
-                .with_unison_gauge(party.unison_gauge, enabled & 0x02 != 0, initial_unison_full)?
+                .with_unison_gauge(
+                    party.unison_gauge,
+                    enabled & command::Command::Unison.mask() != 0,
+                    initial_unison_full,
+                )?
                 .with_grade_rank(difficulty)
-                .with_items(items)?;
+                .with_items(items)?
+                .with_elemental_variants(elemental_variants)?;
         if let Some(defense_system) = defense_system {
             core = core.with_defense_system(defense_system)?;
         }
@@ -2333,19 +2546,20 @@ impl Assets {
         )?));
         core = core.with_escape(battle::escape::prepare(
             &voices,
-            ids.iter().copied().zip(sources.iter().copied()),
+            ids.iter().copied().zip(sources.iter().cloned()),
             party,
             menus,
-            enabled & 0x20 != 0,
+            enabled & command::Command::Escape.mask() != 0,
             level_difference,
             &mut sound,
         )?);
         let learning_members = battle::learning::read_inputs(
             catalogue.clone(),
+            menus,
             party,
             core.initial_actors(),
             &party_roster,
-            options.colette_state != 0,
+            colette_has_wings,
         )?;
         core = core.with_technique_learning_members(learning_members)?;
         core = core.with_overlimit_boost(options.overlimit_boost);
@@ -2355,16 +2569,16 @@ impl Assets {
         feedback.contact_audio = Some(battle::contact_audio::prepare(
             &voices, &sources, &mut sound,
         )?);
-        feedback.rescue_names = table.lethal_rescue_names.clone();
+        feedback.rescue_names = table.lethal_rescue_names.clone().into();
         feedback.landing = Some(resonance_battle::EffectAppearance {
             resource: common_id,
-            member: 17,
+            member: CommonEffect::TakeoffLanding.raw(),
         });
         let mut victory_voices = BTreeMap::new();
         if style.celebrate {
-            for &(_, character) in &party_roster {
-                let source = model::ModelSource::Party(character);
-                let Some(profile) = &voices.profile(source)?.voices else {
+            for (_, character) in &party_roster {
+                let source = model::ModelSource::Party(character.clone());
+                let Some(profile) = &voices.profile(source.clone())?.voices else {
                     continue;
                 };
                 let choices = profile
@@ -2372,71 +2586,45 @@ impl Assets {
                     .iter()
                     .map(|pair| {
                         Ok([
-                            voices.absolute(source, Some(pair[0]), &mut sound)?,
-                            voices.absolute(source, Some(pair[1]), &mut sound)?,
+                            voices.absolute_keyed(source.clone(), Some(&pair[0]), &mut sound)?,
+                            voices.absolute_keyed(source.clone(), Some(&pair[1]), &mut sound)?,
                         ])
                     })
                     .collect::<Result<Vec<_>>>()?;
                 if choices.iter().flatten().any(Option::is_some) {
-                    victory_voices.insert(character, choices);
+                    victory_voices.insert(character.clone(), choices);
                 }
             }
         }
         let mut groups = Vec::new();
         for group in victory.groups.iter().filter(|_| style.celebrate) {
-            let Some(actor) = characters
-                .iter()
-                .position(|&id| id as u8 == group.character)
-            else {
+            let Some(actor) = characters.iter().position(|id| id == &group.character) else {
                 continue;
             };
-            let participants = (|| {
-                group.validate()?;
-                ensure!(
-                    !groups.iter().any(|row: &battle::results::PreparedGroup| row
-                        .selection
-                        .conflicts_with(&group.selection)),
-                    "ambiguous victory group priority"
-                );
-                ensure!(
-                    !groups
-                        .iter()
-                        .any(|row: &battle::results::PreparedGroup| row.id
-                            == VictoryGroupId(group.id)),
-                    "duplicate victory group identity"
-                );
-                Ok(&group.participants)
-            })();
-            let Some(participants) = self
-                .files
-                .diagnostics()
-                .attempt("victory group", participants)?
-            else {
-                continue;
-            };
-            if !participants
-                .iter()
-                .all(|id| characters.iter().any(|&character| character as u8 == *id))
-            {
+            if !group.participants.iter().all(|id| characters.contains(id)) {
                 continue;
             }
-            // The anchor plays a shared recording. Victory selection checks its participants.
-            if voices.profile(sources[actor])?.voices.is_some()
-                && let Some(voice) = group.voice
-                && let Some(voice) = sound(voice)?
+            group.validate()?;
+            ensure!(
+                !groups.iter().any(|row: &battle::results::PreparedGroup| row
+                    .selection
+                    .conflicts_with(&group.selection)),
+                "ambiguous victory group priority"
+            );
+            ensure!(
+                !groups
+                    .iter()
+                    .any(|row: &battle::results::PreparedGroup| row.id == VictoryGroupId(group.id)),
+                "duplicate victory group identity"
+            );
+            if let Some(voice) =
+                voices.absolute_keyed(sources[actor].clone(), group.voice.as_ref(), &mut sound)?
             {
                 groups.push(battle::results::PreparedGroup {
                     id: VictoryGroupId(group.id),
-                    leader: Character::try_from(group.character)?,
-                    participants: participants
-                        .iter()
-                        .copied()
-                        .map(|id| Character::try_from(id).map_err(anyhow::Error::from))
-                        .collect::<Result<_>>()?,
-                    required_leader: group
-                        .required_leader
-                        .map(|id| Character::try_from(id).map_err(anyhow::Error::from))
-                        .transpose()?,
+                    leader: group.character.clone(),
+                    participants: group.participants.clone(),
+                    required_leader: group.required_leader.clone(),
                     condition: group.condition,
                     selection: group.selection.clone(),
                     voice,
@@ -2447,9 +2635,9 @@ impl Assets {
             enemies: result_enemies,
             level_difference,
             actors: party_roster,
-            formation: self.setup.formation()?,
+            formation: self.setup.formation()?.clone(),
             formation_count: self.setup.formations()?.len(),
-            hunting_symbol: options.hunting_symbol,
+            hunting_symbol: options.hunting_symbol.clone(),
             style,
             lineups: self.lineups.clone(),
             fixed_result_view: self.stage.fixed_result_view,
@@ -2481,7 +2669,7 @@ impl Assets {
                 .iter()
                 .enumerate()
                 .filter_map(|(index, spawn)| {
-                    let enemy = self.enemies.resources[spawn.resource].monster.id;
+                    let enemy = u8::try_from(spawn.resource).expect("validated enemy slot");
                     self.enemy_definitions[&enemy]
                         .actions
                         .policy
@@ -2496,6 +2684,15 @@ impl Assets {
             lifecycle =
                 lifecycle.with_events(plan.clone(), party.clone(), event_bosses[0], &core)?;
         }
+        let field_music = match &options.field {
+            Some(key) => self
+                .files
+                .catalogue::<resonance_content::field::document::Definition>()?
+                .get(key)?
+                .battle_music
+                .as_ref(),
+            None => None,
+        };
         Ok(Prepared {
             core,
             lifecycle,
@@ -2506,11 +2703,11 @@ impl Assets {
             feedback,
             poison_effect: resonance_battle::EffectAppearance {
                 resource: common_id,
-                member: 44,
+                member: CommonEffect::Poison.raw(),
             },
             holy_song_effect: resonance_battle::EffectAppearance {
                 resource: common_id,
-                member: 43,
+                member: CommonEffect::HolySong.raw(),
             },
             stun_particle,
             head_anchors,
@@ -2518,7 +2715,13 @@ impl Assets {
             passive_effects,
             trails: render_trails,
             characters,
-            music: entry::music(&self.setup, u32::from(options.map), options.world_music),
+            music: entry::music(
+                &self.setup,
+                field_music,
+                options.world_music,
+                self.files
+                    .document(resonance_content::field_audio::document::MUSIC)?,
+            )?,
             results,
         })
     }
@@ -2526,37 +2729,40 @@ impl Assets {
 
 /// Resolve saved assist targets against the admitted party and prepared actions.
 fn prepare_assists(
+    files: &resonance_content::prepared::Files,
     party: &resonance_events::party::Party,
     rows: &mut [ActorRow<'_>],
     ids: &[resonance_battle::ActorId],
-) {
-    for (slot, &character) in party.formation.iter().take(rows.len()).enumerate() {
-        let member = &party.members[usize::from(character - 1)];
-        for (assist, selected) in member.assist_shortcuts.into_iter().enumerate() {
-            let Some(selected) = selected else {
-                continue;
-            };
-            // Off-formation assignments stay saved until their target returns.
+) -> Result<()> {
+    for (slot, owner) in party.formation.iter().take(rows.len()).enumerate() {
+        let member = party.member(owner).context("missing assist owner")?;
+        for (assist, selected) in member.assist_shortcuts.iter().enumerate() {
+            let Some(selected) = selected else { continue };
             let Some(target) = party
                 .formation
                 .iter()
                 .take(rows.len())
-                .position(|&id| usize::from(id - 1) == selected.character)
+                .position(|owner| owner == &selected.character)
             else {
                 continue;
             };
-            let Some(action) = rows[target]
+            let technique = TechniqueId(u16::try_from(
+                files
+                    .catalogue::<resonance_content::arte::document::Entry>()?
+                    .resolve(&selected.technique)?,
+            )?);
+            if let Some(action) = rows[target]
                 .setup
                 .techniques
                 .iter()
-                .find(|technique| technique.catalogue == TechniqueId(selected.technique))
-                .map(|technique| technique.action)
-            else {
-                continue;
-            };
-            rows[slot].setup.assist_shortcuts[assist] = Some((ids[target], action));
+                .find(|row| row.catalogue == technique)
+                .map(|row| row.action)
+            {
+                rows[slot].setup.assist_shortcuts[assist] = Some((ids[target], action));
+            }
         }
     }
+    Ok(())
 }
 
 fn render_weapon_layers(
