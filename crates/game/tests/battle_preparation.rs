@@ -1,6 +1,6 @@
 use anyhow::{Context, Result, bail};
 use resonance_battle::{ActionRequest, Actor, Battle, BattleInput, ResourceId, Side};
-use resonance_content::prepared::Files;
+use resonance_content::{menu_data::MenuData, prepared::Files, session::SessionData};
 use resonance_game::battle::{self, ActionDefinition, ActionResources, EffectResource};
 use std::sync::Arc;
 mod common;
@@ -105,32 +105,137 @@ fn assert_stored_spell_art(effect: &battle::encounter::RenderEffect, palette: u8
     Ok(())
 }
 
-fn opening_setup(
-    formation: u16,
-    defeat: resonance_events::battle::DefeatPolicy,
-) -> resonance_events::battle::Setup {
-    resonance_events::battle::Setup {
-        route: [0; 5],
-        encounter: resonance_events::battle::Encounter::Formation(formation),
-        arena: 13,
-        defeat,
-        music: None,
-    }
+/// Begin a fresh capture of the original game and use the menu rules prepared by that session.
+fn installed_session() -> Result<(Files, SessionData, Arc<MenuData>)> {
+    let library = resonance_content::library::Library::open(&common::asset_root(), &[])?;
+    let files = resonance_content::preparation::capture(
+        &library,
+        &[],
+        || false,
+        resonance_content::diagnostics::Diagnostics::new(true),
+    )?;
+    let session = SessionData::load(&files)?;
+    let menus = session.rules.clone().context("missing session rules")?;
+    Ok((files, session, menus))
 }
 
-fn opening_options(random_seed: u64) -> battle::encounter::PrepareOptions {
-    battle::encounter::PrepareOptions {
+/// Capture and prepare each test's explicit encounter through one real operation.
+fn prepare_encounter(
+    files: &Files,
+    menus: &resonance_content::menu_data::MenuData,
+    session: &resonance_content::session::SessionData,
+    party: &resonance_events::party::Party,
+    setup: resonance_events::battle::Setup,
+    options: battle::encounter::PrepareOptions,
+) -> Result<(battle::encounter::Assets, battle::encounter::Prepared)> {
+    let mut snapshot = files
+        .library()
+        .context("named library is required")?
+        .snapshot();
+    let catalogue =
+        resonance_content::battle_audio::document::Catalogue::capture(&mut snapshot, &|| false)?;
+    let inputs = battle::encounter::Assets::capture(
+        &mut snapshot,
+        menus,
+        session,
+        party,
+        setup,
+        files.diagnostics().clone(),
+        &|| false,
+    )?;
+    let (assets, prepared, _) = inputs.prepare_named(menus, options, &catalogue)?;
+    Ok((assets, prepared))
+}
+
+fn native_key<T: resonance_content::resources::Resource>(
+    files: &Files,
+    id: u32,
+) -> Result<resonance_content::resources::Key<T>> {
+    files
+        .library()
+        .context("fixture library missing")?
+        .native_key::<T>(id)
+}
+fn owned_key<T: resonance_content::resources::Resource>(
+    files: &Files,
+    path: &str,
+    owner: &resonance_content::characters::Key,
+    id: u32,
+) -> Result<resonance_content::resources::Key<T>> {
+    files
+        .document::<std::collections::BTreeMap<
+            resonance_content::characters::Key,
+            resonance_content::resources::NativeBindings<T>,
+        >>(path)?
+        .get(owner)
+        .context("fixture owner binding missing")?
+        .target(id)
+        .cloned()
+}
+fn technique_id(files: &Files, original: u16) -> Result<resonance_battle::TechniqueId> {
+    let key = native_key::<resonance_content::arte::document::Entry>(files, u32::from(original))?;
+    Ok(resonance_battle::TechniqueId(u16::try_from(
+        files
+            .catalogue::<resonance_content::arte::document::Entry>()?
+            .resolve(&key)?,
+    )?))
+}
+
+fn native_members(
+    files: &Files,
+    originals: &[u8],
+) -> Result<Vec<resonance_content::characters::Key>> {
+    originals
+        .iter()
+        .map(|id| native_key(files, u32::from(*id)))
+        .collect()
+}
+
+/// Zero is the native physical-slot absence code, never a catalogue handle.
+fn native_slots<T: resonance_content::resources::Resource, const N: usize>(
+    files: &Files,
+    originals: [u32; N],
+) -> Result<[Option<resonance_content::resources::Key<T>>; N]> {
+    originals
+        .into_iter()
+        .map(|id| (id != 0).then(|| native_key(files, id)).transpose())
+        .collect::<Result<Vec<_>>>()?
+        .try_into()
+        .map_err(|_| anyhow::anyhow!("invalid fixture slot count"))
+}
+
+fn opening_setup(
+    files: &Files,
+    formation: u16,
+    defeat: resonance_events::battle::DefeatPolicy,
+) -> Result<resonance_events::battle::Setup> {
+    Ok(resonance_events::battle::Setup {
+        route: [0; 5],
+        encounter: resonance_events::battle::Encounter::Formation(native_key::<
+            resonance_content::battle_rules::Formation,
+        >(
+            files, u32::from(formation)
+        )?),
+        arena: native_key::<resonance_content::battle_stage::document::Definition>(files, 13)?,
+        native_arena: Some(13),
+        defeat,
+        music: None,
+    })
+}
+
+fn opening_options(files: &Files, random_seed: u64) -> Result<battle::encounter::PrepareOptions> {
+    Ok(battle::encounter::PrepareOptions {
         hunting_symbol: None,
         event_flags: Default::default(),
         devils_arms_unlocked: false,
         victory_story_flags: [false; 2],
         random_seed,
-        map: 332,
+        field: Some(native_key::<resonance_content::field::document::Definition>(files, 332)?),
         world_music: 0,
         story: 2500,
         colette_state: 0,
         overlimit_boost: false,
-    }
+    })
 }
 
 fn prepare_party_fixture(
@@ -139,7 +244,10 @@ fn prepare_party_fixture(
     party: &resonance_events::party::Party,
     setups: Vec<battle::party::Setup>,
 ) -> Result<Vec<battle::encounter::PreparedPartyMember>> {
-    let session = resonance_content::session::SessionData::load(&files)?;
+    let mut session = resonance_content::session::SessionData::load(&files)?;
+    session.rules = Some(Arc::new(menus.clone()));
+    let mut party = party.clone();
+    party.bind_rules(&session);
     let inputs = battle::encounter::Assets::capture(
         &mut (files)
             .library()
@@ -147,8 +255,12 @@ fn prepare_party_fixture(
             .snapshot(),
         menus,
         &session,
-        party,
-        opening_setup(1, resonance_events::battle::DefeatPolicy::ResumeEvent),
+        &party,
+        opening_setup(
+            files,
+            1,
+            resonance_events::battle::DefeatPolicy::ResumeEvent,
+        )?,
         (files).diagnostics().clone(),
         &(|| false),
     )?;
@@ -157,11 +269,16 @@ fn prepare_party_fixture(
         .into_iter()
         .enumerate()
         .map(|(slot, setup)| {
-            let character = usize::from(party.formation[slot] - 1);
+            let character = party
+                .member_index(&party.formation[slot])
+                .map_err(anyhow::Error::msg)?;
             let loadout = battle::party::loadout(
                 menus,
                 &party.members[character],
-                battle::party::Character::from_index(character)?,
+                files
+                    .catalogue::<resonance_content::characters::Entry>()?
+                    .get(&party.formation[slot])?
+                    .native_role,
             )?;
             let member = inputs.prepare_party_member(
                 menus,
@@ -187,15 +304,19 @@ fn single_party_fixture(
     let menus = resonance_content::menu_data::MenuData::load(&files)?;
     let data = resonance_content::session::SessionData::load(&files)?;
     let mut party = resonance_events::party::Party::new(&data, Default::default())?;
-    party.formation = vec![character];
+    let owner = native_key::<resonance_content::characters::Entry>(files, u32::from(character))?;
+    party.formation = vec![owner.clone()];
+    party.field_leader = Some(owner.clone());
+    let index = party.member_index(&owner).map_err(anyhow::Error::msg)?;
     let member = party
         .members
-        .get_mut(usize::from(
-            character.checked_sub(1).context("zero character")?,
-        ))
+        .get_mut(index)
         .context("missing fixture character")?;
-    member.equipment = [weapon, 0, 0, 0, 0, 0];
-    member.ex_skills = [0; 4];
+    member.equipment = Default::default();
+    member.equipment[0] = (weapon != 0)
+        .then(|| native_key::<resonance_content::items::Entry>(files, u32::from(weapon)))
+        .transpose()?;
+    member.ex_skills = Default::default();
     member.compound_ex_skills.clear();
     Ok(prepare_party_fixture(files, &menus, &party, vec![setup])?.remove(0))
 }
@@ -206,22 +327,24 @@ fn prepare_enemy_fixture(
     variant: usize,
     resource: u32,
 ) -> Result<battle::encounter::PreparedEnemyMember> {
-    use resonance_content::battle_formation;
     let menus = resonance_content::menu_data::MenuData::load(&files)?;
     let data = resonance_content::session::SessionData::load(&files)?;
     let mut party = resonance_events::party::Party::new(&data, Default::default())?;
-    party.formation = vec![1];
-    let formations: battle_formation::Formations =
-        resonance_content::battle_rules::formations(&files)?;
-    let (encounter, spawn) = formations
-        .records
+    party.formation = vec![native_key::<resonance_content::characters::Entry>(
+        files, 1,
+    )?];
+    party.field_leader = party.formation.first().cloned();
+    let enemy =
+        native_key::<resonance_content::battle_enemy::document::Entry>(files, u32::from(enemy))?;
+    let (encounter, spawn) = files
+        .catalogue::<resonance_content::battle_rules::Formation>()?
         .iter()
-        .enumerate()
         .find_map(|(encounter, row)| {
             row.actors
                 .iter()
+                .flat_map(|actor| std::iter::repeat_n(actor, usize::from(actor.count)))
                 .position(|spawn| {
-                    row.resources[usize::from(spawn.resource)].enemy == u16::from(enemy)
+                    spawn.enemy == enemy
                         && usize::from(spawn.variant) == variant
                         && spawn.unsupported_reason.is_none()
                 })
@@ -236,10 +359,14 @@ fn prepare_enemy_fixture(
         &menus,
         &data,
         &party,
-        opening_setup(
-            u16::try_from(encounter)?,
-            resonance_events::battle::DefeatPolicy::ResumeEvent,
-        ),
+        resonance_events::battle::Setup {
+            encounter: resonance_events::battle::Encounter::Formation(encounter.clone()),
+            ..opening_setup(
+                files,
+                1,
+                resonance_events::battle::DefeatPolicy::ResumeEvent,
+            )?
+        },
         (files).diagnostics().clone(),
         &(|| false),
     )?;
@@ -271,60 +398,69 @@ fn actor() -> Actor {
 }
 
 fn files() -> Files {
-    let mut files = Files::default();
-    files.insert(
-        resonance_content::battle_model::document::PARTY.into(),
-        serde_json::to_vec(&serde_json::json!({
-            "1": "lloyd", "2": "colette", "3": "genis", "4": "raine", "5": "sheena",
-            "6": "zelos", "7": "presea", "8": "regal", "9": "kratos"
-        }))
-        .unwrap()
-        .into(),
-    );
-    files.insert(
-        resonance_content::battle_recoil::PATH.into(),
-        serde_json::to_vec(&recoil::source()).unwrap().into(),
-    );
     let effects = resonance_content::battle_effect::document::Definition {
         artwork: None,
         programs: vec![Vec::new(); 29],
         templates: Vec::new(),
         template_names: Vec::new(),
     };
-    files.insert(
-        "test-effects.json".into(),
-        serde_json::to_vec(&effects).unwrap().into(),
-    );
-    files.insert(
-        resonance_content::battle_projectile::PATH.into(),
-        serde_json::to_vec(&serde_json::json!({
-            "version": resonance_content::battle_projectile::VERSION,
-            "resident_spells": {}, "support_durations": {}, "fire_ball": null,
-            "records": [{
-                "lifetime": 20, "clamp_ground": true, "active": null,
-                "ground_effect": {"bank": 0, "member": 0},
-                "birth_effect": {"bank": 1, "member": 28},
-                "trail_effect": {"bank": 1, "member": 0},
-                "trail_interval": null, "shadow": null, "unsupported_reason": null,
-                "velocity": [0., 0., 0.], "acceleration": [0., 0., 0.],
-                "spawn_offset": [0., 0., 0.],
-                "motion": {"velocity_jitter": [0., 0., 0.], "speed": null,
-                           "steering": null, "response": null},
-                "contact": {"bypass_guard": true,
-                    "recoil_direction": "away_from_owner", "repeat_limit": 0,
-                    "shape": {"kind": "cylinder"}, "radius": 10., "height": 20.,
-                    "growth": [0., 0.], "offset": [0., 0., 0.],
-                    "survives_contact": true, "clashes": false}
-            }]
-        }))
-        .unwrap()
-        .into(),
-    );
-    files
+    let (_root, library) = recoil::native_source::library_with(|root| {
+        recoil::native_source::write(
+            root,
+            resonance_content::battle_recoil::PATH,
+            &recoil::source(),
+        )?;
+        recoil::native_source::write(
+            root,
+            resonance_content::battle_effect::document::COMMON,
+            &effects,
+        )?;
+        recoil::native_source::write(
+            root,
+            resonance_content::battle_projectile::PATH,
+            &serde_json::json!({
+                "version": resonance_content::battle_projectile::VERSION,
+                "resident_spells": {}, "support_durations": {}, "fire_ball": null,
+                "records": [{
+                    "lifetime": 20, "clamp_ground": true, "active": null,
+                    "ground_effect": {"bank": 0, "member": 0},
+                    "birth_effect": {"bank": 1, "member": 28},
+                    "trail_effect": {"bank": 1, "member": 0},
+                    "trail_interval": null, "shadow": null, "unsupported_reason": null,
+                    "velocity": [0., 0., 0.], "acceleration": [0., 0., 0.],
+                    "spawn_offset": [0., 0., 0.],
+                    "motion": {"velocity_jitter": [0., 0., 0.], "speed": null,
+                               "steering": null, "response": null},
+                    "contact": {"bypass_guard": true, "recoil_direction": "away_from_owner", "repeat_limit": 0,
+                        "shape": {"kind": "cylinder"}, "radius": 10., "height": 20.,
+                        "growth": [0., 0.], "offset": [0., 0., 0.],
+                        "survives_contact": true, "clashes": false}
+                }]
+            }),
+        )
+    })
+    .unwrap();
+    let mut snapshot = library.metadata_snapshot().unwrap();
+    snapshot
+        .read(
+            resonance_content::battle_effect::document::COMMON,
+            resonance_content::preparation::JSON_LIMIT,
+        )
+        .unwrap();
+    Files::from_snapshot(
+        snapshot,
+        || false,
+        resonance_content::diagnostics::Diagnostics::new(true),
+    )
+    .unwrap()
 }
+
 fn fixture_effect(files: &Files, members: Vec<u16>) -> Result<EffectResource> {
     Ok(EffectResource {
-        bank: battle::effect_program::load(files, "test-effects.json")?,
+        bank: battle::effect_program::load(
+            files,
+            resonance_content::battle_effect::document::COMMON,
+        )?,
         resource: ResourceId(37),
         members,
         models: Default::default(),
