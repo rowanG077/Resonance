@@ -1,5 +1,6 @@
 //! Prepare the first four formation members as independent battle actors.
 mod conditional_stats;
+use symphonia_constants::ItemCategory;
 #[cfg(test)]
 pub(super) mod projection_tests;
 use super::model::ModelSetup;
@@ -19,6 +20,20 @@ pub struct Setup {
     pub model: Option<ModelSetup>,
 }
 
+/// Native weapon bonuses count original character roles in the active formation.
+pub(crate) fn native_formation(
+    catalogue: &resonance_content::resources::Catalogue<resonance_content::characters::Entry>,
+    formation: &[resonance_content::characters::Key],
+) -> Result<Vec<u8>> {
+    let mut roles = Vec::new();
+    for key in formation.iter().take(4) {
+        if let Some(role) = catalogue.get(key)?.native_role {
+            roles.push(u8::from(role));
+        }
+    }
+    Ok(roles)
+}
+
 /// Construct one roster member's combat state independently of artwork.
 #[expect(
     clippy::too_many_arguments,
@@ -33,20 +48,15 @@ pub(super) fn prepare_actor(
     position: [f32; 3],
     heading: f32,
     devils_arms_unlocked: bool,
-    profile: &resonance_content::battle_profile::Profile,
+    profile: &resonance_content::battle_profile::ProfileBody,
     collider: resonance_content::battle_profile::StandingCollider,
+    native_formation: &[u8],
 ) -> Result<Actor> {
-    let character = *party
+    let owner = party
         .formation
         .get(slot)
         .context("missing battle character")?;
-    ensure!(
-        !party.formation[..slot].contains(&character),
-        "duplicate battle character {character}"
-    );
-    let character = Character::try_from(character)?;
-    let index = character.index();
-    let member = party.members.get(index).context("missing party member")?;
+    let member = party.member(owner).context("missing party member")?;
     let control = match party.settings.battle_controls[slot] {
         0 => Control::Manual,
         1 => Control::SemiAuto,
@@ -75,14 +85,14 @@ pub(super) fn prepare_actor(
     // Project the battle-entry technique balance without changing the suspended party.
     actor.equipment.contact.technique_balance = member.activated_technique_balance(menus)?;
     actor.equipment.stats = loadout.battle_stats(
-        &party.formation,
+        native_formation,
         devils_arms_unlocked,
-        party.battles.kills[index],
+        party.battles.kills.get(owner).copied().unwrap_or_default(),
     );
     super::profile::apply(recoil, profile, &mut actor)?;
     actor.control_slot = resonance_battle::ControllerPort::from_index(slot)?;
     // Guard recovery depends on position strategy and character identity, not formation slot.
-    actor.guard.recovery_bonus = recoil.guard_recovery_bonus(member.strategy[2], character)?;
+    actor.guard.recovery_bonus = recoil.guard_recovery_bonus(member.strategy[2], owner)?;
     actor.guard.reduction = actor
         .guard
         .reduction
@@ -91,44 +101,29 @@ pub(super) fn prepare_actor(
     Ok(actor)
 }
 
-fn validate_member(menus: &MenuData, member: &Member, character: Character) -> Result<()> {
+fn validate_member(menus: &MenuData, member: &Member) -> Result<()> {
+    member.validate_ex(Some(&menus.ex_skills))?;
     ensure!(
-        member.overlimit <= 100,
-        "saved Over Limit percentage exceeds 100"
+        member.overlimit <= 100 && member.level > 0,
+        "invalid party level or Over Limit"
     );
-    member
-        .title
-        .checked_sub(1)
-        .and_then(|index| menus.titles.get(character.index())?.get(usize::from(index)))
-        .context("missing party title")?;
-    let rules = menus
-        .ex_skills
-        .characters
-        .get(character.index())
-        .context("missing character EX rules")?;
-    for &id in member.ex_skills.iter().filter(|&&id| id != 0) {
-        ensure!(
-            menus.ex_skills.skills.contains_key(&id),
-            "missing EX skill {id}"
-        );
-    }
-    for &index in &member.compound_ex_skills {
-        ensure!(
-            usize::from(index) < rules.compounds.len(),
-            "invalid compound EX skill"
-        );
-    }
-    for &id in &member.equipment {
+    ensure!(
+        menus
+            .titles
+            .get(&member.title)
+            .is_some_and(|title| title.character == member.character),
+        "missing or foreign party title"
+    );
+    for key in member.equipment.iter().flatten() {
         let item = menus
             .items
-            .get(usize::from(id))
-            .with_context(|| format!("missing equipped item {id}"))?;
+            .get(key)
+            .with_context(|| format!("missing equipped item {key}"))?;
         ensure!(
             !item.properties.unsupported_modifier,
-            "equipment item {id} has an unavailable modifier"
+            "equipment item {key} has unavailable modifier"
         );
     }
-    ensure!(member.level != 0, "invalid party level");
     Ok(())
 }
 
@@ -156,38 +151,26 @@ pub struct Loadout {
     kills_damage: bool,
 }
 
-fn active_compounds(
-    menus: &MenuData,
-    member: &Member,
-    character: Character,
-) -> std::collections::BTreeSet<u8> {
-    menus.ex_skills.characters[character.index()]
-        .equipped_compounds(&member.ex_skills)
-        .map(|(_, recipe)| recipe.skill)
-        .collect()
-}
-
 /// Reward eligibility also queries inactive members, whose battle resources are not prepared.
 pub(super) fn happiness(member: &Member) -> bool {
-    member.ex_skills.contains(&ex::HAPPINESS)
+    member.has_ex_effect(ex::HAPPINESS)
 }
 
-pub fn loadout(menus: &MenuData, member: &Member, character: Character) -> Result<Loadout> {
-    validate_member(menus, member, character)?;
-    let active = active_compounds(menus, member, character);
-    ensure!(
-        active
-            .iter()
-            .all(|id| menus.ex_skills.skills.contains_key(id)),
-        "missing compound EX skill"
-    );
-    let compound = |id| active.contains(&id);
+pub fn loadout(
+    menus: &MenuData,
+    member: &Member,
+    character: impl Into<Option<Character>>,
+) -> Result<Loadout> {
+    let character = character.into();
+    validate_member(menus, member)?;
+    let compound = |effect| member.has_ex_effect(effect);
     let traits = member.equipment_traits(menus);
     let gear = super::conditions::GearEffects::equipped(menus, member);
-    let weapon_species = menus.items[usize::from(member.equipment[0])]
-        .properties
-        .species_bonus;
-    let stats = member.stats_for(menus, character.index());
+    let weapon = member.equipment[0]
+        .as_ref()
+        .and_then(|key| menus.items.get(key));
+    let weapon_species = weapon.and_then(|item| item.properties.species_bonus);
+    let stats = member.stats(menus);
     let mut affinities = [Affinity::Normal; 9];
     affinities[0] = affinity(traits.neutral_resistance);
     for (target, value) in affinities[1..].iter_mut().zip(traits.resistance) {
@@ -216,13 +199,13 @@ pub fn loadout(menus: &MenuData, member: &Member, character: Character) -> Resul
             },
             base_element: traits.attack_element,
             affinities,
-            dagger_reach: matches!(character, Character::Zelos | Character::Kratos)
-                && menus.items[usize::from(member.equipment[0])].category == 14,
+            dagger_reach: matches!(character, Some(Character::Zelos | Character::Kratos))
+                && weapon.is_some_and(|item| item.category == ItemCategory::Dagger),
             casting: resonance_battle::CastingTraits {
-                speed_cast: member.ex_skills.contains(&ex::SPEED_CAST),
-                angel_song: member.ex_skills.contains(&ex::ANGEL_SONG),
-                rhythm: member.ex_skills.contains(&ex::RHYTHM),
-                spell_save: member.ex_skills.contains(&ex::SPELL_SAVE),
+                speed_cast: member.has_ex_effect(ex::SPEED_CAST),
+                angel_song: member.has_ex_effect(ex::ANGEL_SONG),
+                rhythm: member.has_ex_effect(ex::RHYTHM),
+                spell_save: member.has_ex_effect(ex::SPELL_SAVE),
                 reprise: compound(ex::REPRISE),
                 nimble: compound(ex::NIMBLE),
                 reducer: compound(ex::REDUCER),
@@ -231,7 +214,7 @@ pub fn loadout(menus: &MenuData, member: &Member, character: Character) -> Resul
                 quick: compound(ex::QUICK_CAST),
             },
             reaction_ex: resonance_battle::ContactEx {
-                follow_up: member.ex_skills.contains(&ex::FOLLOW_UP),
+                follow_up: member.has_ex_effect(ex::FOLLOW_UP),
                 combo_hp: compound(ex::COMBO_HP),
                 combo_tp: compound(ex::COMBO_TP),
                 down_tp: compound(ex::DOWN_TP),
@@ -242,8 +225,8 @@ pub fn loadout(menus: &MenuData, member: &Member, character: Character) -> Resul
             },
             damage: resonance_battle::DamageTraits {
                 weapon_species,
-                alone: member.ex_skills.contains(&ex::ALONE),
-                rear_guard: member.ex_skills.contains(&ex::REAR_GUARD),
+                alone: member.has_ex_effect(ex::ALONE),
+                rear_guard: member.has_ex_effect(ex::REAR_GUARD),
                 charge_guard_break: compound(ex::CHARGE_GUARD_BREAK),
                 guard_damage_boost: compound(ex::GUARD_DAMAGE_BOOST),
                 special_guard_reduction: compound(ex::SPECIAL_GUARD_REDUCTION),
@@ -269,22 +252,22 @@ pub fn loadout(menus: &MenuData, member: &Member, character: Character) -> Resul
                 physical_damage_boost: gear.physical_damage_boost,
                 physical_damage_reduction: gear.physical_damage_reduction,
                 magic_damage_boost: gear.magic_damage_boost,
-                damage_reduction: member.ex_skills.contains(&ex::DAMAGE_REDUCTION),
-                ailment_resistance: member.ex_skills.contains(&ex::AILMENT_RESISTANCE),
+                damage_reduction: member.has_ex_effect(ex::DAMAGE_REDUCTION),
+                ailment_resistance: member.has_ex_effect(ex::AILMENT_RESISTANCE),
                 physical_counter: compound(ex::PHYSICAL_COUNTER),
                 elemental_physical_boost: compound(ex::ELEMENTAL_PHYSICAL_BOOST),
                 variable_attack: compound(ex::VARIABLE_ATTACK),
                 suppress_small_hits: compound(ex::SUPPRESS_SMALL_HITS),
-                nullify_damage: member.ex_skills.contains(&ex::NULLIFY_DAMAGE)
+                nullify_damage: member.has_ex_effect(ex::NULLIFY_DAMAGE)
                     || compound(ex::NULLIFY_DAMAGE_COMPOUND),
             },
             combo_traits: resonance_battle::ComboTraits {
-                sky_combo: member.ex_skills.contains(&ex::SKY_COMBO),
-                aerial_arte: member.ex_skills.contains(&ex::AERIAL_ARTE)
+                sky_combo: member.has_ex_effect(ex::SKY_COMBO),
+                aerial_arte: member.has_ex_effect(ex::AERIAL_ARTE)
                     || compound(ex::AERIAL_ARTE_COMPOUND),
-                ability_plus: member.ex_skills.contains(&ex::ABILITY_PLUS),
-                super_chain: member.ex_skills.contains(&ex::SUPER_CHAIN),
-                flash: member.ex_skills.contains(&ex::FLASH),
+                ability_plus: member.has_ex_effect(ex::ABILITY_PLUS),
+                super_chain: member.has_ex_effect(ex::SUPER_CHAIN),
+                flash: member.has_ex_effect(ex::FLASH),
                 counter_combo: compound(ex::COUNTER_COMBO),
                 jump_combo: compound(ex::JUMP_COMBO),
                 landing: compound(ex::LANDING),
@@ -292,20 +275,18 @@ pub fn loadout(menus: &MenuData, member: &Member, character: Character) -> Resul
                 combo_force: compound(ex::COMBO_FORCE),
             },
             recovery: resonance_battle::RecoveryTraits {
-                boost: member.ex_skills.contains(&ex::BOOST),
+                boost: member.has_ex_effect(ex::BOOST),
                 lucky: compound(ex::LUCKY_RECOVERY),
                 life_drain: compound(ex::LIFE_DRAIN),
                 spirit_drain: compound(ex::SPIRIT_DRAIN),
                 lethal: resonance_battle::LethalRescueTraits {
-                    resurrect: member.ex_skills.contains(&ex::RESURRECT),
+                    resurrect: member.has_ex_effect(ex::RESURRECT),
                     angel_tear: compound(ex::ANGEL_TEAR),
                     equipment: [5, 3, 4].map(|slot| {
                         use resonance_battle::RescueEquipment;
                         use resonance_content::menu_data::EquipmentRescue;
-                        if member.equipment[slot] == 0 {
-                            return None;
-                        }
-                        menus.items[usize::from(member.equipment[slot])]
+                        let key = member.equipment[slot].as_ref()?;
+                        menus.items[key]
                             .properties
                             .rescue
                             .map(|rescue| match rescue {
@@ -317,7 +298,7 @@ pub fn loadout(menus: &MenuData, member: &Member, character: Character) -> Resul
                     }),
                 },
                 common: resonance_battle::CommonRecoveryTraits {
-                    low_hp: member.ex_skills.contains(&ex::LOW_HP_RECOVERY),
+                    low_hp: member.has_ex_effect(ex::LOW_HP_RECOVERY),
                     last_hit: compound(ex::LAST_HIT_RECOVERY),
                     self_cure: compound(ex::SELF_CURE),
                     idle_hp_tp: compound(ex::IDLE_HP_TP),
@@ -327,10 +308,10 @@ pub fn loadout(menus: &MenuData, member: &Member, character: Character) -> Resul
             },
             contact: resonance_battle::ContactTraits {
                 technique_balance: member.technique_balance,
-                endure: member.ex_skills.contains(&ex::ENDURE),
+                endure: member.has_ex_effect(ex::ENDURE),
                 hard_hit: compound(ex::HARD_HIT),
                 air_brake: compound(ex::AIR_BRAKE),
-                prolong: member.ex_skills.contains(&ex::PROLONG),
+                prolong: member.has_ex_effect(ex::PROLONG),
             },
             control_ex: resonance_battle::ControlExTraits {
                 counter: compound(ex::COUNTER),
@@ -339,7 +320,7 @@ pub fn loadout(menus: &MenuData, member: &Member, character: Character) -> Resul
                 aerial_guard: compound(ex::AERIAL_GUARD),
                 timed_guard: compound(ex::TIMED_GUARD),
                 double_jump: compound(ex::DOUBLE_JUMP),
-                charge: member.ex_skills.contains(&ex::CHARGE),
+                charge: member.has_ex_effect(ex::CHARGE),
                 lucky_charge: compound(ex::LUCKY_CHARGE),
                 taunt_hp: compound(ex::TAUNT_HP),
                 taunt_vitals: compound(ex::TAUNT_VITALS),
@@ -352,22 +333,35 @@ pub fn loadout(menus: &MenuData, member: &Member, character: Character) -> Resul
             backstep_guard: compound(ex::BACKSTEP_GUARD),
             normal_guard: compound(ex::NORMAL_GUARD),
             tp_cost_reduction: compound(ex::TP_COST_REDUCTION),
-            taunt_enabled: member.ex_skills.contains(&ex::TAUNT),
+            taunt_enabled: member.has_ex_effect(ex::TAUNT),
             speed_multiplier: 1.0
-                + (gear.movement_bonus + i32::from(member.ex_skills.contains(&ex::DASH))) as f32
-                    * 0.1,
-            normal_combo_limit: normal_combo_limit(member.ex_skills, character),
-            stun_ex_bonus: member.ex_skills.contains(&ex::STUN_BONUS),
+                + (gear.movement_bonus + i32::from(member.has_ex_effect(ex::DASH))) as f32 * 0.1,
+            normal_combo_limit: normal_combo_limit(member, character),
+            stun_ex_bonus: member.has_ex_effect(ex::STUN_BONUS),
+            free_arte_chance: member
+                .equipment
+                .iter()
+                .flatten()
+                .map(|key| menus.items[key].properties.free_arte_chance)
+                .max()
+                .unwrap_or_default(),
+            combo_damage: member
+                .equipment
+                .iter()
+                .flatten()
+                .map(|key| menus.items[key].properties.combo_damage)
+                .filter(|curve| curve.limit > 0)
+                .collect(),
         },
-        guard_reduction_bonus: if member.ex_skills.contains(&ex::GUARD_REDUCTION) {
+        guard_reduction_bonus: if member.has_ex_effect(ex::GUARD_REDUCTION) {
             5
         } else {
             0
         },
 
-        spell_charge: member.ex_skills.contains(&ex::SPELL_CHARGE),
+        spell_charge: member.has_ex_effect(ex::SPELL_CHARGE),
         aerial_spells: compound(ex::AERIAL_SPELL),
-        quick_item: member.ex_skills.contains(&ex::QUICK_ITEM),
+        quick_item: member.has_ex_effect(ex::QUICK_ITEM),
         extended_overlimit: compound(ex::EXTENDED_OVERLIMIT),
         happiness: happiness(member),
         spirit_healer: compound(ex::SPIRIT_HEALER),
@@ -379,10 +373,8 @@ pub fn loadout(menus: &MenuData, member: &Member, character: Character) -> Resul
         gald_finder: compound(ex::GALD_FINDER),
         battle_cry: compound(ex::BATTLE_CRY),
         chivalry: compound(ex::CHIVALRY),
-        guilt: member.ex_skills.contains(&ex::GUILT),
-        kills_damage: menus.items[usize::from(member.equipment[0])]
-            .properties
-            .kills_damage,
+        guilt: member.has_ex_effect(ex::GUILT),
+        kills_damage: weapon.is_some_and(|item| item.properties.kills_damage),
         gear,
     })
 }
@@ -482,22 +474,24 @@ fn affinity(value: i16) -> Affinity {
 }
 
 /// Normal combo capacity starts with the character baseline, then applies equipped skills.
-pub(super) fn normal_combo_limit(skills: [u8; 4], character: Character) -> u8 {
-    let base = if skills.contains(&ex::SIX_HIT_COMBO) {
+pub(super) fn normal_combo_limit(member: &Member, character: Option<Character>) -> u8 {
+    let base = if member.has_ex_effect(ex::SIX_HIT_COMBO) {
         6
     } else if matches!(
         character,
-        Character::Colette
-            | Character::Genis
-            | Character::Raine
-            | Character::Presea
-            | Character::Regal
+        Some(
+            Character::Colette
+                | Character::Genis
+                | Character::Raine
+                | Character::Presea
+                | Character::Regal
+        )
     ) {
         2
     } else {
         3
     };
-    base + u8::from(skills.contains(&ex::ADDITIONAL_COMBO))
+    base + u8::from(member.has_ex_effect(ex::ADDITIONAL_COMBO))
 }
 
 #[cfg(test)]
@@ -507,6 +501,7 @@ mod tests {
     #[test]
     #[ignore = "requires current cooked encounter and equipment assets; CPU only"]
     fn prepared_profile_conditions_survive_live_equipment_changes() -> Result<()> {
+        use crate::battle::encounter::fixtures::native_formation;
         use resonance_battle::conditions::{
             Condition::{
                 AilmentResistance, AttackUp, CastingSpeed, Curse, Paralysis, PoisonMild,
@@ -524,32 +519,20 @@ mod tests {
                 std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../local/cooked")
             });
 
-        let files = resonance_content::preparation::capture(
-            &resonance_content::library::Library::open(&root, &[])?,
-            &[],
-            || false,
-            resonance_content::diagnostics::Diagnostics::new(true),
-        )?;
-        let mut menus: MenuData = resonance_content::menu_data::MenuData::load(&files)?;
-        let mut data: SessionData = resonance_content::session::SessionData::load(&files)?;
-        data.rules = Some(Arc::new(menus.clone()));
-        let mut party = Party::new(&data, Default::default())?;
-        party.formation = vec![1];
-        party.members[0].equipment = [135, 0, 0, 0, 0, 367];
-        party.members[0].ailments.poison = resonance_events::party::Poison::Mild;
-        party.members[0].ex_skills = [0; 4];
-        menus.items[367].properties = resonance_content::menu_data::EquipmentProperties {
-            ailment_resistance: true,
-            immunities: [resonance_content::menu_data::EquipmentAilment::Paralysis].into(),
-            hp_regeneration: 1,
-            ..Default::default()
-        };
-        let mut profiles: resonance_content::battle_rules::Party =
-            files.json(resonance_content::battle_rules::PARTY)?;
-        let mappings: resonance_content::library::Mappings =
-            files.json(resonance_content::battle_model::document::PARTY)?;
-        let name = mappings.target(1)?;
-        let lloyd = profiles.characters.get_mut(name).unwrap();
+        let base = resonance_content::library::Library::open(&root, &[])?;
+        let owner = base.native_key::<resonance_content::characters::Entry>(1)?;
+        let weapon = base.native_key::<resonance_content::items::Entry>(135)?;
+        let accessory = base.native_key::<resonance_content::items::Entry>(367)?;
+        let profile_key = base
+            .catalogue::<resonance_content::characters::Entry>()?
+            .get(&owner)?
+            .battle
+            .clone()
+            .context("Lloyd battle profile missing")?;
+        let mut lloyd = base
+            .catalogue::<resonance_content::battle_rules::Character>()?
+            .get(&profile_key)?
+            .clone();
         lloyd.body_collider = battle_profile::StandingCollider {
             radius: 42.,
             height: 180.,
@@ -557,20 +540,25 @@ mod tests {
         lloyd.profile.initial_conditions = AttackUp.into();
         lloyd.profile.intrinsic_conditions = ConditionSet::of(&[CastingSpeed, AilmentResistance]);
         lloyd.profile.immunities = ConditionSet::of(&[Paralysis, Curse]);
+        let mut item = base
+            .catalogue::<resonance_content::items::Entry>()?
+            .get(&accessory)?
+            .clone();
+        item.properties = resonance_content::menu_data::EquipmentProperties {
+            ailment_resistance: true,
+            immunities: [resonance_content::menu_data::EquipmentAilment::Paralysis].into(),
+            hp_regeneration: 1,
+            ..Default::default()
+        };
         let modification = tempfile::tempdir()?;
-        // A mod replaces only the two owners it edits.
-        let owner = modification
-            .path()
-            .join(format!("battle/party/rules/characters/{name}"));
-        std::fs::create_dir_all(&owner)?;
-        std::fs::write(
-            owner.join("body_collider.json"),
-            serde_json::to_vec(&lloyd.body_collider)?,
-        )?;
-        std::fs::write(
-            owner.join("profile.json"),
-            serde_json::to_vec(&lloyd.profile)?,
-        )?;
+        for (path, value) in [
+            (profile_key.entry_path(), serde_json::to_vec(&lloyd)?),
+            (accessory.entry_path(), serde_json::to_vec(&item)?),
+        ] {
+            let path = modification.path().join(path);
+            std::fs::create_dir_all(path.parent().unwrap())?;
+            std::fs::write(path, value)?;
+        }
         let library = resonance_content::library::Library::open(
             &root,
             &[resonance_content::library::Mod {
@@ -578,25 +566,39 @@ mod tests {
                 root: modification.path().into(),
             }],
         )?;
+        let files = resonance_content::preparation::capture(
+            &library,
+            &[],
+            || false,
+            resonance_content::diagnostics::Diagnostics::new(true),
+        )?;
+        let menus = MenuData::load(&files)?;
+        let mut data = SessionData::load(&files)?;
+        data.rules = Some(Arc::new(menus.clone()));
+        let mut party = Party::new(&data, Default::default())?;
+        party.formation = vec![owner.clone()];
+        let index = party.member_index(&owner).map_err(anyhow::Error::msg)?;
+        party.members[index].equipment = [Some(weapon), None, None, None, None, Some(accessory)];
+        party.members[index].ailments.poison = resonance_events::party::Poison::Mild;
+        party.members[index].ex_skills = std::array::from_fn(|_| None);
         let inputs = crate::battle::encounter::Assets::capture(
             &mut library.snapshot(),
             &menus,
             &data,
             &party,
-            resonance_events::battle::Setup {
-                route: [0; 5],
-                encounter: resonance_events::battle::Encounter::Formation(1),
-                arena: 13,
-                music: None,
-                defeat: resonance_events::battle::DefeatPolicy::ResumeEvent,
-            },
-            (&files).diagnostics().clone(),
-            &(|| false),
+            native_formation(
+                &library,
+                1,
+                13,
+                resonance_events::battle::DefeatPolicy::ResumeEvent,
+            )?,
+            files.diagnostics().clone(),
+            &|| false,
         )?;
         let member = inputs.prepare_party_member(
             &menus,
             0,
-            loadout(&menus, &party.members[0], Character::Lloyd)?,
+            loadout(&menus, &party.members[index], Character::Lloyd)?,
             Setup {
                 position: [0.; 3],
                 heading: 0.,
@@ -642,9 +644,9 @@ mod tests {
                 .remaining(AttackUp)
                 .is_some_and(|remaining| remaining < initial_duration)
         );
-        party.members[0].equipment[5] = 0;
-        let (attributes, conditions) = loadout(&menus, &party.members[0], Character::Lloyd)?
-            .equipment_attributes(&party.members[0], &before, false)?;
+        party.members[index].equipment[5] = None;
+        let (attributes, conditions) = loadout(&menus, &party.members[index], Character::Lloyd)?
+            .equipment_attributes(&party.members[index], &before, false)?;
         battle.replace_equipment_batch(vec![EquipmentReplacement {
             actor: ActorId::from_index(0)?,
             attributes,

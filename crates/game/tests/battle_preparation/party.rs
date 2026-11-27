@@ -1,28 +1,15 @@
 use super::*;
-use battle::{
-    model::ModelSetup,
-    party::{Character, Setup},
-};
+use battle::{model::ModelSetup, party::Setup};
 use resonance_battle::{Affinity, Control, Element, Playback, PreparedBattle};
 use resonance_content::{menu_data::MenuData, session::SessionData};
 use resonance_events::party::Party;
 
 fn snapshot() -> Result<(Files, MenuData, Party)> {
-    let root = common::asset_root();
-
-    let files = resonance_content::preparation::capture(
-        &resonance_content::library::Library::open(&root, &[])?,
-        &[],
-        || false,
-        resonance_content::diagnostics::Diagnostics::new(true),
-    )?;
-    let menus: MenuData = resonance_content::menu_data::MenuData::load(&files)?;
+    let (files, session, menus) = super::installed_session()?;
     menus.validate()?;
-    let mut session: SessionData = resonance_content::session::SessionData::load(&files)?;
-    session.rules = Some(Arc::new(menus.clone()));
-    let mut party = Party::new(&session, Default::default()).map_err(anyhow::Error::msg)?;
-    party.formation = vec![1, 2, 3, 4, 9];
-    Ok((files, menus, party))
+    let mut party = Party::new(&session, Default::default())?;
+    party.formation = native_members(&files, &[1, 2, 3, 4, 9])?;
+    Ok((files, (*menus).clone(), party))
 }
 
 fn setups(count: usize) -> Vec<Setup> {
@@ -47,36 +34,44 @@ fn setups(count: usize) -> Vec<Setup> {
 #[test]
 #[ignore = "requires current cooked party/item publications; no devices"]
 fn cold_activation_applies_signed_technique_drift_once_to_active_candidates() -> Result<()> {
-    let (_, mut menus, mut field) = snapshot()?;
-    assert_eq!(menus.items[445].properties.technique_drift, -1);
-    assert_eq!(menus.items[446].properties.technique_drift, 1);
-    assert_eq!(menus.items[476].properties.technique_drift, 2);
+    let (files, mut menus, mut field) = snapshot()?;
+    let library = files.library().context("missing fixture library")?;
+    let item = |id| native_key::<resonance_content::items::Entry>(&files, id);
+    let skill = |id| native_key::<resonance_content::ex_skills::Skill>(&files, id);
+    assert_eq!(menus.items[&item(445)?].properties.technique_drift, -1);
+    assert_eq!(menus.items[&item(446)?].properties.technique_drift, 1);
+    assert_eq!(menus.items[&item(476)?].properties.technique_drift, 2);
     for member in &mut field.members {
-        member.equipment = [0; 6];
-        member.ex_skills = [0; 4];
+        member.equipment = Default::default();
+        member.ex_skills = Default::default();
         member.technique_balance = 0;
     }
-    field.members[0].equipment[4..].copy_from_slice(&[445, 476]);
-    field.members[0].ex_skills = [1, 2, 3, 5]; // +1,+1,-1,-1.
-    field.members[0].compound_ex_skills.insert(0); // EX Attack contributes zero.
-    field.members[1].equipment[4] = 446;
-    field.members[1].ex_skills[0] = 2;
+    field.members[0].equipment[4..].clone_from_slice(&[Some(item(445)?), Some(item(476)?)]);
+    field.members[0].ex_skills = native_slots(&files, [1, 2, 3, 5])?; // +1,+1,-1,-1.
+    field.members[0].compound_ex_skills.insert(owned_key(
+        &files,
+        "bindings/compound-ex-skills.jsonc",
+        &native_key(&files, 1)?,
+        0,
+    )?); // EX Attack contributes zero.
+    field.members[1].equipment[4] = Some(item(446)?);
+    field.members[1].ex_skills[0] = Some(skill(2)?);
     field.members[1].technique_balance = 99;
-    field.members[2].ex_skills[0] = 23;
+    field.members[2].ex_skills[0] = Some(skill(23)?);
     field.members[2].technique_balance = -99;
     field.members[3].technique_balance = 17;
     field.cooking.full = true;
     let mut candidate = field.clone();
-    let active = [1, 2, 3]
+    let active = [1_u8, 2, 3]
         .map(|id| {
             Ok((
-                id,
+                native_key::<resonance_content::characters::Entry>(&files, u32::from(id))?,
                 field.members[usize::from(id - 1)].activated_technique_balance(&menus)?,
             ))
         })
         .into_iter()
         .collect::<Result<Vec<_>>>()?;
-    candidate.begin_battle(&active)?;
+    candidate.begin_battle(&active, library)?;
     assert_eq!(
         candidate.members[..4]
             .iter()
@@ -85,38 +80,68 @@ fn cold_activation_applies_signed_technique_drift_once_to_active_candidates() ->
         [2, 100, -100, 17]
     );
     assert_eq!(candidate.battles.total, 1);
-    assert_eq!(candidate.battles.participation, [1, 1, 1, 0, 0, 0, 0, 0, 0]);
+    assert_eq!(
+        candidate.battles.participation,
+        native_members(&files, &[1, 2, 3])?
+            .into_iter()
+            .map(|key| (key, 1))
+            .collect()
+    );
     assert!(!candidate.cooking.full);
 
-    field.members[0].equipment[3..5].copy_from_slice(&[445, 446]);
-    field.members[0].equipment[5] = 0;
-    field.members[0].ex_skills = [0; 4];
+    field.members[0].equipment[3..5].clone_from_slice(&[Some(item(445)?), Some(item(446)?)]);
+    field.members[0].equipment[5] = None;
+    field.members[0].ex_skills = Default::default();
     for (drift, initial, one_item, expected) in [(64, -100, 28, 100), (-64, 100, -28, -100)] {
-        menus.items[445].properties.technique_drift = drift;
-        menus.items[446].properties.technique_drift = drift;
+        menus
+            .items
+            .get_mut(&item(445)?)
+            .unwrap()
+            .properties
+            .technique_drift = drift;
+        menus
+            .items
+            .get_mut(&item(446)?)
+            .unwrap()
+            .properties
+            .technique_drift = drift;
         menus.validate()?;
         field.members[0].technique_balance = initial;
-        field.members[0].equipment[4] = 0;
+        field.members[0].equipment[4] = None;
         let single = field.members[0].activated_technique_balance(&menus)?;
         assert_eq!(single, one_item);
-        field.members[0].equipment[4] = 446;
+        field.members[0].equipment[4] = Some(item(446)?);
         let doubled = field.members[0].activated_technique_balance(&menus)?;
         assert_eq!(doubled, expected);
         assert_eq!((doubled - single).signum(), drift.signum());
         candidate = field.clone();
-        candidate.begin_battle(&[(1, doubled)])?;
+        candidate.begin_battle(&[(native_key(&files, 1)?, doubled)], library)?;
         assert_eq!(candidate.members[0].technique_balance, expected);
     }
 
-    field.members[2].equipment[0] = u16::MAX;
+    field.members[2].equipment[0] = Some(resonance_content::items::Key::new("items/missing")?);
     let before = serde_json::to_value(&field)?;
     assert!(
         field.members[2]
             .activated_technique_balance(&menus)
             .is_err()
     );
-    assert!(field.begin_battle(&[(1, 0), (2, 101)]).is_err());
-    assert!(field.begin_battle(&[(1, 0), (1, 0)]).is_err());
+    assert!(
+        field
+            .begin_battle(
+                &[(native_key(&files, 1)?, 0), (native_key(&files, 2)?, 101)],
+                library
+            )
+            .is_err()
+    );
+    assert!(
+        field
+            .begin_battle(
+                &[(native_key(&files, 1)?, 0), (native_key(&files, 1)?, 0)],
+                library
+            )
+            .is_err()
+    );
     assert_eq!(serde_json::to_value(&field)?, before);
     Ok(())
 }
@@ -126,7 +151,7 @@ fn cold_activation_applies_signed_technique_drift_once_to_active_candidates() ->
 fn cold_party_projects_starting_stats_models_and_controller_slots() -> Result<()> {
     let (files, menus, mut session) = snapshot()?;
     // The field leader does not select a battle actor or controller slot.
-    session.field_leader = 9;
+    session.field_leader = Some(native_key(&files, 9)?);
     session.settings.battle_controls = [0, 1, 2, 0];
     session.members[0].hp = 123;
     session.members[0].tp = 9;
@@ -135,13 +160,11 @@ fn cold_party_projects_starting_stats_models_and_controller_slots() -> Result<()
     assert_eq!(prepared[0].actor.overlimit.charge(), 370);
     assert!(!prepared[0].actor.overlimit.is_active());
     assert_eq!(
-        prepared.iter().map(|p| p.character).collect::<Vec<_>>(),
-        [
-            Character::Lloyd,
-            Character::Colette,
-            Character::Genis,
-            Character::Raine,
-        ]
+        prepared
+            .iter()
+            .map(|p| p.character.clone())
+            .collect::<Vec<_>>(),
+        native_members(&files, &[1, 2, 3, 4])?
     );
     let expected = [
         (200, 26, [114, 104, 26, 40, 76, 64], 2),
@@ -202,7 +225,7 @@ fn cold_party_projects_starting_stats_models_and_controller_slots() -> Result<()
         1,
     )?
     .finish()?;
-    session.formation = vec![3, 1, 2];
+    session.formation = native_members(&files, &[3, 1, 2])?;
     for (preference, expected) in [(0, [10, 0, 5]), (3, [25, 0, 5])] {
         session.members[2].strategy[2] = preference;
         let reordered = prepare_party_fixture(&files, &menus, &session, setups(3))?;
@@ -215,7 +238,7 @@ fn cold_party_projects_starting_stats_models_and_controller_slots() -> Result<()
             "character defaults follow identity; explicit position strategy takes precedence"
         );
     }
-    session.formation = vec![9, 3, 1];
+    session.formation = native_members(&files, &[9, 3, 1])?;
     // Kratos's starting Long Sword selects the human species bonus.
     let reordered = prepare_party_fixture(&files, &menus, &session, setups(3))?;
     assert_eq!(
@@ -227,19 +250,21 @@ fn cold_party_projects_starting_stats_models_and_controller_slots() -> Result<()
     // The same saved knockout state governs field actions and battle admission.
     let mut data: SessionData = resonance_content::session::SessionData::load(&files)?;
     data.rules = Some(Arc::new(menus.clone()));
-    session.formation = vec![1, 4];
-    session.field_leader = 1;
+    session.formation = native_members(&files, &[1, 4])?;
+    session.field_leader = Some(native_key(&files, 1)?);
     session.members[0].hp = 1;
     session.members[3].hp = 0;
-    session.members[3].techniques.insert(98); // First Aid.
-    session.items.insert(1, 1); // Apple Gel.
-    session.items.insert(11, 1); // Life Bottle.
+    session.members[3]
+        .techniques
+        .insert(native_key(&files, 98)?); // First Aid.
+    session.items.insert(native_key(&files, 1)?, 1); // Apple Gel.
+    session.items.insert(native_key(&files, 11)?, 1); // Life Bottle.
     session.validate(&data).map_err(anyhow::Error::msg)?;
     assert!(!session.members[3].can_lead_field());
     let tp = session.members[3].tp;
     assert_eq!(
         session
-            .cast_technique(&menus, 3, 0, 98, false)
+            .cast_technique(&menus, 3, 0, &native_key(&files, 98)?, false)
             .map_err(anyhow::Error::msg)?,
         None
     );
@@ -247,17 +272,17 @@ fn cold_party_projects_starting_stats_models_and_controller_slots() -> Result<()
     assert_eq!(session.members[3].tp, tp);
     assert_eq!(
         session
-            .use_item(&data, &menus, 1, 3)
+            .use_item(&data, &menus, &native_key(&files, 1)?, 3)
             .map_err(anyhow::Error::msg)?,
         None
     );
-    assert_eq!(session.items[&1], 1);
+    assert_eq!(session.items[&native_key(&files, 1)?], 1);
 
     for revived in [false, true] {
         if revived {
             assert!(
                 session
-                    .use_item(&data, &menus, 11, 3)
+                    .use_item(&data, &menus, &native_key(&files, 11)?, 3)
                     .map_err(anyhow::Error::msg)?
                     .is_some()
             );
@@ -265,7 +290,7 @@ fn cold_party_projects_starting_stats_models_and_controller_slots() -> Result<()
             assert!(session.members[3].can_lead_field());
             assert!(
                 session
-                    .cast_technique(&menus, 3, 0, 98, false)
+                    .cast_technique(&menus, 3, 0, &native_key(&files, 98)?, false)
                     .map_err(anyhow::Error::msg)?
                     .is_some()
             );
@@ -302,9 +327,10 @@ fn ex71_uses_equipped_lloyd_recipe_and_live_admission_not_learned_history_or_res
 {
     use resonance_battle::ActorAvailability;
     let (files, menus, mut session) = snapshot()?;
-    session.formation = vec![1];
-    session.members[0].equipment = [135, 0, 0, 0, 0, 0];
-    session.members[0].ex_skills = [6, 3, 0, 0];
+    session.formation = native_members(&files, &[1])?;
+    session.members[0].equipment = native_slots(&files, [135, 0, 0, 0, 0, 0])?;
+    session.members[0].ex_skills = native_slots(&files, [6, 3, 0, 0])?;
+    session.members[0].ex_gems = [2, 1, 0, 0];
     session.members[0].compound_ex_skills.clear();
     session.members[0].recent_compound_ex_skills.clear();
     for (hp, petrified, availability) in [
@@ -342,7 +368,7 @@ fn ex71_uses_equipped_lloyd_recipe_and_live_admission_not_learned_history_or_res
         ([6, 3, 2, 0], [2, 1, 1, 0], true, false),
         ([6, 3, 5, 0], [2, 1, 2, 0], false, true),
     ] {
-        session.members[0].ex_skills = skills;
+        session.members[0].ex_skills = native_slots(&files, skills)?;
         session.members[0].ex_gems = gems;
         let prepared = prepare_party_fixture(&files, &menus, &session, setups(1))?;
         assert!(
@@ -355,7 +381,7 @@ fn ex71_uses_equipped_lloyd_recipe_and_live_admission_not_learned_history_or_res
         ([6, 3, 1, 2], [2, 1, 1, 1], 54),
         ([6, 3, 5, 7], [2, 1, 2, 2], 55),
     ] {
-        session.members[0].ex_skills = skills;
+        session.members[0].ex_skills = native_slots(&files, skills)?;
         session.members[0].ex_gems = gems;
         let rows = prepare_party_fixture(&files, &menus, &session, setups(1))?;
         assert_eq!(
@@ -367,24 +393,29 @@ fn ex71_uses_equipped_lloyd_recipe_and_live_admission_not_learned_history_or_res
             compound == 55
         );
     }
-    let index = menus.ex_skills.characters[0]
+    let compound = menus.ex_skills.characters[&session.members[0].character]
         .compounds
-        .iter()
-        .position(|recipe| recipe.skill == 71)
-        .unwrap();
-    session.members[0].compound_ex_skills.insert(index as u8);
-    session.members[0].ex_skills = [0; 4];
+        .keys()
+        .find(|key| {
+            menus.ex_skills.skills[*key]
+                .effects
+                .contains(&resonance_content::menu_data::ex_effect::QUICK_ESCAPE)
+        })
+        .context("missing Quick Escape recipe")?
+        .clone();
+    session.members[0].compound_ex_skills.insert(compound);
+    session.members[0].ex_skills = Default::default();
     assert!(
         !prepare_party_fixture(&files, &menus, &session, setups(1))?[0]
             .actor
             .equipment
             .quick_escape
     );
-    session.members[0].ex_skills = [6, 3, 0, 0];
-    session.formation = vec![2];
-    session.members[1].ex_skills = [0; 4];
+    session.members[0].ex_skills = native_slots(&files, [6, 3, 0, 0])?;
+    session.formation = native_members(&files, &[2])?;
+    session.members[1].ex_skills = Default::default();
     let prepared = prepare_party_fixture(&files, &menus, &session, setups(1))?;
-    assert_eq!(prepared[0].character, Character::Colette);
+    assert_eq!(prepared[0].character, native_key(&files, 2)?);
     assert!(!prepared[0].actor.equipment.quick_escape);
     Ok(())
 }
@@ -393,26 +424,59 @@ fn ex71_uses_equipped_lloyd_recipe_and_live_admission_not_learned_history_or_res
 #[ignore = "requires current cooked party/item publications; no devices"]
 fn cold_party_equipment_affinities_ex_stats_and_incapacitation_are_prepared() -> Result<()> {
     let (files, mut menus, mut session) = snapshot()?;
-    session.formation = vec![1, 3];
-    session.members[0].equipment[3] = 398;
-    session.members[0].equipment[4] = 399;
-    session.members[0].ex_skills = [1, 7, 12, 0];
+    session.formation = native_members(&files, &[1, 3])?;
+    session.members[0].equipment[3] = Some(native_key(&files, 398)?);
+    session.members[0].equipment[4] = Some(native_key(&files, 399)?);
+    session.members[0].ex_skills = native_slots(&files, [1, 7, 12, 0])?;
+    session.members[0].ex_gems = [1, 2, 3, 0];
     // Drop private bindings as loading an ordinary save does; explicit roster
     // identity must still select the loaded EX rules without persistent mutation.
     session = serde_json::from_value(serde_json::to_value(&session)?)?;
     session.members[2].ailments.petrified = true;
 
-    menus.items[135].properties.attack_element = Some(Element::Fire);
-    menus.items[398].properties = Default::default();
-    menus.items[399].properties = Default::default();
-    menus.items[398].properties.attack_element = Some(Element::Water);
-    menus.items[399].properties.attack_element = Some(Element::Wind);
-    menus.items[398].properties.neutral_resistance = 5;
-    menus.items[399].properties.resistance =
-        [(Element::Water, -2), (Element::Wind, 2), (Element::Fire, 7)].into();
+    menus
+        .items
+        .get_mut(&native_key(&files, 135)?)
+        .unwrap()
+        .properties
+        .attack_element = Some(Element::Fire);
+    menus
+        .items
+        .get_mut(&native_key(&files, 398)?)
+        .unwrap()
+        .properties = Default::default();
+    menus
+        .items
+        .get_mut(&native_key(&files, 399)?)
+        .unwrap()
+        .properties = Default::default();
+    menus
+        .items
+        .get_mut(&native_key(&files, 398)?)
+        .unwrap()
+        .properties
+        .attack_element = Some(Element::Water);
+    menus
+        .items
+        .get_mut(&native_key(&files, 399)?)
+        .unwrap()
+        .properties
+        .attack_element = Some(Element::Wind);
+    menus
+        .items
+        .get_mut(&native_key(&files, 398)?)
+        .unwrap()
+        .properties
+        .neutral_resistance = 5;
+    menus
+        .items
+        .get_mut(&native_key(&files, 399)?)
+        .unwrap()
+        .properties
+        .resistance = [(Element::Water, -2), (Element::Wind, 2), (Element::Fire, 7)].into();
     let prepared = prepare_party_fixture(&files, &menus, &session, setups(2))?;
     let actor = &prepared[0].actor;
-    let expected = session.members[0].stats_for(&menus, 0);
+    let expected = session.members[0].stats(&menus);
     assert_eq!(actor.equipment.max_hp, i32::from(expected.hp));
     assert_eq!(actor.equipment.stats.slash, i32::from(expected.slash));
     assert_eq!(actor.equipment.stats.defense, i32::from(expected.defense));
@@ -429,7 +493,12 @@ fn cold_party_equipment_affinities_ex_stats_and_incapacitation_are_prepared() ->
     );
     assert!(prepared[1].actor.is_petrified());
     for item in [398, 399] {
-        menus.items[item].properties.neutral_resistance = 64;
+        menus
+            .items
+            .get_mut(&native_key(&files, item)?)
+            .unwrap()
+            .properties
+            .neutral_resistance = 64;
     }
     let stacked = prepare_party_fixture(&files, &menus, &session, setups(2))?;
     assert_eq!(stacked[0].actor.equipment.affinities[0], Affinity::Absorb);
@@ -460,17 +529,26 @@ fn cold_party_validation_rejects_invalid_members_and_placements() -> Result<()> 
     type InvalidCase = (&'static str, fn(&mut Party, &mut [Setup]));
     let cases: [InvalidCase; 8] = [
         ("duplicate battle character", |party, _| {
-            party.formation[1] = 1
+            party.formation[1] = party.formation[0].clone()
         }),
-        ("invalid party character", |party, _| party.formation[1] = 0),
+        ("missing party member", |party, _| {
+            party.formation[1] =
+                resonance_content::characters::Key::new("characters/missing").unwrap()
+        }),
         ("invalid battle control for slot 1", |party, _| {
             party.settings.battle_controls[1] = 3;
         }),
-        ("missing equipment item definition 65535", |party, _| {
-            party.members[1].equipment[0] = u16::MAX;
+        ("missing equipment items/missing", |party, _| {
+            party.members[1].equipment[0] =
+                Some(resonance_content::items::Key::new("items/missing").unwrap());
         }),
-        ("missing EX skill 255", |party, _| {
-            party.members[1].ex_skills = [u8::MAX, 0, 0, 0];
+        ("invalid saved EX skills", |party, _| {
+            party.members[1].ex_skills = [
+                Some(resonance_content::ex_skills::Key::new("ex-skills/missing").unwrap()),
+                None,
+                None,
+                None,
+            ];
         }),
         ("invalid party level", |party, _| party.members[1].level = 0),
         ("invalid battle placement", |_, placements| {
