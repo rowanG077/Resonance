@@ -5742,13 +5742,13 @@ fn dialogue_completion_resumes_only_its_caller_and_cannot_fire_twice() {
 #[test]
 fn choices_return_the_selected_line_and_completion_reason_once() {
     use resonance_events::dialogue::ChoiceExit;
-    for (reason, flags, expected_reason, page_break, last) in [
-        (ChoiceExit::Confirm, 0x104, 0, false, 5),
-        (ChoiceExit::Cancel, 4, 1, false, 5),
-        (ChoiceExit::Timeout, 0x104, -1, false, 5),
-        (ChoiceExit::Confirm, 0x104, 0, true, 5),
-        (ChoiceExit::Confirm, 0x108, 0, false, 8),
-        (ChoiceExit::Confirm, 0x108, 0, true, 8),
+    for (reason, flags, expected_reason, page_break, last, selected_message_line) in [
+        (ChoiceExit::Confirm, 0x104, 0, false, 5, 3),
+        (ChoiceExit::Cancel, 4, 1, false, 5, 4),
+        (ChoiceExit::Timeout, 0x104, -1, false, 5, 5),
+        (ChoiceExit::Confirm, 0x104, 0, true, 5, 3),
+        (ChoiceExit::Confirm, 0x108, 0, false, 8, 4),
+        (ChoiceExit::Confirm, 0x108, 0, true, 8, 4),
     ] {
         let page_start = if page_break { 2 } else { 0 };
         let mut code = Vec::new();
@@ -5777,15 +5777,11 @@ fn choices_return_the_selected_line_and_completion_reason_once() {
             ..Default::default()
         };
         let mut events = runtime(program(&code, &[0x20ff]), resources, Default::default());
+        let lines = events.world.choices[&1].selection.lines().unwrap();
         assert_eq!(
-            events.world.choices[&1]
-                .selection
-                .lines()
-                .unwrap()
-                .selected_line,
+            lines.selected_line,
             ((flags & 0xff) as u8).min(5) - 1 - page_start
         );
-        let lines = events.world.choices[&1].selection.lines().unwrap();
         assert_eq!(
             (lines.first_line, lines.last_line),
             (2 - page_start, 4 - page_start)
@@ -5793,7 +5789,8 @@ fn choices_return_the_selected_line_and_completion_reason_once() {
         steps(&mut events, 4);
         assert!(events.world.texture_bindings.is_empty());
         let choice = events.world.choices.get_mut(&1).unwrap();
-        choice.selection.lines_mut().unwrap().selected_line = 4 - page_start;
+        choice.selection.lines_mut().unwrap().selected_line =
+            selected_message_line - 1 - page_start;
         let callback = choice.clone();
         choice.finish(reason).unwrap();
         events.step().unwrap();
@@ -5804,7 +5801,7 @@ fn choices_return_the_selected_line_and_completion_reason_once() {
         events.step().unwrap();
         assert_eq!(
             events.memory().read(0x100, Width::S32).unwrap(),
-            i32::from(5 - page_start)
+            i32::from(selected_message_line)
         );
         assert_eq!(
             events.memory().read(0x24, Width::S32).unwrap(),
