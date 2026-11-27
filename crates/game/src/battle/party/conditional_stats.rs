@@ -148,11 +148,29 @@ mod tests {
             (Character::Zelos, [41, 1, 0, 0], 20),
             (Character::Kratos, [41, 1, 0, 0], 20),
         ] {
-            let member = &mut party.members[character.index()];
-            member.ex_skills = skills;
+            let library = files.library().unwrap();
+            let owner = library
+                .native_key::<resonance_content::characters::Entry>(character.index() as u32 + 1)?;
+            let index = party.member_index(&owner).map_err(anyhow::Error::msg)?;
+            let member = &mut party.members[index];
+            member.ex_gems = [5; 4];
+            member.ex_skills = skills
+                .into_iter()
+                .map(|id| {
+                    if id == 0 {
+                        Ok(None)
+                    } else {
+                        Ok(Some(
+                            library.native_key::<resonance_content::ex_skills::Skill>(id)?,
+                        ))
+                    }
+                })
+                .collect::<anyhow::Result<Vec<_>>>()?
+                .try_into()
+                .unwrap();
             member.compound_ex_skills.clear();
             let before = serde_json::to_value(&*member).unwrap();
-            let base = member.stats_for(&menus, character.index());
+            let base = member.stats(&menus);
             let projected = super::super::loadout(&menus, member, character)?.battle_stats(
                 &[2, 4, 5, 7],
                 false,
@@ -176,12 +194,9 @@ mod tests {
                 ),
                 projected
             );
-            member.compound_ex_skills.extend(
-                (0..menus.ex_skills.characters[character.index()]
-                    .compounds
-                    .len())
-                    .map(|index| index as u8),
-            );
+            member
+                .compound_ex_skills
+                .extend(menus.ex_skills.characters[&owner].compounds.keys().cloned());
             assert_eq!(
                 super::super::loadout(&menus, member, character)?.battle_stats(
                     &[2, 4, 5, 7],
@@ -190,13 +205,13 @@ mod tests {
                 ),
                 projected
             );
-            member.ex_skills[0] = 0;
+            member.ex_skills[0] = None;
             let removed = super::super::loadout(&menus, member, character)?.battle_stats(
                 &[2, 4, 5, 7],
                 false,
                 0,
             );
-            let base = member.stats_for(&menus, character.index());
+            let base = member.stats(&menus);
             assert_eq!(removed.slash, i32::from(base.slash));
         }
         Ok(())
