@@ -105,6 +105,83 @@ fn emit(at: u32, birth: ParticleBirth) -> ScheduledEvent {
 }
 
 #[test]
+fn authored_fourth_corner_edits_reach_the_particle_frame() -> Result<()> {
+    let original = [[-1., 1., 2.], [3., 4., 5.], [6., 7., 8.], [9., 10., 11.]];
+    let mut particle = crate::tests::particle_definition(77);
+    particle.data.state.geometry = ParticleGeometry::Quad {
+        vertices: original,
+        velocity: [[0.; 3]; 4],
+    };
+    let mut birth = ParticleBirth::default();
+    birth.vertices[3] = [30., 40., 50.].map(|value| Some(ValueRange::fixed(value)));
+    let bank = bank([(1, definition(vec![emit(0, birth)], Arc::new(particle)))])?;
+    let mut effects = Effects::new(vec![bank], None, 7, Diagnostics::new(true))?;
+    let mut frame = frame();
+    frame.cues.push(Cue::Effect(request()));
+    effects.advance(&frame, false)?;
+    let ParticleGeometry::Quad { vertices, .. } = effects.frames()[0].state.geometry else {
+        panic!("quad changed geometry")
+    };
+    assert_eq!(&vertices[..3], &original[..3]);
+    assert_eq!(vertices[3], [30., 40., 50.]);
+    Ok(())
+}
+
+#[test]
+fn quad_corner_velocity_and_independent_sums_share_the_authored_draws() -> Result<()> {
+    use resonance_content::battle_effect::{BirthField, BirthSum};
+    let first = ValueRange {
+        min: 10.,
+        max: 20.,
+        step: 1.,
+        draw: Some(0),
+        reverse: false,
+    };
+    let second = ValueRange {
+        min: 30.,
+        max: 40.,
+        step: 1.,
+        draw: Some(1),
+        reverse: false,
+    };
+    let mut particle = crate::tests::particle_definition(77);
+    particle.data.geometry_acceleration_until = None;
+    particle.data.state.geometry = ParticleGeometry::Quad {
+        vertices: [[0.; 3]; 4],
+        velocity: [[0.; 3]; 4],
+    };
+    let particle = Arc::new(particle);
+    let mut birth = ParticleBirth {
+        random_draws: 2,
+        ..Default::default()
+    };
+    birth.color[0] = Some(first);
+    birth.color[1] = Some(second);
+    birth.vertex_velocity[3][1] = Some(ValueRange::fixed(2.));
+    birth.sums.push(BirthSum {
+        field: BirthField::QuadVertex { corner: 3, axis: 0 },
+        terms: vec![first, second],
+    });
+    let bank = bank([(1, definition(vec![emit(0, birth)], particle))])?;
+    let mut effects = Effects::new(vec![bank], None, 7, Diagnostics::new(true))?;
+    let mut frame = frame();
+    frame.cues.push(Cue::Effect(request()));
+    effects.advance(&frame, false)?;
+    let state = &effects.frames()[0].state;
+    let ParticleGeometry::Quad { vertices, velocity } = state.geometry else {
+        panic!("quad changed geometry")
+    };
+    assert_eq!(
+        vertices[3][0],
+        f32::from(state.colors[0][0] + state.colors[0][1])
+    );
+    assert_eq!(vertices[3][1], 2.);
+    assert_eq!(velocity[3], [0., 2., 0.]);
+    assert_eq!(&vertices[..3], &[[0.; 3]; 3]);
+    Ok(())
+}
+
+#[test]
 fn cinematic_cleanup_destroys_particles_and_delayed_births_while_held() -> Result<()> {
     let mut effects = effects(births([0, 4]), true);
     let mut frame = frame();
@@ -152,6 +229,7 @@ fn trail_birth_sizes_and_acceleration_preserve_distinct_motion_fields() -> Resul
     let bank = |birth| bank([(1, definition(vec![emit(0, birth)], particle.clone()))]);
     let birth = ParticleBirth {
         acceleration: [None, Some(ValueRange::fixed(2.)), None],
+        segment_offset: [None, None, Some(ValueRange::fixed(14.))],
         size: [80., 96., 176.].map(|v| Some(ValueRange::fixed(v))),
         size_velocity: [None, None, Some(ValueRange::fixed(3.))],
         ..Default::default()
@@ -171,6 +249,7 @@ fn trail_birth_sizes_and_acceleration_preserve_distinct_motion_fields() -> Resul
         panic!("trail geometry");
     };
     assert_eq!((size, radius), ([80., 96.], 179.));
+    assert_eq!(state.segment_offset, [None, None, Some(14.)]);
     assert_eq!(state.acceleration, [0., 2., 0.]);
     assert_eq!(state.velocity, [0., 2., 0.]);
     frame.cues.clear();
@@ -389,6 +468,75 @@ fn delayed_forward_motion_uses_retained_heading_and_stops_acceleration() -> Resu
     assert_eq!(after.offset, before.offset);
     assert_eq!(after.velocity, [0.; 3]);
     assert_eq!(after.acceleration, [0.; 3]);
+    Ok(())
+}
+
+#[test]
+fn retained_angle_steps_do_not_change_angular_velocity_or_intermediate_frames() -> Result<()> {
+    let mut events = births([0]);
+    let EffectOperation::Spawn { birth, .. } = &mut events[0].operation else {
+        unreachable!()
+    };
+    birth.angles = [Some(ValueRange::fixed(0.)); 3];
+    birth.angular_velocity = [0., 2., 0.].map(|value| Some(ValueRange::fixed(value)));
+    for (at, angles, angles_add) in [
+        (2, [None; 3], [0., 0., -30.]),
+        (4, [None, None, Some(90.)], [0., 0., -5.]),
+    ] {
+        events.push(ScheduledEvent {
+            at,
+            operation: EffectOperation::SetMotion {
+                spawn: 0,
+                motion: Box::new(MotionChange {
+                    angles,
+                    angles_add: Some(angles_add),
+                    ..Default::default()
+                }),
+            },
+        });
+    }
+    let mut effects = effects(events, false);
+    let mut frame = frame();
+    frame.cues.push(Cue::Effect(request()));
+    for (age, roll) in [0., 0., -30., -30., 85., 85.].into_iter().enumerate() {
+        effects.advance(&frame, false)?;
+        frame.cues.clear();
+        let state = &effects.frames()[0].state;
+        assert_eq!(state.angles, [0., (age + 1) as f32 * 2., roll]);
+        assert_eq!(state.angular_velocity, [0., 2., 0.]);
+    }
+    Ok(())
+}
+
+#[test]
+fn retained_particle_angular_velocity_addition_changes_only_future_rotation() -> Result<()> {
+    let mut events = births([0]);
+    let EffectOperation::Spawn { birth, .. } = &mut events[0].operation else {
+        unreachable!()
+    };
+    birth.angles = [Some(ValueRange::fixed(0.)); 3];
+    birth.angular_velocity = [None, Some(ValueRange::fixed(2.5)), None];
+    events.push(ScheduledEvent {
+        at: 2,
+        operation: EffectOperation::SetMotion {
+            spawn: 0,
+            motion: Box::new(MotionChange {
+                angular_velocity_add: Some([0., -2.5, 0.]),
+                ..Default::default()
+            }),
+        },
+    });
+    let mut effects = effects(events, false);
+    let mut frame = frame();
+    frame.cues.push(Cue::Effect(request()));
+    effects.advance(&frame, false)?;
+    frame.cues.clear();
+    effects.advance(&frame, false)?;
+    let angle = effects.frames()[0].state.angles[1];
+    assert_eq!(angle, 5.);
+    effects.advance(&frame, false)?;
+    assert_eq!(effects.frames()[0].state.angular_velocity[1], 0.);
+    assert_eq!(effects.frames()[0].state.angles[1], angle);
     Ok(())
 }
 
