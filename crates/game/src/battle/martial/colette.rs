@@ -3,12 +3,15 @@ use super::{PreparedAttack, Technique};
 use crate::battle::encounter::resources::Resources;
 use anyhow::{Context, Result, ensure};
 use resonance_battle::{
-    AttackEvent, EffectAppearance, HammerProjectile, HammerRing, ProjectileScatter, ProjectileShot,
+    AttackEvent, HammerProjectile, HammerRing, ProjectileScatter, ProjectileShot,
 };
 use resonance_content::battle_martial::{
     HammerPattern, PoseStart, ProjectileFeedback, gameplay_tick,
 };
 use std::sync::Arc;
+use symphonia_constants::ResidentProjectile;
+use symphonia_constants::TechniqueEffect;
+use symphonia_constants::TechniqueId;
 
 impl Technique {
     pub(super) fn prepare_colette_projectiles(
@@ -18,19 +21,13 @@ impl Technique {
     ) -> Result<PreparedAttack> {
         let source = self.authored_timeline(resources.voices.party_table())?;
         let recoil = resources.recoil;
-        const LIGHTNING: usize = 4;
-        let mut projectile = |member: usize, rule: u8| {
-            let mut row = resources
-                .projectiles
-                .records
-                .get(member)
-                .context("missing Colette projectile")?
-                .clone();
+        let mut projectile = |member: ResidentProjectile, rule: u8| {
+            let mut row = resources.projectiles.resident(member)?.clone();
             let mut hit = *source
                 .callback_hits
                 .get(&rule)
                 .context("missing Colette projectile hit")?;
-            if member == LIGHTNING {
+            if member == ResidentProjectile::Lightning {
                 // Para Ball and the crossed rays reuse Lightning for a blockable physical burst.
                 row.contact.bypass_guard = false;
                 hit.kind = resonance_content::battle_projectile::DamageKind::Slash;
@@ -47,11 +44,11 @@ impl Technique {
         };
         let mut events = Vec::new();
         match self.catalogue {
-            37 | 39 => {
-                let (member, spread) = if self.catalogue == 37 {
-                    (6, 20.)
+            TechniqueId::TripleRayThrust | TechniqueId::TripleRaySatellite => {
+                let (member, spread) = if self.catalogue == TechniqueId::TripleRayThrust {
+                    (ResidentProjectile::TripleRayThrust, 20.)
                 } else {
-                    (11, 45.)
+                    (ResidentProjectile::TripleRaySatellite, 45.)
                 };
                 let ray = projectile(member, 0)?;
                 const RELEASES: [u16; 3] = [24, 30, 36];
@@ -59,16 +56,11 @@ impl Technique {
                     events.push((at, shot(Arc::clone(&ray), [0.; 3], angle, None)));
                 }
             }
-            43 | 44 => {
-                let mut child = projectile(LIGHTNING, 1)?;
-                let mut ball = projectile(10, 0)?;
-                const REBOUND_EFFECT: u16 = 74;
-                resources.effect(true, &[REBOUND_EFFECT])?;
+            TechniqueId::ParaBall | TechniqueId::TorrentialParaBall => {
+                let mut child = projectile(ResidentProjectile::Lightning, 1)?;
+                let mut ball = projectile(ResidentProjectile::ParaBall, 0)?;
                 let rebound = Arc::make_mut(&mut child);
-                rebound.birth = Some(EffectAppearance {
-                    resource: resources.techniques.resource,
-                    member: REBOUND_EFFECT,
-                });
+                rebound.birth = Some(resources.technique_effect(TechniqueEffect::ParaBallRebound)?);
                 let effects = &mut Arc::make_mut(&mut ball).effects;
                 effects.rebound_projectile = Some(child);
                 effects.spin_on_rebound = true;
@@ -86,7 +78,11 @@ impl Technique {
                     .collect::<Result<Vec<_>>>()?;
                 const FIRST_RELEASE: u16 = 14;
                 const RELEASE_INTERVAL: u16 = 20;
-                let count = if self.catalogue == 43 { 2 } else { 4 };
+                let count = if self.catalogue == TechniqueId::ParaBall {
+                    2
+                } else {
+                    4
+                };
                 for index in 0..count {
                     let side = if index % 2 == 0 { 35. } else { -35. };
                     events.push((
@@ -95,28 +91,24 @@ impl Technique {
                     ));
                 }
             }
-            50 => {
-                let ray = projectile(25, 0)?;
-                let mut burst = projectile(LIGHTNING, 1)?;
-                const CROSS_BURST_EFFECT: u16 = 75;
-                resources.effect(true, &[CROSS_BURST_EFFECT])?;
+            TechniqueId::GrandChariot => {
+                let ray = projectile(ResidentProjectile::GrandChariotRay, 0)?;
+                let mut burst = projectile(ResidentProjectile::Lightning, 1)?;
                 let definition = Arc::make_mut(&mut burst);
-                definition.birth = Some(EffectAppearance {
-                    resource: resources.techniques.resource,
-                    member: CROSS_BURST_EFFECT,
-                });
+                definition.birth =
+                    Some(resources.technique_effect(TechniqueEffect::LightningBurst)?);
                 const CROSSING_ORIGIN: [f32; 3] = [0., 0., 200.];
                 for angle in [45., -45.] {
                     events.push((28, shot(Arc::clone(&ray), CROSSING_ORIGIN, angle, None)));
                 }
                 events.push((40, shot(burst, CROSSING_ORIGIN, 0., None)));
             }
-            52 => {
-                let mut opening = projectile(13, 0)?;
+            TechniqueId::StardustCross => {
+                let mut opening = projectile(ResidentProjectile::HammerRainOpening, 0)?;
                 Arc::make_mut(&mut opening).lifetime = Some(30);
                 events.push((25, AttackEvent::Projectile(opening)));
 
-                let mut rain = projectile(24, 1)?;
+                let mut rain = projectile(ResidentProjectile::StardustCrossRain, 1)?;
                 let definition = Arc::make_mut(&mut rain);
                 // This callback places each hammer on a world grid instead of
                 // using the template's ordinary actor-local launch offset.
@@ -159,9 +151,7 @@ impl Technique {
         let recoil = resources.recoil;
         let mut row = resources
             .projectiles
-            .records
-            .get(7)
-            .context("missing hammer projectile")?
+            .resident(ResidentProjectile::Hammer)?
             .clone();
         let (ring, opening) = match &hammer.pattern {
             HammerPattern::Volley {
@@ -169,8 +159,11 @@ impl Technique {
                 forward,
                 jitter,
             } => {
-                ensure!(self.catalogue == 41, "unexpected hammer volley catalogue");
-                row.spawn_offset = *offset;
+                ensure!(
+                    self.catalogue == TechniqueId::PowPowHammer,
+                    "unexpected hammer volley catalogue"
+                );
+                row.bindings.spawn_offset = *offset;
                 row.velocity[2] = *forward;
                 row.motion.velocity_jitter = [*jitter; 3];
                 (None, None)
@@ -185,13 +178,14 @@ impl Technique {
                 lift_jitter,
                 opening_hit,
             } => {
-                ensure!(self.catalogue == 42, "unexpected hammer rain catalogue");
-                row.spawn_offset = *offset;
+                ensure!(
+                    self.catalogue == TechniqueId::HammerRain,
+                    "unexpected hammer rain catalogue"
+                );
+                row.bindings.spawn_offset = *offset;
                 let opening = resources
                     .projectiles
-                    .records
-                    .get(13)
-                    .context("missing hammer rain opening projectile")?
+                    .resident(ResidentProjectile::HammerRainOpening)?
                     .clone();
                 let opening =
                     super::sword::projectile(resources, &opening, opening_hit, None, recoil)?;
@@ -219,21 +213,24 @@ impl Technique {
         });
         let mut choices = Vec::with_capacity(3);
         let births = if ring.is_some() {
-            [64, 65, 66]
+            TechniqueEffect::HAMMER_RAIN
         } else {
-            [15, 16, 17]
+            TechniqueEffect::HAMMERS
         };
         for (hit, birth) in hammer.hits.iter().zip(births) {
-            row.birth_effect.member = birth;
+            row.bindings.birth_effect.member = u8::try_from(birth.raw())?;
             let mut projectile = super::sword::projectile(resources, &row, hit, feedback, recoil)?;
             Arc::make_mut(&mut projectile).effects.spin_on_rebound = true;
             choices.push(projectile);
         }
+        let pow_pow_hammer = resources.native_arte(TechniqueId::PowPowHammer.raw())?;
         let shots = Arc::new(HammerProjectile {
             choices: choices
                 .try_into()
                 .map_err(|_| anyhow::anyhow!("missing hammer variant"))?,
-            uses_catalogue: resonance_battle::TechniqueId(41),
+            uses_catalogue: resonance_battle::TechniqueId(u16::try_from(
+                resources.catalogue.entries().resolve(&pow_pow_hammer)?,
+            )?),
             ring,
         });
         let mut definition = self.prepare_authored_attack(resources, model, source)?;

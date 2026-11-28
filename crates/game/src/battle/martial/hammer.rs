@@ -2,9 +2,12 @@
 use super::{PreparedAttack, Sound, Technique};
 use crate::battle::encounter::resources::Resources;
 use anyhow::{Context, Result};
-use resonance_battle::{AttackEvent, EffectAppearance, ProjectileContactFeedback};
+use resonance_battle::{AttackEvent, ProjectileContactFeedback};
 use resonance_content::battle_martial::HammerPattern;
 use std::sync::Arc;
+use symphonia_constants::ResidentProjectile;
+use symphonia_constants::TechniqueEffect;
+use symphonia_constants::TechniqueId;
 
 impl Technique {
     pub(super) fn prepare_hammer(
@@ -17,7 +20,7 @@ impl Technique {
         let mut source = resources
             .voices
             .party_table()
-            .martial_attack(40, self.character as u8)?
+            .martial_attack(TechniqueId::PowHammer.raw(), self.character as u8)?
             .clone();
         let hammer = source
             .hammer
@@ -29,16 +32,12 @@ impl Technique {
         let recoil = resources.recoil;
         let row = resources
             .projectiles
-            .records
-            .get(7)
-            .context("missing Pow Hammer projectile")?
+            .resident(ResidentProjectile::Hammer)?
             .clone();
-        resources.effect(true, &[hammer.impact_effect])?;
         let feedback = ProjectileContactFeedback {
-            appearance: EffectAppearance {
-                resource: resources.techniques.resource,
-                member: hammer.impact_effect,
-            },
+            appearance: resources
+                .prepared
+                .effect_member(&resources.techniques, hammer.impact_effect)?,
             on_guard: true,
             sound: (resources.sound)(Sound::Cue(hammer.impact_sound))?,
         };
@@ -58,7 +57,7 @@ impl Technique {
                     .retain(|(_, event)| !matches!(event, AttackEvent::Notice { .. }));
             }
             let mut row = row.clone();
-            row.birth_effect.member = [15, 16, 17][index];
+            row.bindings.birth_effect.member = u8::try_from(TechniqueEffect::HAMMERS[index].raw())?;
             let mut projectile = resources.prepared.projectile(
                 resources.files,
                 &row,

@@ -3,6 +3,7 @@ use super::{PreparedAttack, Technique};
 use crate::battle::encounter::resources::Resources;
 use anyhow::{Context, Result};
 use resonance_battle::{AttackEvent, AttackPose, ModelDefinition};
+use symphonia_constants::TechniqueId;
 
 impl Technique {
     pub(super) fn prepare_tempest(
@@ -29,7 +30,11 @@ impl Technique {
             .unwrap_or(0);
         // The landing clip blends for four updates and settles for fourteen.
         // The idle pose begins with recovery, independently of clip completion.
-        let landing_clip = if self.catalogue == 17 { 18 } else { 16 };
+        let landing_clip = if self.catalogue == TechniqueId::Tempest {
+            18
+        } else {
+            16
+        };
         action.events.push((
             landing_at,
             AttackEvent::Land {
