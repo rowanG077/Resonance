@@ -4,7 +4,10 @@ pub(super) fn resources(
     files: &Files,
     character: u8,
     model: &resonance_battle::ModelDefinition,
-) -> Result<(Vec<ActionDefinition>, ActionResources)> {
+) -> Result<(
+    Vec<ActionDefinition>,
+    Arc<resonance_battle::ControlDefinition>,
+)> {
     let mut resources = ActionResources::default();
     let mut snapshot = files
         .library()
@@ -28,34 +31,53 @@ pub(super) fn resources(
         resonance_content::battle_effect::TINTS_PATH,
         resonance_content::preparation::JSON_LIMIT,
     )?;
-    let resolver = battle::voice::Resolver::new(files, &profiles, []);
+    let owner = native_key::<resonance_content::characters::Entry>(files, u32::from(character))?;
     let recoil = battle::recoil::Parameters::load(files)?;
-    let bindings = battle::normal::prepare_resources(
-        &resolver,
-        &battle::normal::Resources {
-            character: character.try_into()?,
-            recoil: &recoil,
-            model: Some(model),
-            common: Some(&common),
-            tints: Some(&tints),
-        },
-        &mut resources,
-        &mut |request| Ok(Some(request)),
-    )?;
-    Ok((bindings, resources))
-}
-
-pub(super) fn control(
-    files: &Files,
-    character: u8,
-    model: &resonance_battle::ModelDefinition,
-) -> Result<Arc<resonance_battle::ControlDefinition>> {
-    let profiles: resonance_content::battle_profile::Table =
-        resonance_content::battle_rules::party(&files)?;
-    Ok(Arc::new(battle::control::party(
-        &profiles.records[usize::from(character - 1)],
-        &profiles.normal_attacks[usize::from(character - 1)],
-        std::array::from_fn(resonance_battle::ActionKey),
+    let profile = profiles.member(&owner)?;
+    let bindings = resonance_content::battle_normal::document::Role::ALL
+        .into_iter()
+        .map(|role| {
+            let normal = &profile.normal_attacks[&role];
+            let definition = files
+                .catalogue::<resonance_content::action::Definition>()?
+                .get(&normal.action)?;
+            let resonance_content::action::Execution::NativeNormal {
+                original_character,
+                role: source_role,
+            } = definition.execution
+            else {
+                bail!("native normal fixture requires an explicit native recipe");
+            };
+            let attack = profiles.native_normal(original_character, source_role)?;
+            let mut action = battle::normal::prepare_native(
+                &battle::normal::Resources {
+                    voices_enabled: profile.profile.voices.is_some(),
+                    recoil: &recoil,
+                    model: Some(model),
+                    common: &common,
+                    tints: Some(&tints),
+                },
+                attack,
+                role,
+                &mut resources,
+                &mut |request| Ok(Some(request)),
+            )?;
+            if let battle::ActionExecution::Attack(attack) = &mut action.execution {
+                attack.chain_retry_at = normal.chain_retry_at;
+            }
+            Ok(action)
+        })
+        .collect::<Result<_>>()?;
+    let controls = resonance_battle::NormalAttack::ALL.map(|role| {
+        resonance_battle::NormalControl::bind(
+            &profile.normal_attacks[&role],
+            resonance_battle::ActionKey(role as usize),
+        )
+    });
+    let definition = battle::control::party(
+        &profile.profile.body,
+        controls,
         battle::control::motions(Some(model)),
-    )?))
+    );
+    Ok((bindings, Arc::new(definition)))
 }

@@ -4,6 +4,7 @@ use crate::battle::encounter::resources::Resources;
 use anyhow::{Context, Result};
 use resonance_battle::{AttackEvent, HitShape, ProjectileDefinition};
 use std::sync::Arc;
+use symphonia_constants::ResidentProjectile;
 
 impl Technique {
     pub(super) fn prepare_fierce_fang(
@@ -45,9 +46,7 @@ impl Technique {
         let mut earth = self.prepare_authored_attack(resources, model, earth)?;
         let row = resources
             .projectiles
-            .records
-            .get(9)
-            .context("missing Grave Blade projectile")?
+            .resident(ResidentProjectile::Rock)?
             .clone();
         let mut projectile = resources.prepared.projectile(
             resources.files,

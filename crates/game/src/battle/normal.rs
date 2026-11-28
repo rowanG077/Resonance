@@ -5,172 +5,119 @@ use resonance_battle::{AttackEvent, NormalAttack, WeaponSlot, WeaponTrailDuratio
 use resonance_content::battle_normal::{Attack, Event, WeaponFlight};
 use std::sync::Arc;
 
-pub(super) fn controls(
-    attacks: &[Attack; 7],
-    actions: [resonance_battle::ActionKey; 7],
-) -> Result<[resonance_battle::NormalControl; 7]> {
-    let mut fallbacks = [None; 7];
-    for (fallback, attack) in fallbacks.iter_mut().zip(attacks) {
-        *fallback = attack
-            .continuation
-            .fallback
-            .map(|index| {
-                NormalAttack::ALL
-                    .get(usize::from(index))
-                    .copied()
-                    .context("invalid normal fallback")
-            })
-            .transpose()?;
-    }
-    Ok(std::array::from_fn(|index| {
-        resonance_battle::NormalControl {
-            action: actions[index],
-            continuation: resonance_battle::NormalContinuation {
-                directions: attacks[index].continuation.directions,
-                fallback: fallbacks[index],
-            },
-            reach: f32::from(attacks[index].reach[0]),
-            minimum_reach: f32::from(attacks[index].reach[1]),
-        }
-    }))
-}
-
 /// Prepared actor inputs shared by encounter and focused action preparation.
 pub struct Resources<'a> {
-    pub character: super::party::Character,
+    pub voices_enabled: bool,
     pub model: Option<&'a resonance_battle::ModelDefinition>,
-    pub common: Option<&'a super::EffectResource>,
+    pub common: &'a super::EffectResource,
     pub tints: Option<&'a resonance_content::battle_effect::Tints>,
     pub recoil: &'a super::recoil::Parameters,
 }
 
-pub fn prepare_resources(
-    resolver: &super::voice::Resolver<'_>,
+pub fn prepare_native(
     actor: &Resources<'_>,
+    attack: &Attack,
+    normal: NormalAttack,
     resources: &mut super::ActionResources,
     sound: &mut impl FnMut(Sound) -> Result<Option<resonance_battle::Sound>>,
-) -> Result<Vec<ActionDefinition>> {
-    let index = actor.character.index();
-    let attacks = resolver
-        .party_table()
-        .normal_attacks
-        .get(index)
-        .context("missing normal attack table")?;
-    let mut bindings = Vec::with_capacity(attacks.len());
-    for (index, attack) in attacks.iter().enumerate() {
-        let mut events = Vec::new();
-        if attack
-            .events
-            .iter()
-            .any(|(_, event)| matches!(event, Event::WeaponVisibility { .. }))
-        {
-            let model = actor.model.context("missing normal attack model")?;
-            events.push((
-                0,
-                AttackEvent::WeaponVisibility(
-                    model
-                        .weapons
-                        .iter()
-                        .map(|weapon| (weapon.slot, true))
-                        .collect(),
-                ),
-            ));
-        }
-        for (at, event) in &attack.events {
-            let event = match event {
-                Event::Pose(source) => {
-                    let Some(pose) = super::model::action_pose(actor.model, *source) else {
-                        continue;
-                    };
-                    AttackEvent::Pose(pose)
-                }
-                Event::Contact(contact) => {
-                    if let Some(trail) = contact_trail(contact)? {
-                        events.push((*at, trail));
-                    }
-                    AttackEvent::Contact {
-                        definition: Arc::new(resonance_battle::MeleeDefinition {
-                            hit: super::hit::authored(&contact.hit, actor.recoil)?,
-                            volume: resonance_battle::MeleeVolume::Attached {
-                                anchors: actor
-                                    .model
-                                    .context("missing normal melee model")?
-                                    .contact_anchors(&contact.attachments)?,
-                                shape: contact.shape,
-                                radius: contact.radius,
-                                half_height: contact.height,
-                            },
-                            trail: None,
-                        }),
-                        duration: contact.duration,
-                    }
-                }
-                Event::Projectile { .. } => {
-                    anyhow::bail!("normal projectile recipe is not prepared")
-                }
-                Event::Throw {
-                    slot,
-                    flight: profile,
-                    radius,
-                    hit,
-                } => {
-                    let mut hit = super::hit::authored(hit, actor.recoil)?;
-                    hit.overlimit_pause = false;
-                    AttackEvent::Throw(Arc::new(flight(*slot, *profile, *radius, hit)))
-                }
-                Event::Sound(cue) => AttackEvent::Sound(sound(Sound::Cue(*cue))?),
-                Event::Voice(voice) => {
-                    let Some(line) = resolver.absolute(
-                        super::model::ModelSource::Party(actor.character),
-                        *voice,
-                        &mut *sound,
-                    )?
-                    else {
-                        continue;
-                    };
-                    AttackEvent::Voice {
-                        sound: line,
-                        priority: resonance_battle::VoicePriority::Action,
-                    }
-                }
-                Event::Effect(member) => {
-                    let common = actor.common.context("missing normal attack effect bank")?;
-                    let appearance = resources.effect_member(common, *member)?;
-                    AttackEvent::Effect {
-                        centered: false,
-                        appearance,
-                        tints: std::array::from_fn(|element| {
-                            actor
-                                .tints
-                                .and_then(|tints| tints.effect(element))
-                                .unwrap_or_default()
-                        }),
-                    }
-                }
-                other => crate::battle::normal::movement_event(other)?,
-            };
-            events.push((*at, event));
-        }
-        events.sort_by_key(|(at, _)| *at);
-        bindings.push(ActionDefinition {
-            normal: Some(NormalAttack::ALL[index]),
-            execution: super::ActionExecution::Attack(resonance_battle::PreparedAttack {
-                contact_recovery: None,
-                opening: None,
-                recovery_pose: attack
-                    .recovery_pose
-                    .and_then(|pose| super::model::action_pose(actor.model, pose)),
-                events,
-                chain_at: attack.chain_at,
-                chain_retry_at: attack.chain_retry_at,
-                combo_input_until: attack.combo_input_until,
-                end_at: attack.duration,
-                recovery: attack.recovery,
-            }),
-            tp_cost: 0,
-        });
+) -> Result<ActionDefinition> {
+    let mut events = Vec::new();
+    if attack
+        .events
+        .iter()
+        .any(|(_, event)| matches!(event, Event::WeaponVisibility { .. }))
+    {
+        let model = actor.model.context("missing normal attack model")?;
+        events.push((
+            0,
+            AttackEvent::WeaponVisibility(
+                model
+                    .weapons
+                    .iter()
+                    .map(|weapon| (weapon.slot, true))
+                    .collect(),
+            ),
+        ));
     }
-    Ok(bindings)
+    for (at, event) in &attack.events {
+        let event = match event {
+            Event::Pose(source) => {
+                let Some(pose) = super::model::action_pose(actor.model, *source) else {
+                    continue;
+                };
+                AttackEvent::Pose(pose)
+            }
+            Event::Contact(contact) => {
+                if let Some(trail) = contact_trail(contact)? {
+                    events.push((*at, trail));
+                }
+                let hit = super::hit::authored(&contact.hit, actor.recoil)?;
+                let anchors = actor
+                    .model
+                    .context("missing normal melee model")?
+                    .contact_anchors(&contact.attachments)?;
+                let volume = super::hit::attached(contact, anchors);
+                super::hit::contact(contact.duration, volume, hit)
+            }
+            Event::Projectile { .. } => {
+                anyhow::bail!("normal projectile recipe is not prepared")
+            }
+            Event::Throw {
+                slot,
+                flight: profile,
+                radius,
+                hit,
+            } => {
+                let mut hit = super::hit::authored(hit, actor.recoil)?;
+                hit.overlimit_pause = false;
+                AttackEvent::Throw(Arc::new(flight(*slot, *profile, *radius, hit)))
+            }
+            Event::Sound(cue) => AttackEvent::Sound(sound(Sound::Cue(*cue))?),
+            Event::Voice(Some(voice)) if actor.voices_enabled => {
+                let Some(line) = sound(*voice)? else {
+                    continue;
+                };
+                AttackEvent::Voice {
+                    sound: line,
+                    priority: resonance_battle::VoicePriority::Action,
+                }
+            }
+            Event::Voice(_) => continue,
+            Event::Effect(member) => {
+                let appearance = resources.effect_member(actor.common, *member)?;
+                AttackEvent::Effect {
+                    centered: false,
+                    appearance,
+                    tints: std::array::from_fn(|element| {
+                        actor
+                            .tints
+                            .and_then(|tints| tints.effect(element))
+                            .unwrap_or_default()
+                    }),
+                }
+            }
+            other => crate::battle::normal::movement_event(other)?,
+        };
+        events.push((*at, event));
+    }
+    events.sort_by_key(|(at, _)| *at);
+    Ok(ActionDefinition {
+        normal: Some(normal),
+        execution: super::ActionExecution::Attack(resonance_battle::PreparedAttack {
+            contact_recovery: None,
+            opening: None,
+            events,
+            chain_at: attack.chain_at,
+            chain_retry_at: attack.chain_retry_at,
+            combo_input_until: attack.combo_input_until,
+            recovery_pose: attack
+                .recovery_pose
+                .and_then(|pose| super::model::action_pose(actor.model, pose)),
+            end_at: attack.duration,
+            recovery: attack.recovery,
+        }),
+        tp_cost: 0,
+    })
 }
 
 /// Activate the first carried slot's ribbon for four updates per authored
@@ -196,7 +143,7 @@ pub(super) fn contact_trail(
     }))
 }
 
-fn flight(
+pub(super) fn flight(
     slot: WeaponSlot,
     profile: WeaponFlight,
     radius: f32,
@@ -216,7 +163,9 @@ fn flight(
 
 /// Movement and visibility commands have the same meaning for normal attacks,
 /// martial artes, and combined Unison attacks.
-pub(super) fn movement_event(event: &Event) -> Result<AttackEvent> {
+pub(super) fn movement_event<H, E, S, V, P, F, M>(
+    event: &Event<H, E, S, V, P, F, M>,
+) -> Result<AttackEvent> {
     Ok(match event {
         Event::Braking(value) => AttackEvent::Braking(*value),
         Event::Gravity(value) => AttackEvent::Gravity(*value),

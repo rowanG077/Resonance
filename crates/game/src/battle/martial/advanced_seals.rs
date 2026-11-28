@@ -2,10 +2,9 @@
 use super::{PreparedAttack, Technique};
 use crate::battle::encounter::resources::Resources;
 use anyhow::{Context, Result};
-use resonance_battle::{
-    AttackEvent, AttackOrigin, EffectAppearance, HitShape, ProjectileDefinition,
-};
+use resonance_battle::{AttackEvent, AttackOrigin, HitShape, ProjectileDefinition};
 use std::sync::Arc;
+use symphonia_constants::TechniqueEffect;
 
 impl Technique {
     pub(super) fn prepare_force_seal(
@@ -13,8 +12,7 @@ impl Technique {
         resources: &mut Resources<'_>,
         model: Option<&resonance_battle::ModelDefinition>,
     ) -> Result<PreparedAttack> {
-        const TALISMANS: u16 = 85;
-        resources.effect(true, &[TALISMANS])?;
+        let talismans = resources.technique_effect(TechniqueEffect::ForceSealTalismans)?;
         let mut definition = self.prepare_authored(resources, model)?;
         let [red, green, blue, _] = resources
             .tints
@@ -25,10 +23,7 @@ impl Technique {
             definition.events.push((
                 0,
                 AttackEvent::InitializedEffect {
-                    appearance: EffectAppearance {
-                        resource: resources.techniques.resource,
-                        member: TALISMANS,
-                    },
+                    appearance: talismans,
                     origin,
                 },
             ));
@@ -51,17 +46,17 @@ impl Technique {
     ) -> Result<PreparedAttack> {
         let timeline = self.authored_timeline(resources.voices.party_table())?;
         let hits = timeline.callback_hits.clone();
-        const MARKER: u16 = 115;
-        const CONTACT_EFFECTS: [u16; 2] = [116, 117];
-        resources.effect(true, &[MARKER, CONTACT_EFFECTS[0], CONTACT_EFFECTS[1]])?;
+        let contacts = [
+            TechniqueEffect::CycloneSealOpening,
+            TechniqueEffect::CycloneSealFinisher,
+        ];
         let recoil = resources.recoil;
         let mut definition = self.prepare_authored_attack(resources, model, timeline)?;
         definition.events.push((
             0,
-            AttackEvent::MarkCycloneTarget(EffectAppearance {
-                resource: resources.techniques.resource,
-                member: MARKER,
-            }),
+            AttackEvent::MarkCycloneTarget(
+                resources.technique_effect(TechniqueEffect::CycloneSealMarker)?,
+            ),
         ));
         const CONTACT_LIFETIME: u32 = 8;
         const CONTACT_SIZE: f32 = 100.;
@@ -83,10 +78,7 @@ impl Technique {
                             [CONTACT_SIZE; 2],
                         )?
                     }),
-                    appearance: EffectAppearance {
-                        resource: resources.techniques.resource,
-                        member: CONTACT_EFFECTS[index],
-                    },
+                    appearance: resources.technique_effect(contacts[index])?,
                     opening: index == 0,
                 },
             ));

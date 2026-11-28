@@ -3,9 +3,9 @@ use super::*;
 #[test]
 #[ignore = "requires current Presea, projectile and encounter publications; CPU only"]
 fn destruction_releases_five_rocks_and_finishes() -> Result<()> {
-    let (mut battle, owner) = encounter(7, &[154], false)?;
+    let (mut battle, owner, files) = encounter(7, &[154], false)?;
     let action = battle
-        .prepared_technique(owner, resonance_battle::TechniqueId(154))
+        .prepared_technique(owner, technique_id(&files, 154)?)
         .unwrap()
         .action;
     let tp = battle.actors()[owner.index()].tp;
@@ -48,7 +48,7 @@ fn destruction_releases_five_rocks_and_finishes() -> Result<()> {
     );
     assert_eq!(battle.actors()[owner.index()].tp, tp - 6);
     assert_eq!(
-        battle.technique_uses(owner, resonance_battle::TechniqueId(154)),
+        battle.technique_uses(owner, technique_id(&files, 154)?),
         Some(1)
     );
     assert!(!battle.is_diagnostic());

@@ -2,26 +2,52 @@
 use super::{PreparedAttack, Technique};
 use crate::battle::encounter::resources::Resources;
 use anyhow::{Context, Result, bail};
-use resonance_battle::{
-    AttackEvent, EffectAppearance, RecoveryKind, SealDefinition, conditions::Condition,
-};
+use resonance_battle::{AttackEvent, RecoveryKind, SealDefinition, conditions::Condition};
 use std::sync::Arc;
+use symphonia_constants::ResidentProjectile;
+use symphonia_constants::TechniqueEffect;
+use symphonia_constants::TechniqueId;
 
 // The prepared timeline includes the opening pose's four blend updates.
 const FOLLOW_UP_TICK: u16 = 19;
 const PINION_RELEASE_TICK: u16 = 44;
-const PINION_PROJECTILE: usize = 12;
 const STAT_REDUCTION_DURATION: u16 = 900;
 
 impl Resources<'_> {
-    pub(crate) fn seal(&mut self, catalogue: u16) -> Result<SealDefinition> {
+    pub(crate) fn seal(&mut self, catalogue: TechniqueId) -> Result<SealDefinition> {
         let (condition, effect) = match catalogue {
-            126..=128 => (Condition::DefenseDown, 134),
-            129..=131 => (Condition::EvasionDown, 59),
-            132..=134 => (Condition::AccuracyDown, 135),
+            TechniqueId::PowerSeal
+            | TechniqueId::PowerSealPinion
+            | TechniqueId::PowerSealAbsolute => {
+                (Condition::DefenseDown, TechniqueEffect::DefenseDown)
+            }
+            TechniqueId::SerpentSeal
+            | TechniqueId::SerpentSealPinion
+            | TechniqueId::SSealAbsolute => (Condition::EvasionDown, TechniqueEffect::EvasionDown),
+            TechniqueId::MirageSeal
+            | TechniqueId::MirageSealPinion
+            | TechniqueId::MSealAbsolute => {
+                (Condition::AccuracyDown, TechniqueEffect::AccuracyDown)
+            }
             _ => bail!("unsupported stat-reduction seal"),
         };
-        self.effect(true, &[effect])?;
+        self.seal_rule(
+            condition,
+            effect,
+            matches!(
+                catalogue,
+                TechniqueId::PowerSealAbsolute
+                    | TechniqueId::SSealAbsolute
+                    | TechniqueId::MSealAbsolute
+            ),
+        )
+    }
+    fn seal_rule(
+        &mut self,
+        condition: Condition,
+        effect: TechniqueEffect,
+        guaranteed: bool,
+    ) -> Result<SealDefinition> {
         let [red, green, blue, _] = self
             .tints
             .context("missing seal feedback colors")?
@@ -30,12 +56,9 @@ impl Resources<'_> {
         Ok(SealDefinition {
             condition,
             duration: STAT_REDUCTION_DURATION,
-            effect: EffectAppearance {
-                resource: self.techniques.resource,
-                member: effect,
-            },
+            effect: self.technique_effect(effect)?,
             tint: [red, green, blue],
-            guaranteed: matches!(catalogue, 128 | 131 | 134),
+            guaranteed,
         })
     }
 }
@@ -49,23 +72,32 @@ impl Technique {
         let timeline = self.authored_timeline(resources.voices.party_table())?;
         let mut definition = self.prepare_authored_attack(resources, model, timeline.clone())?;
         match self.catalogue {
-            125 => {}
-            126..=134 => {
+            TechniqueId::PyreSeal => {}
+            TechniqueId::PowerSeal
+            | TechniqueId::PowerSealPinion
+            | TechniqueId::PowerSealAbsolute
+            | TechniqueId::SerpentSeal
+            | TechniqueId::SerpentSealPinion
+            | TechniqueId::SSealAbsolute
+            | TechniqueId::MirageSeal
+            | TechniqueId::MirageSealPinion
+            | TechniqueId::MSealAbsolute => {
                 let seal = resources.seal(self.catalogue)?;
                 definition
                     .events
                     .push((FOLLOW_UP_TICK, AttackEvent::Seal(seal)));
-                if matches!(self.catalogue, 127 | 130 | 133) {
+                if matches!(
+                    self.catalogue,
+                    TechniqueId::PowerSealPinion
+                        | TechniqueId::SerpentSealPinion
+                        | TechniqueId::MirageSealPinion
+                ) {
                     let hit = timeline
                         .callback_hits
                         .get(&1)
                         .context("missing Pinion Seal projectile hit")?;
                     let recoil = resources.recoil;
-                    let row = resources
-                        .projectiles
-                        .records
-                        .get(PINION_PROJECTILE)
-                        .context("missing Pinion Seal projectile")?;
+                    let row = resources.projectiles.resident(ResidentProjectile::Pinion)?;
                     let mut projectile = resources.prepared.projectile(
                         resources.files,
                         row,
@@ -84,16 +116,20 @@ impl Technique {
                         .push((PINION_RELEASE_TICK, AttackEvent::Projectile(projectile)));
                 }
             }
-            135 | 136 => {
+            TechniqueId::LifeSeal | TechniqueId::SpiritSeal => {
                 definition.events.push((
                     FOLLOW_UP_TICK,
                     AttackEvent::Drain {
-                        kind: if self.catalogue == 135 {
+                        kind: if self.catalogue == TechniqueId::LifeSeal {
                             RecoveryKind::Hp
                         } else {
                             RecoveryKind::Tp
                         },
-                        percent: if self.catalogue == 135 { 10 } else { 3 },
+                        percent: if self.catalogue == TechniqueId::LifeSeal {
+                            10
+                        } else {
+                            3
+                        },
                     },
                 ));
             }

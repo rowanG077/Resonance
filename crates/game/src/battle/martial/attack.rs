@@ -1,8 +1,9 @@
 //! Each technique owns its complete native attack and optional feedback.
 use super::{ActionDefinition, PreparedAttack, Sequence, Sound, Technique};
 use crate::battle::encounter::resources::Resources;
-use anyhow::{Context, Result, bail};
-use resonance_battle::{AttackEvent as Event, AttackOrigin, EffectAppearance};
+use anyhow::{Result, bail};
+use resonance_battle::{AttackEvent as Event, AttackOrigin};
+use symphonia_constants::BattleCue;
 
 impl Technique {
     pub(crate) fn prepare(
@@ -10,12 +11,7 @@ impl Technique {
         resources: &mut Resources<'_>,
         model: Option<&resonance_battle::ModelDefinition>,
     ) -> Result<ActionDefinition> {
-        let tp_cost = u16::from(
-            resources
-                .catalogue
-                .definition(usize::from(self.catalogue))?
-                .tp_cost,
-        );
+        let tp_cost = u16::from(resources.rule()?.tp_cost);
         Ok(super::attack_definition(
             self.prepare_attack(resources, model, tp_cost)?,
             tp_cost,
@@ -29,19 +25,8 @@ impl Technique {
         tp_cost: u16,
     ) -> Result<PreparedAttack> {
         use Sequence::*;
-        let source = crate::battle::model::ModelSource::Party(self.character);
+        let source = resources.source()?;
         match self.sequence {
-            Asset => {
-                let path = resources
-                    .catalogue
-                    .definition(usize::from(self.catalogue))?
-                    .action
-                    .as_deref()
-                    .context("missing authored arte action")?;
-                let action: resonance_content::battle_martial::AuthoredAction =
-                    resources.files.json(path)?;
-                return self.prepare_authored_attack(resources, model, action.attack);
-            }
             Elemental => return self.prepare_elemental(resources, model, tp_cost),
             Authored | RayThrust => {
                 return self.prepare_authored(resources, model);
@@ -65,16 +50,15 @@ impl Technique {
             ForceSeal => return self.prepare_force_seal(resources, model),
             EagleDive => return self.prepare_eagle(resources, model),
             SpecialGuard => {}
-            Spell(_) => bail!("technique does not use a direct attack"),
+            Spell => bail!("technique does not use a direct attack"),
         }
         let guard = super::special_guard(self.character);
-        resources.effect(true, &[guard.effect])?;
         let authored = resources
             .voices
             .party_table()
             .martial_attacks
             .variant(resonance_content::battle_martial::Binding {
-                member: 34,
+                member: symphonia_constants::MartialActionId::Guardian.raw(),
                 variant: 0,
             })?
             .clone();
@@ -91,14 +75,14 @@ impl Technique {
             (
                 0,
                 Event::InitializedEffect {
-                    appearance: EffectAppearance {
-                        resource: resources.techniques.resource,
-                        member: guard.effect,
-                    },
+                    appearance: resources.technique_effect(guard.effect)?,
                     origin: AttackOrigin::ActorAim,
                 },
             ),
-            (0, Event::Sound((resources.sound)(Sound::Cue(69))?)),
+            (
+                0,
+                Event::Sound((resources.sound)(Sound::from(BattleCue::SpecialGuard))?),
+            ),
         ]);
         if let Some(line) =
             resources

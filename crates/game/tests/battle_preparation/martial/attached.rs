@@ -14,11 +14,11 @@ fn prepared_melee_techniques_make_contact_and_complete() -> Result<()> {
         ("Spin Kick", 8, 177),
     ] {
         // Saved OverLimit lets long windups finish against the live enemy AI.
-        let (mut battle, owner) = encounter(character, &[catalogue], true)?;
+        let (mut battle, owner, files) = encounter(character, &[catalogue], true)?;
         assert!(battle.actors()[owner.index()].overlimit.is_active());
         battle.set_control_mode(owner, resonance_battle::Control::SemiAuto)?;
         let action = battle
-            .prepared_technique(owner, resonance_battle::TechniqueId(catalogue))
+            .prepared_technique(owner, technique_id(&files, catalogue)?)
             .unwrap()
             .action;
         let mut handle = None;
@@ -77,7 +77,7 @@ fn prepared_melee_techniques_make_contact_and_complete() -> Result<()> {
             );
         }
         assert_eq!(
-            battle.technique_uses(owner, resonance_battle::TechniqueId(catalogue)),
+            battle.technique_uses(owner, technique_id(&files, catalogue)?),
             Some(1)
         );
         assert!(!battle.is_diagnostic());
