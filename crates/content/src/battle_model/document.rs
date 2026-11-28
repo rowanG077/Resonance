@@ -200,7 +200,21 @@ pub struct PartyDefinition {
     pub null_motions: BTreeSet<u16>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wings: Option<crate::field::document::ModelKey>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub weapon_prop: Option<WeaponProp>,
     pub victory: crate::battle_victory::document::Selection,
+}
+
+/// Costume-owned visual replacement selected at encounter entry. Combat
+/// attributes and inventory continue to use the equipped item.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, symphonia_script::AssetSchema,
+)]
+#[serde(deny_unknown_fields)]
+pub struct WeaponProp<I = EquipmentKey> {
+    pub equipment: I,
+    pub minimum_game_clears: u8,
+    pub one_in: std::num::NonZeroU16,
 }
 
 pub type PartyKey = crate::resources::Key<PartyDefinition>;
@@ -211,6 +225,12 @@ impl crate::resources::Resource for PartyDefinition {
     const ENTRY: &'static str = "party.jsonc";
 
     fn validate(&self) -> Result<()> {
+        if let Some(prop) = &self.weapon_prop {
+            ensure!(
+                prop.minimum_game_clears <= 100,
+                "invalid costume weapon prop clear count"
+            );
+        }
         ensure!(
             !self.parts.is_empty(),
             "party model needs at least one GLB part"
@@ -329,6 +349,7 @@ pub fn capture_party(
         parts,
         wings,
         null_motions: definition.null_motions,
+        weapon_prop: definition.weapon_prop,
     };
     ensure!(!cancelled(), "party preparation cancelled");
     Ok((definition.victory, party))

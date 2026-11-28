@@ -511,8 +511,7 @@ impl ModelDefinition {
         source: &resonance_content::secondary_motion::Definition,
     ) -> Vec<PoseAttraction> {
         source
-            .chains
-            .iter()
+            .active()
             .map(|chain| PoseAttraction {
                 name: chain.name.clone(),
                 gain: chain.pose_attraction,
@@ -566,6 +565,19 @@ impl ModelDefinition {
     ) -> Result<Vec<crate::MeleeAnchor>> {
         use resonance_content::battle_action::ContactAttachments;
         let groups = match attachments {
+            ContactAttachments::BodyJoint(name) => {
+                let bone = self
+                    .skeleton
+                    .bones
+                    .iter()
+                    .position(|bone| &bone.name == name)
+                    .with_context(|| format!("missing melee body joint {name}"))?;
+                return Ok(vec![crate::MeleeAnchor {
+                    group: None,
+                    resource: self.resource,
+                    bone: bone.try_into()?,
+                }]);
+            }
             ContactAttachments::BodyBone(bone) => {
                 ensure!(
                     usize::from(*bone) < self.skeleton.bones.len(),
@@ -884,13 +896,13 @@ struct Clock {
 }
 
 pub(crate) fn valid_animation_rate(rate: f32) -> bool {
-    rate == 0. || (0.01..=4.).contains(&rate.abs())
+    rate == 0. || (0.005..=4.).contains(&rate.abs())
 }
 
 impl Clock {
     fn new(play: Playback, end: f32, blend: u8) -> Result<Self> {
         ensure!(
-            // At 30 clip frames/second: at most two minutes, with 0.02–8x playback.
+            // At 30 clip frames/second: at most two minutes, with 0.01–8x playback.
             // Zero holds a pose. These bounds keep ordinary f32 addition advancing.
             end > 0.
                 && end <= 30. * 120.
@@ -1151,7 +1163,7 @@ impl AnimatedPose {
         }
         if blending {
             sampled = if track.is_some() {
-                pose::BonePose::complete(self.blend_from[bone].value().mix(sampled.value(), weight))
+                sampled.blended(self.blend_from[bone].value().mix(sampled.value(), weight))
             } else {
                 self.local[bone]
             };
@@ -1202,7 +1214,10 @@ impl AnimatedPose {
     ) -> Result<(pose::Palette, [f32; 3])> {
         let mut local = Self::local_values(&self.local);
         let root = Self::suppress_root(&mut local[0], suppress_root);
-        Ok((pose::Palette::new(skeleton, local)?, root))
+        Ok((
+            pose::Palette::new(skeleton, local)?.with_hidden(pose::hidden_joints(&self.local)),
+            root,
+        ))
     }
 
     fn local_values(sampled: &[pose::BonePose]) -> Vec<pose::LocalPose> {
@@ -2251,7 +2266,7 @@ impl Model {
         carried_advance: bool,
         secondary_advance: bool,
         draw_offset: [f32; 3],
-        local: Vec<pose::LocalPose>,
+        local: (Vec<pose::LocalPose>, Vec<usize>),
     ) -> Result<()> {
         self.present_body(actor, Some(secondary_advance), draw_offset, local)?;
         for weapon in &mut self.weapons {
@@ -2260,7 +2275,7 @@ impl Model {
         Ok(())
     }
 
-    fn local_targets(&self, use_rest_targets: bool) -> Vec<pose::LocalPose> {
+    fn local_targets(&self, use_rest_targets: bool) -> (Vec<pose::LocalPose>, Vec<usize>) {
         let parts;
         let sampled = if self.parts.is_empty() {
             &self.animation.local
@@ -2288,7 +2303,7 @@ impl Model {
             let value = &mut local[usize::from(bone)];
             *value = value.with_scale(scale);
         }
-        local
+        (local, pose::hidden_joints(sampled))
     }
 
     fn present_body(
@@ -2296,13 +2311,14 @@ impl Model {
         actor: &Actor,
         secondary_advance: Option<bool>,
         draw_offset: [f32; 3],
-        mut local: Vec<pose::LocalPose>,
+        (mut local, hidden): (Vec<pose::LocalPose>, Vec<usize>),
     ) -> Result<()> {
         let root =
             AnimatedPose::suppress_root(&mut local[0], self.definition.suppress_root_translation);
         let definition = Arc::as_ptr(&self.definition) as usize;
         let cached = self.palette.as_ref().and_then(|(owner, key, palette)| {
             (*owner == definition
+                && palette.hidden == hidden
                 && key.len() == local.len()
                 && key.iter().zip(&local).all(|(a, b)| a.same_bits(b)))
             .then(|| palette.clone())
@@ -2310,10 +2326,10 @@ impl Model {
         let palette = match cached {
             Some(palette) => palette,
             None => {
-                let palette = Arc::new(pose::Palette::new(
-                    &self.definition.skeleton,
-                    local.clone(),
-                )?);
+                let palette = Arc::new(
+                    pose::Palette::new(&self.definition.skeleton, local.clone())?
+                        .with_hidden(hidden),
+                );
                 self.palette = Some((definition, local, palette.clone()));
                 palette
             }
@@ -2442,6 +2458,7 @@ impl ModelSampler {
         // Apply scene controllers to the displayed targets, leaving the authored blend source intact.
         let mut local = model.local_targets(true);
         for (index, (value, bone)) in local
+            .0
             .iter_mut()
             .zip(&model.definition.skeleton.bones)
             .enumerate()

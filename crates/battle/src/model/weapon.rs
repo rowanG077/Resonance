@@ -1019,6 +1019,7 @@ mod tests {
                     bone: 0,
                     nodes: vec![std::sync::Arc::new(
                         resonance_content::animation::NodeTrack {
+                            visibility: None,
                             bind: resonance_content::animation::Transform::default(),
                             translation: Some(Channel {
                                 times: vec![0., 4. / 30.],
@@ -1209,6 +1210,7 @@ mod tests {
             bone: 0,
             nodes: vec![std::sync::Arc::new(
                 resonance_content::animation::NodeTrack {
+                    visibility: None,
                     bind: resonance_content::animation::Transform::default(),
                     translation: Some(curve(vec![[1., 2., 3.], [21., 2., 3.]])),
                     rotation: None,
