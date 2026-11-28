@@ -6,7 +6,7 @@ fn preparation_binds_gameplay_and_distinct_effect_banks() -> Result<()> {
     let files = files();
     let mut table = resonance_content::battle_rules::projectiles(&files)?;
     let row = &mut table.records[0];
-    row.birth_effect.bank = 2;
+    row.bindings.birth_effect.bank = 2;
     row.contact.clashes = true;
     row.contact.recoil_direction = resonance_battle::RecoilDirection::Travel;
     let mut hit = fixture_hit();
@@ -53,7 +53,7 @@ fn preparation_rejects_unsupported_gameplay() -> Result<()> {
     let bank = fixture_effect(&files, vec![])?;
     for edit in [
         |row: &mut resonance_content::battle_projectile::Projectile| {
-            row.unsupported_reason = Some("unsupported projectile".into());
+            row.bindings.unsupported_reason = Some("unsupported projectile".into());
         },
         |row: &mut resonance_content::battle_projectile::Projectile| {
             row.motion.velocity_jitter[0] = f32::NAN

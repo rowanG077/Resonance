@@ -1,0 +1,434 @@
+//! Shared party/enemy preparation of real named actions and projectile graphs.
+use anyhow::{Context as _, Result, bail, ensure};
+use resonance_battle as engine;
+use resonance_content::{
+    action as source, battle_action::ActionPose, battle_normal::Event, prepared::Files, sound,
+};
+use std::{collections::BTreeMap, sync::Arc};
+
+#[derive(Default)]
+pub struct MotionBindings(
+    BTreeMap<
+        (engine::ResourceId, source::Key, String),
+        (u16, Arc<resonance_content::animation::Motion>),
+    >,
+);
+impl MotionBindings {
+    /// The caller's scene model is cloned before action-local clips are installed.
+    pub fn bind(
+        &mut self,
+        files: &Files,
+        owner: &source::Key,
+        action: &source::Definition,
+        model: &mut Arc<engine::ModelDefinition>,
+    ) -> Result<()> {
+        if action.motions.is_empty() {
+            return Ok(());
+        }
+        let model = Arc::make_mut(model);
+        let bones = model
+            .skeleton
+            .bones
+            .iter()
+            .map(|bone| bone.name.clone())
+            .collect::<Vec<_>>();
+        for (name, motion) in &action.motions {
+            let key = (model.resource, owner.clone(), name.clone());
+            if let Some((slot, motion)) = self.0.get(&key) {
+                ensure!(
+                    model
+                        .motions
+                        .get(slot)
+                        .is_none_or(|current| Arc::ptr_eq(current, motion)),
+                    "action motion slot is occupied"
+                );
+                model.motions.insert(*slot, motion.clone());
+                continue;
+            }
+            let slot = model
+                .motions
+                .keys()
+                .copied()
+                .chain(
+                    self.0
+                        .iter()
+                        .filter(|(key, _)| key.0 == model.resource)
+                        .map(|(_, (slot, _))| *slot),
+                )
+                .max()
+                .map_or(Some(0), |slot| slot.checked_add(1))
+                .context("scene motion slots exhausted")?;
+            let decoded =
+                resonance_content::animation::NamedMotion::decode(&files.read(&motion.file)?)?;
+            let mut prepared = decoded.bind_shared(&bones, &motion.joints)?;
+            if let Some(reference) = &motion.reference {
+                let reference_motion = resonance_content::animation::NamedMotion::decode(
+                    &files.read(&reference.file)?,
+                )
+                .with_context(|| format!("decode reference motion {}", reference.file))?
+                .bind(&bones, &Default::default())?;
+                prepared = Arc::new(
+                    prepared
+                        .resolve_reference(&model.skeleton, &reference_motion, reference.frame)
+                        .with_context(|| {
+                            format!("action {owner} motion {name} reference {}", reference.file)
+                        })?,
+                );
+            }
+            prepared.validate(&model.skeleton)?;
+            model.motions.insert(slot, prepared.clone());
+            self.0.insert(key, (slot, prepared));
+        }
+        Ok(())
+    }
+    fn slot(
+        &self,
+        model: &engine::ModelDefinition,
+        owner: &source::Key,
+        name: &str,
+    ) -> Result<u16> {
+        self.0
+            .get(&(model.resource, owner.clone(), name.to_owned()))
+            .map(|(slot, _)| *slot)
+            .with_context(|| format!("action {owner} has no bound motion {name}"))
+    }
+}
+
+pub struct Context<'a> {
+    pub files: &'a Files,
+    pub owner: &'a source::Key,
+    pub model: Option<&'a engine::ModelDefinition>,
+    pub motions: &'a MotionBindings,
+    pub recoil: &'a super::recoil::Parameters,
+    pub sound: &'a mut dyn FnMut(&sound::Key, sound::Role) -> Result<engine::Sound>,
+    pub effect: &'a mut dyn FnMut(&source::EffectKey) -> Result<engine::EffectAppearance>,
+    pub threat: Option<engine::CastingThreat>,
+    pub voices: bool,
+}
+impl Context<'_> {
+    fn local_pose(&self, pose: &ActionPose<String>) -> Result<ActionPose> {
+        pose.clone().try_map(|name| {
+            self.motions.slot(
+                self.model.context("action pose has no owner model")?,
+                self.owner,
+                &name,
+            )
+        })
+    }
+    fn pose(&self, pose: ActionPose) -> Result<engine::AttackPose> {
+        let duration = self
+            .model
+            .and_then(|model| model.motions.get(&pose.clip))
+            .context("action motion is not prepared")?
+            .duration_frames;
+        ensure!(
+            pose.start <= duration && pose.end.is_none_or(|end| end <= duration),
+            "action pose exceeds its decoded motion"
+        );
+        super::model::action_pose(self.model, pose).context("action motion is not prepared")
+    }
+    fn hit(&mut self, source: &source::Hit) -> Result<engine::HitRule> {
+        let mut hit = super::hit::rules(source, self.recoil)?;
+        hit.effect = source
+            .effect
+            .as_ref()
+            .map(|key| (self.effect)(key))
+            .transpose()?;
+        hit.sound = source
+            .sound
+            .as_ref()
+            .map(|key| (self.sound)(key, sound::Role::Effect))
+            .transpose()?;
+        Ok(hit)
+    }
+    fn feedback(&mut self, source: &source::Feedback) -> Result<engine::ProjectileContactFeedback> {
+        Ok(engine::ProjectileContactFeedback {
+            appearance: (self.effect)(&source.effect)?,
+            on_guard: source.on_guard,
+            sound: source
+                .sound
+                .as_ref()
+                .map(|key| (self.sound)(key, sound::Role::Effect))
+                .transpose()?,
+        })
+    }
+    pub fn projectile(
+        &mut self,
+        key: &source::ProjectileKey,
+    ) -> Result<Arc<engine::ProjectileDefinition>> {
+        let catalogue = self.files.catalogue::<source::Projectile>()?;
+        let chain = source::Projectile::rebound_chain(catalogue, key)?;
+        let mut bindings = Vec::with_capacity(chain.len());
+        for (_, doc) in chain {
+            let refs = &doc.bindings;
+            let hit = self.hit(&refs.hit)?;
+            let effects = engine::ProjectileEffects {
+                trail: refs
+                    .trail
+                    .as_ref()
+                    .map(|(key, interval)| -> Result<_> { Ok(((self.effect)(key)?, *interval)) })
+                    .transpose()?,
+                ground: refs.ground.as_ref().map(&mut self.effect).transpose()?,
+                contact: refs
+                    .feedback
+                    .as_ref()
+                    .map(|feedback| self.feedback(feedback))
+                    .transpose()?,
+                ..Default::default()
+            };
+            bindings.push((doc, hit, effects));
+        }
+        // Bind on the way back from the last rebound, keeping each child's birth effects first.
+        let mut rebound = None;
+        for (doc, hit, mut effects) in bindings.into_iter().rev() {
+            effects.rebound_projectile = rebound;
+            let refs = &doc.bindings;
+            let birth = refs.birth.as_ref().map(&mut self.effect).transpose()?;
+            rebound = Some(Arc::new(engine::ProjectileDefinition::from_document(
+                doc,
+                refs.offset,
+                hit,
+                refs.hit.cooldown,
+                birth,
+                effects,
+            )));
+        }
+        let root = rebound.context("missing selected projectile")?;
+        root.validate()?;
+        Ok(root)
+    }
+    /// NativeRecipe is dispatched explicitly by the caller with its declared native role.
+    pub fn prepare(
+        &mut self,
+        action: &source::Definition,
+        tp_cost: u16,
+    ) -> Result<engine::ActionDefinition> {
+        use source::Execution;
+        let execution = match &action.execution {
+            Execution::NativeRecipe { .. }
+            | Execution::NativeNormal { .. }
+            | Execution::NativeUnisonOpener { .. }
+            | Execution::NativeEnemy { .. } => {
+                bail!("native recipe requires the declared native-role preparer")
+            }
+            Execution::Martial(attack) => engine::ActionExecution::Attack(self.martial(attack)?),
+            Execution::Spell(spell) => {
+                engine::ActionExecution::Casting(Arc::new(self.casting(spell)?))
+            }
+        };
+        Ok(engine::ActionDefinition {
+            normal: None,
+            tp_cost,
+            execution,
+        })
+    }
+    fn martial(&mut self, source: &source::Martial) -> Result<engine::PreparedAttack> {
+        // Resolve local names before applying the same completion-relative native timing rules.
+        let model = self
+            .model
+            .context("martial action requires its owner model")?;
+        let mut timeline = source
+            .events
+            .iter()
+            .cloned()
+            .map(|(at, event)| {
+                Ok((
+                    at,
+                    event.try_map_motion(|name| self.motions.slot(model, self.owner, &name))?,
+                ))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let poses = source
+            .pose_sequence
+            .iter()
+            .map(|step| {
+                Ok(resonance_content::battle_martial::PoseStep {
+                    start: step.start,
+                    pose: self.local_pose(&step.pose)?,
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let (end_at, chain_at) = super::martial::authored::resolve_pose_sequence(
+            (!poses.is_empty()).then_some(poses),
+            &mut timeline,
+            source.duration,
+            source.chain_at,
+            |clip| {
+                model
+                    .motions
+                    .get(&clip)
+                    .map(|motion| motion.duration_frames)
+            },
+        )?;
+        let mut events = Vec::new();
+        for (at, event) in &timeline {
+            let event = match event {
+                Event::Pose(pose) => engine::AttackEvent::Pose(self.pose(*pose)?),
+                Event::Contact(contact) => {
+                    let volume = super::hit::volume(contact, |attachments| {
+                        model.contact_anchors(attachments)
+                    })?;
+                    super::hit::contact(contact.duration, volume, self.hit(&contact.hit)?)
+                }
+                Event::Projectile {
+                    member,
+                    hit,
+                    feedback,
+                } => {
+                    let mut projectile = self.projectile(member)?;
+                    if let Some(hit) = hit {
+                        let contact = Arc::make_mut(&mut projectile)
+                            .contact
+                            .as_mut()
+                            .context("projectile override has no contact")?;
+                        contact.replace_hit(self.hit(hit)?, hit.cooldown);
+                    }
+                    if let Some(feedback) = feedback {
+                        Arc::make_mut(&mut projectile).effects.contact =
+                            Some(self.feedback(feedback)?);
+                    }
+                    projectile.validate()?;
+                    engine::AttackEvent::Projectile(projectile)
+                }
+                Event::Effect(key) => engine::AttackEvent::ActionEffect {
+                    appearance: (self.effect)(key)?,
+                    origin: engine::AttackOrigin::ActorRoot,
+                },
+                Event::Sound(key) => {
+                    engine::AttackEvent::Sound(Some((self.sound)(key, sound::Role::Effect)?))
+                }
+                Event::Voice(Some(key)) if self.voices => engine::AttackEvent::Voice {
+                    sound: (self.sound)(key, sound::Role::ActionVoice)?,
+                    priority: engine::VoicePriority::Action,
+                },
+                Event::Voice(_) => continue,
+                Event::Throw {
+                    slot,
+                    flight,
+                    radius,
+                    hit,
+                } => engine::AttackEvent::Throw(Arc::new(super::normal::flight(
+                    *slot,
+                    *flight,
+                    *radius,
+                    self.hit(hit)?,
+                ))),
+                other => super::normal::movement_event(other)?,
+            };
+            events.push((*at, event));
+        }
+        Ok(engine::PreparedAttack {
+            events,
+            recovery: source.recovery,
+            chain_at,
+            ..engine::PreparedAttack::new(end_at)
+        })
+    }
+    fn casting(&mut self, spell: &source::Spell) -> Result<engine::CastingDefinition> {
+        let projectiles = spell
+            .projectiles
+            .iter()
+            .map(|shot| {
+                Ok(engine::SpellProjectile {
+                    at: shot.at,
+                    definition: self.projectile(&shot.projectile)?,
+                    origin_offset: shot.offset,
+                    launch: engine::SpellLaunch::Live,
+                })
+            })
+            .collect::<Result<_>>()?;
+        let effects = spell
+            .effects
+            .iter()
+            .map(|(at, key)| {
+                Ok(engine::SpellEffect {
+                    at: *at,
+                    appearance: (self.effect)(key)?,
+                    placement: engine::SpellEffectPlacement::Scene([0.; 3]),
+                    deferred: false,
+                    captured_heading_offset: Some(0.),
+                })
+            })
+            .collect::<Result<_>>()?;
+        let recovery = spell
+            .benefits
+            .iter()
+            .map(|(at, benefit)| engine::SpellRecovery {
+                at: *at,
+                duration: 1,
+                targets: engine::RecoveryTargets::Target,
+                benefit: match *benefit {
+                    source::Benefit::Hp { percent } => engine::SpellBenefit::Hp(percent),
+                    source::Benefit::Tp { amount } => engine::SpellBenefit::Tp(amount),
+                    source::Benefit::Haste { percent, updates } => {
+                        engine::SpellBenefit::Haste { percent, updates }
+                    }
+                    source::Benefit::CureAll => {
+                        engine::SpellBenefit::Cure(engine::conditions::Cure::All)
+                    }
+                },
+                effect: None,
+                effect_placement: Default::default(),
+                flash: None,
+            })
+            .collect();
+        let release = engine::PreparedSpell {
+            sounds: spell
+                .sounds
+                .iter()
+                .map(|(at, key)| Ok((*at, (self.sound)(key, sound::Role::Effect)?)))
+                .collect::<Result<_>>()?,
+            summon: None,
+            policy: engine::SpellPolicy::Static,
+            projectiles,
+            effects,
+            recovery,
+            origin: match spell.origin {
+                source::Origin::Caster => engine::SpellOrigin::Caster,
+                source::Origin::CasterRoot => engine::SpellOrigin::CasterRoot,
+                source::Origin::Target { toward_caster } => {
+                    engine::SpellOrigin::GroundAtRelease { toward_caster }
+                }
+                source::Origin::Fixed { position } => engine::SpellOrigin::SceneFixed { position },
+            },
+            transition_ticks: 0,
+            stage_tint: None,
+            camera: None,
+            duration: spell.duration,
+            startup: None,
+            sound: None,
+        };
+        let release_pose = engine::CastReleasePose::Authored(
+            spell
+                .release_pose
+                .as_ref()
+                .map(|pose| self.pose(self.local_pose(pose)?))
+                .transpose()?,
+        );
+        Ok(engine::CastingDefinition {
+            release_voice: spell
+                .voice
+                .as_ref()
+                .filter(|_| self.voices)
+                .map(|key| (self.sound)(key, sound::Role::ActionVoice))
+                .transpose()?,
+            armor: None,
+            duration: u32::from(spell.cast_ticks),
+            incantation_lead: None,
+            fixed_timing: spell.fixed_timing,
+            profile_ticks: i16::try_from(spell.cast_ticks)
+                .context("casting ticks exceed supported range")?,
+            spell_ticks: 0,
+            recovery: u32::from(spell.recovery_ticks),
+            chant: spell
+                .chant
+                .iter()
+                .map(|(at, pose)| Ok((*at, self.pose(self.local_pose(pose)?)?)))
+                .collect::<Result<_>>()?,
+            release_pose,
+            hide_primary_weapons: false,
+            release: Arc::new(release),
+            threat: self.threat,
+        })
+    }
+}
