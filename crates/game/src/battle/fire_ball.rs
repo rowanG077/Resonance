@@ -1,34 +1,30 @@
 //! Resolve the Fire Ball release and its projectile resources.
-use super::EffectResource;
+use super::{EffectResource, recoil};
 use anyhow::{Context, Result};
 use resonance_content::{battle_projectile, prepared::Files};
-
-pub const CATALOGUE: u16 = 66;
-pub const KNIGHT_CATALOGUE: u16 = 213;
+use symphonia_constants::ResidentProjectile;
+use symphonia_constants::TechniqueEffect;
 
 pub fn prepare(
     files: &Files,
+    recoil: &recoil::Parameters,
     projectiles: &battle_projectile::Table,
+    rule: &battle_projectile::ResidentSpell,
     bank: &EffectResource,
     resources: &mut super::ActionResources,
     sound: Option<resonance_battle::Sound>,
 ) -> Result<resonance_battle::PreparedSpell> {
-    let row = projectiles
-        .records
-        .get(3)
-        .context("missing Fire Ball projectile artwork")?;
+    let row = projectiles.resident(ResidentProjectile::FireBall)?;
     let launch = projectiles
         .fire_ball
         .as_ref()
         .context("missing Fire Ball launch parameters")?;
-    let rule = super::resident_spells::rule(projectiles, 204)?;
-    let recoil = super::recoil::Parameters::load(files)?;
-    let hit = super::hit::authored(&rule.hit, &recoil)?;
+    let hit = super::hit::authored(&rule.hit, recoil)?;
     let mut projectile = resources.projectile(files, row, hit, &[(1, bank)])?;
     if let Some(contact) = std::sync::Arc::make_mut(&mut projectile).contact.as_mut() {
         contact.cooldown = rule.hit.cooldown;
     }
-    let startup = resources.effect_member(bank, 23)?;
+    let startup = resources.effect_member(bank, TechniqueEffect::FireBall.raw())?;
     Ok(resonance_battle::PreparedSpell {
         projectiles: [4, 12, 20]
             .into_iter()
