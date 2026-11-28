@@ -232,10 +232,12 @@ impl State {
                         .map(|bone| pose::sample_bone(bone.bind, None, 0.))
                         .collect::<Result<Vec<_>>>()?
                 };
+                let hidden = pose::hidden_joints(&local);
                 let bones = pose::Palette::new(
                     &self.source.skeleton,
                     local.into_iter().map(|bone| bone.value()).collect(),
-                )?;
+                )?
+                .with_hidden(hidden);
                 let mut tint = if self.source.inherit_tint {
                     body.tint
                 } else {
@@ -370,6 +372,7 @@ mod tests {
                 bone: 0,
                 nodes: vec![std::sync::Arc::new(
                     resonance_content::animation::NodeTrack {
+                        visibility: None,
                         bind: resonance_content::animation::Transform::default(),
                         translation: Some(Channel {
                             times: (vec![0., 30.])

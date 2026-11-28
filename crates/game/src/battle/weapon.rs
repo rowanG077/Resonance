@@ -5,6 +5,7 @@ use resonance_battle::{
     WeaponTextureAnimation,
 };
 use resonance_content::{
+    ScenePart,
     battle_model::{AttachmentAnimation, AttachmentTextureAnimation, ModelPart},
     prepared::Files,
 };
@@ -87,10 +88,10 @@ fn layers(
                 .unwrap_or(&rig.skeleton);
             let texture_animation = animation
                 .map(|animation| {
-                    texture_animation(
+                    layer_texture_animation(
                         animation,
                         part.layer_skeletons.contains_key(&layer.scene.resource),
-                        layer.scene.textures.len(),
+                        &layer.scene,
                     )
                 })
                 .transpose()?
@@ -141,16 +142,12 @@ fn layers(
         .collect()
 }
 
-fn texture_animation(
+fn layer_texture_animation(
     animation: &AttachmentAnimation,
     independent: bool,
-    texture_count: usize,
+    scene: &ScenePart,
 ) -> Result<Option<WeaponTextureAnimation>> {
-    let Some(channel) = (if independent {
-        &animation.independent
-    } else {
-        &animation.primary
-    }) else {
+    let Some(channel) = animation.texture_for_layer(scene, independent) else {
         return Ok(None);
     };
     let (texture, prepared) = match channel {
@@ -193,7 +190,7 @@ fn texture_animation(
         }
     };
     ensure!(
-        texture < texture_count,
+        texture < scene.textures.len(),
         "weapon texture animation binding is missing"
     );
     Ok(Some(prepared))
@@ -266,6 +263,9 @@ mod tests {
             "primary":{"kind":"scroll","texture":1,"step_milli_uv":[80,0],"offset_milli_uv":[-128,4]},
             "independent":{"kind":"scroll","texture":2,"step_milli_uv":[0,-12],"offset_milli_uv":[7,-9]}
         }))?;
+        let mut scene: ScenePart = serde_json::from_value(serde_json::json!({
+            "mesh":"weapon.glb", "textures":["a.ktx2", "b.ktx2", "c.ktx2"]
+        }))?;
         for (independent, expected) in [
             (false, (1, [-128, 4], [80, 0])),
             (true, (2, [7, -9], [0, -12])),
@@ -274,17 +274,19 @@ mod tests {
                 texture,
                 initial,
                 step,
-            }) = texture_animation(&animation, independent, 3)?
+            }) = layer_texture_animation(&animation, independent, &scene)?
             else {
                 panic!("missing scroll channel")
             };
             assert_eq!((texture, initial, step), expected);
-            assert!(texture_animation(&animation, independent, expected.0).is_err());
+            scene.textures.truncate(expected.0);
+            assert!(layer_texture_animation(&animation, independent, &scene).is_err());
+            scene.textures.resize(3, String::new());
         }
         animation.primary = None;
-        assert!(texture_animation(&animation, false, 0)?.is_none());
-        assert!(texture_animation(&animation, true, 3)?.is_some());
-        assert!(texture_animation(&AttachmentAnimation::default(), true, 0)?.is_none());
+        assert!(layer_texture_animation(&animation, false, &scene)?.is_none());
+        assert!(layer_texture_animation(&animation, true, &scene)?.is_some());
+        assert!(layer_texture_animation(&AttachmentAnimation::default(), true, &scene)?.is_none());
         Ok(())
     }
 
@@ -293,6 +295,9 @@ mod tests {
         let animation: AttachmentAnimation = serde_json::from_value(serde_json::json!({
             "primary":{"kind":"atlas", "rows":4, "ticks_per_frame":9, "frames":[0,1,2,3,2,1]},
             "independent":{"kind":"atlas", "rows":4, "ticks_per_frame":6}
+        }))?;
+        let mut scene: ScenePart = serde_json::from_value(serde_json::json!({
+            "mesh":"weapon.glb", "textures":["atlas.ktx2"]
         }))?;
         for (independent, expected_ticks, expected_order) in [
             (false, 9, vec![0, 1, 2, 3, 2, 1]),
@@ -303,7 +308,7 @@ mod tests {
                 rows,
                 ticks_per_frame,
                 order,
-            }) = texture_animation(&animation, independent, 1)?
+            }) = layer_texture_animation(&animation, independent, &scene)?
             else {
                 panic!("missing weapon atlas");
             };
@@ -312,7 +317,8 @@ mod tests {
                 (0, 4, expected_ticks, expected_order)
             );
         }
-        assert!(texture_animation(&animation, false, 0).is_err());
+        scene.textures.clear();
+        assert!(layer_texture_animation(&animation, false, &scene).is_err());
         assert!(
             serde_json::from_value::<AttachmentAnimation>(serde_json::json!({
                 "primary":{"kind":"atlas", "rows":4, "ticks_per_frame":0}

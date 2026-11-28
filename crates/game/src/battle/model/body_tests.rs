@@ -164,11 +164,15 @@ fn snapshot() -> Result<(Files, Monster, Enemy)> {
             guard_speed: 3.,
             light_vertical_scale: 1.15,
             heavy_vertical_scale: 0.75,
+            guard_recovery: resonance_content::battle_recoil::GuardRecovery {
+                base_chance: 75,
+                variation: 4,
+                position_bonuses: [0, 0, 5, 25, 10, 10, 10],
+            },
             default_guard_recovery_bonuses: [(1, 0), (2, 5), (3, 25), (4, 10)]
                 .into_iter()
                 .map(|(id, bonus)| (source::character(id), bonus))
                 .collect(),
-            default_guard_recovery_bonus: 0,
         })?
         .into(),
     );
@@ -215,7 +219,8 @@ fn snapshot() -> Result<(Files, Monster, Enemy)> {
     let entry = resonance_content::battle_enemy::document::Entry {
         monster: monster_key.clone(),
         rules: resonance_content::battle_enemy::document::Rules {
-            sword_dancer: false,
+            variant_changes: Vec::new(),
+            periodic_spell: None,
             body_collider: battle_profile::StandingCollider {
                 radius: 35.,
                 height: 160.,
@@ -284,19 +289,21 @@ fn body_spacing_uses_scaled_body_markers_without_hurt_only_bones() -> Result<()>
     let (_, _, mut source) = snapshot()?;
     source.body.skeleton.bones[0].name = "Mo07one_tail05".into();
     source.body.skeleton.bones[1].name = "dm3_Bone_head".into();
-    let spheres = marker_spheres(&source.body.skeleton, 1.5, &[b"mo"])?;
+    let mut radii = BTreeMap::new();
+    let spheres = marker_spheres(&source.body.skeleton, &radii, 1.5, &[b"mo"])?;
     assert_eq!(spheres.len(), 1);
     assert_eq!(spheres[0].bone, 0);
     assert_eq!(spheres[0].radius, 105.);
-    let reception = marker_spheres(&source.body.skeleton, 1.5, &[b"mo", b"dm"])?;
+    radii.insert("Mo07one_tail05".to_owned(), 90.);
+    let reception = marker_spheres(&source.body.skeleton, &radii, 1.5, &[b"mo", b"dm"])?;
     assert_eq!(reception.len(), 2);
-    assert_eq!(reception[0].radius, 105.);
+    assert_eq!(reception[0].radius, 135.);
     assert_eq!((reception[1].bone, reception[1].radius), (1, 45.));
 
     source.body.skeleton.bones[0].name = "mon_hair".into();
-    assert!(marker_spheres(&source.body.skeleton, 1.5, &[b"mo"])?.is_empty());
+    assert!(marker_spheres(&source.body.skeleton, &radii, 1.5, &[b"mo"])?.is_empty());
     source.body.skeleton.bones[0].name = "mo16_Bone_body".into();
-    assert!(marker_spheres(&source.body.skeleton, 1.5, &[b"mo"]).is_err());
+    assert!(marker_spheres(&source.body.skeleton, &radii, 1.5, &[b"mo"]).is_err());
     Ok(())
 }
 

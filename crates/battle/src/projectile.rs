@@ -739,19 +739,20 @@ impl Projectile {
     }
 
     pub fn hit(&mut self, actor: ActorId, guarded: bool) {
-        if !self.contact_received && self.definition.effects.rebound_projectile.is_some() {
-            self.rebound_target = Some(actor);
+        if !self.contact_received {
+            if self.definition.effects.rebound_projectile.is_some() {
+                self.rebound_target = Some(actor);
+            }
+            // Pinion checks the guard bit on first contact, then rolls against
+            // the launch target even if a different actor intercepted the shot.
+            if !guarded && self.definition.effects.seal.is_some() {
+                self.seal_target = Some(self.frame.target);
+            }
         }
         self.cooldowns[actor.index()] = self.definition.contact.as_ref().unwrap().cooldown;
         self.hits[actor.index()] = self.hits[actor.index()].saturating_add(1);
         self.contact_received = true;
         self.deflected |= guarded;
-    }
-
-    pub fn seal_contact(&mut self, actor: ActorId, effective: bool) {
-        if !self.contact_received && effective && self.definition.effects.seal.is_some() {
-            self.seal_target = Some(actor);
-        }
     }
 
     pub fn take_seal(&mut self) -> Option<(ActorId, crate::SealDefinition)> {
@@ -817,6 +818,47 @@ mod tests {
             },
             3,
         )
+    }
+
+    #[test]
+    fn floor_origin_preserves_airborne_owner_horizontal_placement_and_offset() -> Result<()> {
+        for (origin, height) in [
+            (ProjectileOrigin::Actor, 110.),
+            (ProjectileOrigin::ActorFloor, -10.),
+        ] {
+            let mut owner = crate::tests::actor(crate::Side::Party);
+            owner.position = [100., 120., 50.];
+            owner.heading = -90.;
+            let target = crate::tests::actor(crate::Side::Enemy);
+            let mut battle = crate::tests::prepared(vec![owner, target], 1).finish()?;
+            let mut definition = instance(
+                [0., -5., 5.],
+                ProjectileMotion {
+                    origin,
+                    ..Default::default()
+                },
+            )
+            .definition;
+            Arc::make_mut(&mut definition).offset = [0., -10., 10.];
+            let id = battle.emit(
+                definition,
+                ActionId(1),
+                ActorId(0),
+                ActorId(1),
+                [100., 120., 50.],
+            )?;
+            crate::tests::assert_vector_close(
+                battle.projectiles[&id].frame.position,
+                [90., height, 50.],
+                0.0001,
+            );
+            crate::tests::assert_vector_close(
+                battle.projectiles[&id].velocity,
+                [-5., -5., 0.],
+                0.0001,
+            );
+        }
+        Ok(())
     }
 
     #[test]
