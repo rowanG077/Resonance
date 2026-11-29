@@ -2,6 +2,7 @@
 use resonance_battle::EffectAppearance;
 use resonance_content::battle_effect::Tints;
 use std::collections::BTreeSet;
+use symphonia_constants::CommonEffect;
 
 #[derive(Debug, Clone, Copy)]
 pub struct ContactElementFeedback {
@@ -45,7 +46,7 @@ pub fn prepare(
         resource: common_resource,
         member,
     };
-    let mut members = BTreeSet::from([0, 1, 2, 11, 12, 16, 47]);
+    let mut members = BTreeSet::new();
     // Prepare all elements because equipment can change them during battle.
     let elements = std::array::from_fn(|index| {
         let member = u16::from(source.contact_effects[index]);
@@ -57,15 +58,19 @@ pub fn prepare(
             color: source.contact_colors[index][..3].try_into().unwrap(),
         }
     });
+    let mut contact = |effect: CommonEffect| {
+        members.insert(effect.raw());
+        appearance(effect.raw())
+    };
     (
         ContactArt {
-            ordinary: appearance(11),
-            compact_impact: appearance(12),
-            guard: appearance(1),
-            repeated_guard: appearance(2),
-            critical: appearance(16),
-            guard_break: appearance(0),
-            overlimit: appearance(47),
+            ordinary: contact(CommonEffect::Impact),
+            compact_impact: contact(CommonEffect::CompactImpact),
+            guard: contact(CommonEffect::Guard),
+            repeated_guard: contact(CommonEffect::RepeatedGuard),
+            critical: contact(CommonEffect::Critical),
+            guard_break: contact(CommonEffect::GuardBreak),
+            overlimit: contact(CommonEffect::OverLimitContact),
             elements,
         },
         members.into_iter().collect(),
