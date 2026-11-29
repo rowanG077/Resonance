@@ -4,4 +4,4 @@ prs: []
 ---
 
 # Fixed
-Moving away from a rustling bush in Gaoracchia Forest no longer returns you to the title screen.
+Walking away from the rustling bush in Gaoracchia Forest now resets its clearing timer and no longer sends you to the title screen.

@@ -1630,8 +1630,7 @@ impl NativeHost<'_> {
             | NativeCall::CreateAreaTrigger
             | NativeCall::CreateConfirmedTriangleTrigger
             | NativeCall::CreateConfirmedAreaTrigger => {
-                // A script can keep registering the same proximity trigger while
-                // the player moves. Occupied slots remain live until removed.
+                // Keep existing triggers active until the script removes them.
                 if self.world.triggers.len() >= 200 {
                     return Ok(NativeResult::Continue(None));
                 }
