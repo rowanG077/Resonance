@@ -1630,10 +1630,10 @@ impl NativeHost<'_> {
             | NativeCall::CreateAreaTrigger
             | NativeCall::CreateConfirmedTriangleTrigger
             | NativeCall::CreateConfirmedAreaTrigger => {
-                require(
-                    self.world.triggers.len() < 200,
-                    "field trigger limit exceeded",
-                )?;
+                // Keep existing triggers active until the script removes them.
+                if self.world.triggers.len() >= 200 {
+                    return Ok(NativeResult::Continue(None));
+                }
                 let confirmed = matches!(
                     op,
                     NativeCall::CreateScriptRecordVariant
