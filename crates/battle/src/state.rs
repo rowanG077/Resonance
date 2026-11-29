@@ -1772,7 +1772,7 @@ impl Battle {
         self.ledger
             .advance(self.phase() == crate::BattlePhase::Combat);
         if !opening
-            && !self.unison.active()
+            && self.unison.camera().is_none()
             && self.phase() != crate::BattlePhase::Results
             && !self.terminal.ordinary_camera_finished
             && let Some(camera) = &mut self.camera
@@ -1783,12 +1783,14 @@ impl Battle {
             } else {
                 self.step_camera(if self.clock.feedback_paused() {
                     crate::camera::Update::Held
+                } else if let Some(update) = self.unison.camera_update() {
+                    update
                 } else if let BattleClock::Learning(actor) = self.clock {
-                    crate::camera::Update::Spell(actor)
+                    crate::camera::Update::CloseUp(actor)
                 } else if let Some(volley) =
                     self.volleys.values().find(|volley| volley.transitioning())
                 {
-                    crate::camera::Update::Spell(volley.actor)
+                    crate::camera::Update::CloseUp(volley.actor)
                 } else {
                     crate::camera::Update::Tracking
                 })?;

@@ -1,4 +1,4 @@
-//! A stored spell temporarily frames its caster, then rejoins ordinary tracking.
+//! An actor close-up eases out of and back into ordinary battle framing.
 use super::{BASE_PITCH, CameraPose, approach_position, sub};
 use crate::distance;
 
@@ -45,11 +45,11 @@ impl Shot {
         }
     }
 
-    pub(super) fn cast(&mut self, caster: [f32; 3], stage_pitch: f32) {
+    pub(super) fn focus_on(&mut self, actor: [f32; 3], stage_pitch: f32) {
         let focus = [
-            caster[0],
+            actor[0],
             (self.zoom + FOCUS_HEIGHT_OFFSET) / FOCUS_HEIGHT_SCALE,
-            caster[2],
+            actor[2],
         ];
         self.step(
             focus,
@@ -59,7 +59,7 @@ impl Shot {
         );
     }
 
-    pub(super) fn return_to(&mut self, ordinary: CameraPose) -> bool {
+    pub(super) fn return_to(&mut self, ordinary: CameraPose) -> Option<CameraPose> {
         let direction = sub(ordinary.eye, ordinary.focus);
         let radius = direction[0].hypot(direction[2]);
         let slope = (direction[1] - EYE_HEIGHT) / radius;
@@ -69,6 +69,12 @@ impl Shot {
             direction[2].atan2(direction[0]),
             slope,
         )
+        .then_some(CameraPose {
+            eye: self.eye,
+            focus: self.focus,
+            radius: self.zoom,
+            ..ordinary
+        })
     }
 
     fn step(&mut self, focus: [f32; 3], radius: f32, bearing: f32, slope: f32) -> bool {
@@ -88,6 +94,6 @@ impl Shot {
         let delta = radius - self.zoom;
         let speed = ZOOM_SPEED + ZOOM_RESPONSE * delta.abs();
         self.zoom += delta.clamp(-speed, speed);
-        placed && delta == 0.
+        placed
     }
 }

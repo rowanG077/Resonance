@@ -27,10 +27,11 @@ pub struct CameraDefinition {
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum Update {
     Tracking,
-    CommandMenu,
+    /// Continue framing while holding yaw and scene timers.
+    PausedTracking,
     Held,
     Selecting(ActorId),
-    Spell(ActorId),
+    CloseUp(ActorId),
 }
 
 // Camera framing uses the same lens as drawing and screen-space controls.
@@ -102,7 +103,7 @@ impl crate::Battle {
         if self.timed_hold.is_some() {
             return Ok(());
         }
-        self.step_camera(Update::CommandMenu)
+        self.step_camera(Update::PausedTracking)
     }
 
     pub(crate) fn step_camera(&mut self, update: Update) -> Result<()> {
@@ -357,11 +358,11 @@ impl Camera {
         if matches!(update, Update::Held) {
             return Ok(());
         }
-        if let Update::Spell(actor) = update {
+        if let Update::CloseUp(actor) = update {
             let shot = self
                 .spell
                 .get_or_insert_with(|| spell::Shot::new(self.pose));
-            shot.cast(actors[actor.index()].position, self.definition.stage_pitch);
+            shot.focus_on(actors[actor.index()].position, self.definition.stage_pitch);
             return self.validate_frame();
         }
         if matches!(update, Update::Selecting(_))
@@ -424,7 +425,8 @@ impl Camera {
             } else {
                 controlled_focus(leader, &actors[target.index()], self.definition.auto_zoom)
             };
-            let focus_distance = distance::length(sub(focus, self.pose.focus));
+            let delta = sub(focus, self.pose.focus);
+            let focus_distance = delta[0].hypot(delta[2]);
             // A newly selected opponent gets a gentler pan while its actor-owned
             // settling interval remains active. Selection holds that interval.
             let response = if target_settling && selected.is_none() {
@@ -512,8 +514,8 @@ impl Camera {
             (focus, radius)
         };
         // The returning shot supplies its own easing toward the new framing.
-        let menu_return = matches!(update, Update::CommandMenu) && self.spell.is_some();
-        if menu_return {
+        let returning = self.spell.is_some();
+        if returning {
             self.pose.focus = focus;
             self.pose.radius = radius;
             self.pending_radius = radius;
@@ -526,21 +528,21 @@ impl Camera {
             desired.place_eye();
             desired.eye
         };
-        if menu_return {
+        if returning {
             self.pose.eye = eye;
         } else {
             self.approach_eye(eye);
         }
         if let Some(shot) = &mut self.spell
-            && shot.return_to(self.pose)
-            && (menu_return || shot.frame().focus == self.pose.focus)
+            && let Some(returned) = shot.return_to(self.pose)
         {
-            if menu_return {
-                // The strip hands the remaining pan back to ordinary tracking.
-                let returned = shot.frame();
-                self.pose.eye = returned.eye;
-                self.pose.focus = returned.focus;
+            // Once the eye catches up, ordinary tracking finishes the pan and zoom.
+            self.pose = returned;
+            if !controlled {
+                // Group framing measures distance along the pitched view, including height.
+                self.pose.radius /= self.pose.pitch.to_radians().cos();
             }
+            self.pending_radius = self.pose.radius;
             self.spell = None;
         }
         // Selection and the caster close-up can move the camera without spending
