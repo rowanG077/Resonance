@@ -48,7 +48,9 @@ pub(crate) fn prepare(id: usize, bytes: &[u8]) -> Result<Cow<'_, [u8]>> {
         Some(FieldId::Meltokio0377) => place_castle_wood,
         Some(FieldId::ToizeValleyMine0413) => reset_boulder_attempt,
         Some(FieldId::Luin0448) => separate_sheena_introduction,
-        Some(FieldId::GaoracchiaForest0515) => separate_hidden_enemy_from_sword_dancer,
+        Some(FieldId::GaoracchiaForest0515) => {
+            |bytes| reset_bush_on_movement(separate_hidden_enemy_from_sword_dancer(bytes)?)
+        }
         Some(FieldId::Niflheim0524) => adjust_niflheim,
         _ => return Ok(Cow::Borrowed(bytes)),
     };
@@ -57,6 +59,56 @@ pub(crate) fn prepare(id: usize, bytes: &[u8]) -> Result<Cow<'_, [u8]>> {
     correction(bytes)
         .map(Cow::Owned)
         .with_context(|| format!("field {id} authored gameplay correction"))
+}
+
+/// Walking away cancels the clearing timer. A new touch starts it again.
+fn reset_bush_on_movement(mut corrected: Vec<u8>) -> Result<Vec<u8>> {
+    const REARM: usize = 0x19bc;
+    const REGISTER_CIRCLE: u16 = 0x0c13;
+    const CLEARING_TIMER: u16 = 0x0854;
+    let header = header(&corrected)?;
+    ensure!(
+        header.code_base() <= REARM && REARM + 16 <= header.auxiliary_offset(),
+        "bush movement branch lies outside script code"
+    );
+    expect_words(
+        &corrected,
+        REARM,
+        &[
+            0x2002,
+            REGISTER_CIRCLE,
+            0x2001,
+            0x0d0f,
+            0x1200,
+            CLEARING_TIMER,
+            0x3001,
+            0x3000,
+        ],
+    )?;
+
+    // Reset before re-arming, as the other proximity bushes do. Tail-call the
+    // existing registration so the moving branch returns to its usual yield.
+    let reset = [
+        0x1200,
+        CLEARING_TIMER,
+        0,
+        0x3010,
+        0x3000,
+        0x2001,
+        REGISTER_CIRCLE,
+    ];
+    let auxiliary = header
+        .auxiliary_words
+        .checked_add(reset.len() as u16)
+        .context("bush correction exceeds script code limit")?;
+    corrected[REARM + 2..REARM + 4]
+        .copy_from_slice(&(header.auxiliary_words - header.code_base_words).to_be_bytes());
+    corrected[4..6].copy_from_slice(&auxiliary.to_be_bytes());
+    corrected.splice(
+        header.auxiliary_offset()..header.auxiliary_offset(),
+        reset.into_iter().flat_map(u16::to_be_bytes),
+    );
+    Ok(corrected)
 }
 
 fn header(bytes: &[u8]) -> Result<symphonia_script::scenario::Header> {
