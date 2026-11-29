@@ -128,9 +128,9 @@ fn contact_recovery_respects_success_capacity_and_small_hits() {
         assert!(cues.iter().any(|cue| matches!(cue, Cue::Hit { .. })));
         assert_eq!(battle.actors[0].tp, expected, "{case} arte={arte} tp={tp}");
     }
-    for (kind, percent, hp, tp, vital) in [
-        (crate::RecoveryKind::Hp, 10, 51, 0, "HP"),
-        (crate::RecoveryKind::Tp, 3, 50, 1, "TP"),
+    for (kind, percent, hp, tp) in [
+        (crate::RecoveryKind::Hp, 10, 51, 0),
+        (crate::RecoveryKind::Tp, 3, 50, 1),
     ] {
         let mut owner = actor(Side::Party);
         owner.tp = 0;
@@ -143,22 +143,27 @@ fn contact_recovery_respects_success_capacity_and_small_hits() {
         crate::tests::attack_mut(Arc::make_mut(&mut prepared.resources.actions.entries[0]))
             .events = vec![
             contact(1, 1, &hit),
-            (3, crate::AttackEvent::Drain { kind, percent }),
+            (
+                3,
+                crate::AttackEvent::Drain {
+                    kind,
+                    percent,
+                    ex_bonus: 0,
+                },
+            ),
         ];
         let mut battle = prepared.finish().unwrap();
         let mut cues = battle.step(request(0)).unwrap().cues;
         for _ in 0..8 {
             cues.extend(battle.step(BattleInput::default()).unwrap().cues);
         }
-        cues.retain(|cue| matches!(cue, Cue::CustomLabel { .. } | Cue::EffectNotice { .. }));
+        cues.retain(|cue| matches!(cue, Cue::ConditionLabel { .. } | Cue::EffectNotice { .. }));
         assert_eq!(
             cues,
-            [Cue::CustomLabel {
+            [Cue::ConditionLabel {
                 actor: ActorId(0),
                 position: label_position,
-                left: "DRAIN".into(),
-                right: vital.into(),
-                duration: 45,
+                kind: crate::conditions::ConditionLabel::Drain(kind),
             }]
         );
         assert_eq!(battle.actors[1].hp, 45);
@@ -363,7 +368,7 @@ fn contact_enters_hurt_and_cancels_pending_attack_events() {
                 ),
                 contact(1, 1, &hit),
                 contact(3, 1, &hit),
-                (3, crate::AttackEvent::Sound(Some(crate::Sound::Stream(1)))),
+                (3, crate::AttackEvent::sound(Some(crate::Sound::Stream(1)))),
             ],
             ..crate::tests::attack(20)
         };

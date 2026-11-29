@@ -48,6 +48,12 @@ impl AttackPose {
     }
 }
 
+impl AttackEvent {
+    pub fn sound(sound: Option<Sound>) -> Self {
+        Self::Sound { sound, priority: 1 }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum AttackEvent {
     /// Emission has its own clock, but interruption cancels its pending births.
@@ -62,6 +68,8 @@ pub enum AttackEvent {
     },
     /// Hold ordinary scene effects while the action schedule continues.
     HoldEffects(u16),
+    /// Gameplay waits while the acting model keeps animating.
+    BattlePause(u16),
     /// Initialize at creation before the ordinary effect update.
     InitializedEffect {
         appearance: crate::EffectAppearance,
@@ -80,7 +88,9 @@ pub enum AttackEvent {
     },
     Cutin {
         catalogue: TechniqueId,
+        image: u8,
         duration: u16,
+        hold_ticks: u16,
     },
     TemporaryWeapons(Vec<Arc<crate::WeaponDefinition>>),
     RestoreWeapons,
@@ -142,15 +152,16 @@ pub enum AttackEvent {
         scale: Option<f32>,
         follow: bool,
     },
-    /// Select the single hammer once on paid entry: plain, ice, or poison.
-    ChooseHammer([Arc<crate::ActionDefinition>; 3]),
+    /// Choose the normal or lucky hammer. Ice has its own elemental action.
+    ChooseHammer {
+        variants: [Arc<crate::ActionDefinition>; 2],
+        toss_luck_divisor: u16,
+    },
     /// Postpone the first follow-up for an actor below the specified proficiency.
     DelayChainBelowProficiency {
         minimum: u8,
         ticks: u16,
     },
-    /// Select Grave Blade once on paid entry with Earth and at least 200 uses.
-    ChooseGraveBlade([Arc<crate::ActionDefinition>; 2]),
     /// Select ground or airborne entry once after payment.
     ChooseAirborne([Arc<crate::ActionDefinition>; 2]),
     StealBonus(Arc<crate::ProjectileDefinition>),
@@ -159,18 +170,29 @@ pub enum AttackEvent {
     Seal(crate::SealDefinition),
     RecoveryDown {
         color: [u8; 3],
+        duration: resonance_content::battle_conditions::Duration,
     },
     MarkCycloneTarget(crate::EffectAppearance),
     CycloneContact {
         definition: Arc<crate::ProjectileDefinition>,
         appearance: crate::EffectAppearance,
-        opening: bool,
+        capture: Option<resonance_content::battle_martial::CycloneCapture>,
     },
     Drain {
         kind: crate::RecoveryKind,
         percent: u8,
+        ex_bonus: u16,
+    },
+    HealOtherAllies {
+        radius: f32,
+        percent: u8,
+        tint: Option<[u8; 3]>,
     },
     Notice {
+        duration: u16,
+    },
+    EffectNotice {
+        text: String,
         duration: u16,
     },
     Trail {
@@ -181,12 +203,19 @@ pub enum AttackEvent {
         sound: Sound,
         priority: crate::VoicePriority,
     },
+    WeightedVoice {
+        choice: resonance_content::battle_voice::Choice,
+        priority: crate::VoicePriority,
+    },
     VoiceChoice {
         options: Arc<[Sound]>,
         elemental_change: Option<bool>,
         short_if_delayed: Option<Sound>,
     },
-    Sound(Option<Sound>),
+    Sound {
+        sound: Option<Sound>,
+        priority: u8,
+    },
     Move {
         forward: Option<f32>,
         vertical: Option<f32>,
@@ -231,12 +260,18 @@ pub enum AttackEvent {
     HealSelf(u8),
     Armor(u8),
     ReactionArmor(u16),
+    TransitionProtection(u16),
+    /// Entry metadata; admission owns the reservation before any event executes.
+    ActionScene {
+        party_protection: u16,
+    },
     StatUp {
         condition: crate::conditions::Condition,
         amount: i16,
     },
     AfflictOpponents {
         groups: Vec<Vec<crate::conditions::Condition>>,
+        value: i8,
         dispel: bool,
     },
     Stun,
@@ -254,6 +289,10 @@ pub enum AttackEvent {
     CapturedVisibility(bool),
     CapturedForward(f32),
     CapturedVertical(f32),
+    /// Keep the link window relative to the end of the landing tail.
+    WaitForLandingChain {
+        settle: u16,
+    },
     /// Wait for the ground before consuming this event or those after it.
     Land {
         pose: Option<AttackPose>,
@@ -277,6 +316,7 @@ pub enum AttackEvent {
         repeat: bool,
     },
     WeaponVisibility(Vec<(Option<WeaponSlot>, bool)>),
+    ActionWeaponVisibility(Vec<(Option<WeaponSlot>, bool)>),
     Effect {
         appearance: crate::EffectAppearance,
         tints: [crate::effect::EffectTint; 10],
@@ -293,6 +333,10 @@ pub enum AttackOrigin {
     ActorAim,
     TargetRoot,
     TargetAim,
+    TargetAimHeight { minimum_height: f32 },
+    TargetRootOffset { offset: [f32; 3], rotated: bool },
+    TargetAimOffset { offset: [f32; 3], rotated: bool },
+    WorldOffset { offset: [f32; 3], rotated: bool },
     Bone(crate::MeleeAnchor),
 }
 
@@ -321,6 +365,26 @@ impl AttackOrigin {
                 battle.actor(target)?.effect_origin(),
                 Some(crate::EffectFollow::Center(target)),
             ),
+            Self::TargetAimHeight { minimum_height } => {
+                let mut position = battle.actor(target)?.effect_origin();
+                position[1] = position[1].max(minimum_height);
+                (position, None)
+            }
+            Self::TargetRootOffset { offset, rotated }
+            | Self::TargetAimOffset { offset, rotated }
+            | Self::WorldOffset { offset, rotated } => {
+                let base = match self {
+                    Self::TargetRootOffset { .. } => battle.actor(target)?.position,
+                    Self::TargetAimOffset { .. } => battle.actor(target)?.effect_origin(),
+                    _ => [0.; 3],
+                };
+                let offset = if rotated {
+                    crate::geometry::rotate(offset, battle.actor(actor)?.heading)
+                } else {
+                    offset
+                };
+                (std::array::from_fn(|axis| base[axis] + offset[axis]), None)
+            }
             Self::Bone(anchor) => (
                 battle
                     .models
@@ -447,15 +511,12 @@ impl PreparedAttack {
                     forward.is_none_or(f32::is_finite) && vertical.is_none_or(f32::is_finite),
                     "invalid attack movement"
                 ),
-                AttackEvent::ChooseHammer(_)
-                | AttackEvent::ChooseGraveBlade(_)
-                | AttackEvent::ChooseAirborne(_) => {
-                    let variants: &[Arc<crate::ActionDefinition>] = match event {
-                        AttackEvent::ChooseHammer(variants) => variants,
-                        AttackEvent::ChooseGraveBlade(variants) => variants,
-                        AttackEvent::ChooseAirborne(variants) => variants,
-                        _ => unreachable!(),
-                    };
+                AttackEvent::ChooseHammer {
+                    toss_luck_divisor: 0,
+                    ..
+                } => anyhow::bail!("invalid hammer luck divisor"),
+                AttackEvent::ChooseHammer { variants, .. }
+                | AttackEvent::ChooseAirborne(variants) => {
                     ensure!(
                         *at == 0 && self.events.len() == 1,
                         "attack choice must be the entry event"
@@ -467,9 +528,7 @@ impl PreparedAttack {
                         ensure!(
                             attack.events.iter().all(|(_, event)| !matches!(
                                 event,
-                                AttackEvent::ChooseHammer(_)
-                                    | AttackEvent::ChooseGraveBlade(_)
-                                    | AttackEvent::ChooseAirborne(_)
+                                AttackEvent::ChooseHammer { .. } | AttackEvent::ChooseAirborne(_)
                             )),
                             "nested attack choice"
                         );
@@ -486,8 +545,7 @@ impl PreparedAttack {
                                 event,
                                 AttackEvent::Steal(_)
                                     | AttackEvent::StealBonus(_)
-                                    | AttackEvent::ChooseHammer(_)
-                                    | AttackEvent::ChooseGraveBlade(_)
+                                    | AttackEvent::ChooseHammer { .. }
                                     | AttackEvent::ChooseAirborne(_)
                             )),
                         "invalid steal success continuation"
@@ -626,6 +684,27 @@ impl PreparedAttack {
                     rate.is_finite() && (0.01..=4.).contains(rate),
                     "invalid carried animation rate"
                 ),
+                AttackEvent::TransitionProtection(duration) => {
+                    ensure!(*duration > 0, "empty transition protection")
+                }
+                AttackEvent::ActionScene { party_protection } => ensure!(
+                    *at == 0
+                        && *party_protection > 0
+                        && self
+                            .events
+                            .iter()
+                            .filter(|(_, event)| matches!(event, AttackEvent::ActionScene { .. }))
+                            .count()
+                            == 1,
+                    "invalid action scene entry"
+                ),
+                AttackEvent::HealOtherAllies {
+                    radius, percent, ..
+                } => ensure!(
+                    radius.is_finite() && *radius > 0. && (1..=100).contains(percent),
+                    "invalid nearby ally recovery"
+                ),
+                AttackEvent::WeightedVoice { choice, .. } => choice.validate()?,
                 AttackEvent::VoiceChoice { options, .. } => {
                     ensure!(!options.is_empty(), "attack voice has no options")
                 }
@@ -634,12 +713,14 @@ impl PreparedAttack {
                 | AttackEvent::DelayChainBelowProficiency { .. }
                 | AttackEvent::FaceTarget
                 | AttackEvent::Notice { .. }
+                | AttackEvent::EffectNotice { .. }
                 | AttackEvent::Trail { .. }
                 | AttackEvent::Pose(_)
                 | AttackEvent::PartialPose { .. }
                 | AttackEvent::PoseKeepingParts(_)
                 | AttackEvent::AnimationRate(_)
                 | AttackEvent::WeaponVisibility(_)
+                | AttackEvent::ActionWeaponVisibility(_)
                 | AttackEvent::PrimaryWeapons(_)
                 | AttackEvent::Tint(_)
                 | AttackEvent::RecoveryDown { .. }
@@ -653,13 +734,15 @@ impl PreparedAttack {
                 | AttackEvent::ReleaseCaptured { .. }
                 | AttackEvent::CapturedVisibility(_)
                 | AttackEvent::SecondaryWind { .. }
+                | AttackEvent::WaitForLandingChain { .. }
                 | AttackEvent::Land { .. }
-                | AttackEvent::Sound(_)
+                | AttackEvent::Sound { .. }
                 | AttackEvent::Effect { .. }
                 | AttackEvent::ActionEffect { .. }
                 | AttackEvent::InitializedActionEffect { .. }
                 | AttackEvent::InitializedEffect { .. } => {}
                 AttackEvent::HoldEffects(duration) => ensure!(*duration != 0, "empty effect hold"),
+                AttackEvent::BattlePause(duration) => ensure!(*duration != 0, "empty battle pause"),
                 AttackEvent::UnisonFeedback { .. } => {}
                 AttackEvent::CameraDistance {
                     distance,
@@ -698,39 +781,21 @@ fn steal_bonus_count(uses: u16, luck: u16, random: &mut crate::Random) -> u16 {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum HammerVariant {
-    Ordinary,
-    Ice,
-    Toss,
-}
-
-impl HammerVariant {
-    pub(crate) fn notice(self) -> Option<&'static str> {
-        match self {
-            Self::Ordinary => None,
-            Self::Ice => Some("Ice Hammer"),
-            Self::Toss => Some("Toss Hammer"),
-        }
-    }
-}
-
-pub(crate) fn hammer_choice(
-    uses: u16,
+pub(crate) fn toss_hammer(
+    actor: crate::ActorId,
     luck: u16,
-    element: Option<crate::Element>,
+    divisor: u16,
     random: &mut crate::Random,
-) -> HammerVariant {
-    const ALTERNATE_USES: u16 = 200;
-    if uses < ALTERNATE_USES {
-        HammerVariant::Ordinary
-    } else if random.next_u16() % 100 < luck / 8 {
-        HammerVariant::Toss
-    } else if element == Some(crate::Element::Ice) {
-        HammerVariant::Ice
-    } else {
-        HammerVariant::Ordinary
+    cues: &mut Vec<Cue>,
+) -> bool {
+    if random.next_u16() % 100 >= luck / divisor {
+        return false;
     }
+    cues.push(Cue::MartialNotice {
+        actor,
+        kind: crate::MartialNotice::TossHammer,
+    });
+    true
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -741,6 +806,12 @@ pub(crate) enum AttackRun {
 }
 
 impl Battle {
+    fn action_uses(&self, sequence: &crate::action::Sequence) -> u16 {
+        self.technique_catalogue_for_action(sequence.actor, sequence.action)
+            .and_then(|catalogue| self.technique_uses(sequence.actor, catalogue))
+            .unwrap_or(0)
+    }
+
     /// Only a live combo on the finisher's own target spans the cinematic pauses.
     /// Follow the attack clock and its released projectiles, so interruption or
     /// the last contact releases the victim without waiting for the outro.
@@ -890,43 +961,34 @@ pub(crate) fn step(
         return step(battle, id, sequence, run, contacts, items, cues);
     }
     if run == AttackRun::Starting
-        && let Some((0, AttackEvent::ChooseGraveBlade(variants))) = attack.events.first()
+        && let Some((
+            0,
+            AttackEvent::ChooseHammer {
+                variants,
+                toss_luck_divisor,
+            },
+        )) = attack.events.first()
     {
-        let uses = battle
+        // With no ice substitution, the same imported use gate still unlocks Toss Hammer.
+        let toss = battle
             .technique_catalogue_for_action(actor, sequence.action)
-            .and_then(|catalogue| battle.technique_uses(actor, catalogue))
-            .unwrap_or(0);
-        let element =
-            crate::damage::resolve_element(crate::HitElement::Inherited, &battle.actors[index]);
-        let grave = uses >= 200 && element == Some(crate::Element::Earth);
-        if grave {
-            cues.push(Cue::EffectNotice {
+            .is_some_and(|base| {
+                battle
+                    .prepared
+                    .elemental_variants
+                    .iter()
+                    .any(|(&(id, _), &(_, minimum))| {
+                        id == base && battle.action_uses(sequence) >= minimum
+                    })
+            })
+            && toss_hammer(
                 actor,
-                text: "Grave Blade".into(),
-                duration: 90,
-            });
-        }
-        sequence.definition = Arc::clone(&variants[usize::from(grave)]);
-        return step(battle, id, sequence, run, contacts, items, cues);
-    }
-    if run == AttackRun::Starting
-        && let Some((0, AttackEvent::ChooseHammer(variants))) = attack.events.first()
-    {
-        let uses = battle
-            .technique_catalogue_for_action(actor, sequence.action)
-            .and_then(|catalogue| battle.technique_uses(actor, catalogue))
-            .unwrap_or(0);
-        let owner = &battle.actors[index];
-        let element = crate::damage::resolve_element(crate::HitElement::Inherited, owner);
-        let choice = hammer_choice(uses, owner.equipment.luck, element, &mut battle.random);
-        if let Some(text) = choice.notice() {
-            cues.push(Cue::EffectNotice {
-                actor,
-                text: text.into(),
-                duration: 90,
-            });
-        }
-        sequence.definition = Arc::clone(&variants[choice as usize]);
+                battle.actors[index].equipment.luck,
+                *toss_luck_divisor,
+                &mut battle.random,
+                cues,
+            );
+        sequence.definition = Arc::clone(&variants[usize::from(toss)]);
         return step(battle, id, sequence, run, contacts, items, cues);
     }
     let combo_recovery = if sequence.normal.is_some() && !battle.actors[index].airborne() {
@@ -1118,6 +1180,7 @@ pub(crate) fn step(
                 });
             }
             AttackEvent::HoldEffects(duration) => cues.push(Cue::HoldEffects(*duration)),
+            AttackEvent::BattlePause(duration) => battle.request_timed_hold(*duration, Some(actor)),
             AttackEvent::UnisonFeedback { duration, limit } => {
                 battle.unison_feedback(*duration, *limit)
             }
@@ -1142,12 +1205,18 @@ pub(crate) fn step(
             }
             AttackEvent::Cutin {
                 catalogue,
+                image,
                 duration,
-            } => cues.push(Cue::Cutin {
-                action: id,
-                catalogue: *catalogue,
-                duration: *duration,
-            }),
+                hold_ticks,
+            } => {
+                battle.request_timed_hold(*hold_ticks, None);
+                cues.push(Cue::Cutin {
+                    action: id,
+                    catalogue: *catalogue,
+                    image: *image,
+                    duration: *duration,
+                });
+            }
             AttackEvent::TemporaryWeapons(definitions) => battle
                 .models
                 .as_mut()
@@ -1180,19 +1249,14 @@ pub(crate) fn step(
                 window.definition = Arc::clone(definition);
                 window.remaining = *duration;
             }
-            AttackEvent::ChooseHammer(_)
-            | AttackEvent::ChooseGraveBlade(_)
-            | AttackEvent::ChooseAirborne(_) => {
+            AttackEvent::ChooseHammer { .. } | AttackEvent::ChooseAirborne(_) => {
                 unreachable!("attack variant is selected before its event loop")
             }
             AttackEvent::SecondaryWind { enabled, duration } => {
                 battle.actors[index].secondary_wind.set(*enabled, *duration);
             }
             AttackEvent::StealBonus(projectile) => {
-                let uses = battle
-                    .technique_catalogue_for_action(actor, sequence.action)
-                    .and_then(|catalogue| battle.technique_uses(actor, catalogue))
-                    .unwrap_or(0);
+                let uses = battle.action_uses(sequence);
                 let count = steal_bonus_count(
                     uses,
                     battle.actors[index].equipment.luck,
@@ -1222,15 +1286,14 @@ pub(crate) fn step(
                     })?,
                     None => None,
                 };
-                if let Some(name) = item {
+                if let Some(stolen) = item {
                     battle.actors[index].reaction.protection.armor(60);
                     if let Some(voice) = recipe.success_voice {
                         cues.push(battle.voice_cue(actor, voice, VoicePriority::Action, None));
                     }
-                    cues.push(Cue::EffectNotice {
+                    cues.push(Cue::MartialNotice {
                         actor,
-                        text: format!("Stole {name}"),
-                        duration: 90,
+                        kind: crate::MartialNotice::Stole(stolen),
                     });
                     sequence.definition = Arc::clone(&recipe.success);
                     sequence.combo = None;
@@ -1259,16 +1322,54 @@ pub(crate) fn step(
                     actor,
                     sequence.struck_target,
                     *definition,
-                    battle.actors[index].equipment.contact.prolong,
                     crate::ContactSource::Melee { actor, action: id },
                     cues,
                 )?;
             }
-            AttackEvent::Drain { kind, percent } => {
-                battle.drain_contact(actor, sequence.struck_damage, *kind, *percent, cues)?;
+            AttackEvent::HealOtherAllies {
+                radius,
+                percent,
+                tint,
+            } => {
+                let owner = &battle.actors[index];
+                let (side, position) = (owner.side, owner.position);
+                for recipient in 0..battle.actors.len() {
+                    let ally = &battle.actors[recipient];
+                    let distance =
+                        (ally.position[0] - position[0]).hypot(ally.position[2] - position[2]);
+                    if recipient == index || ally.side != side || distance > *radius {
+                        continue;
+                    }
+                    let id = crate::ActorId::from_index(recipient)?;
+                    // Steam flashes nearby allies before checking whether
+                    // their current state permits HP recovery.
+                    if let Some(color) = tint {
+                        battle.model_requests.push(crate::ModelRequest::Tint {
+                            actor: id,
+                            color: *color,
+                        });
+                    }
+                    if ally.hp > 0 && ally.available() {
+                        battle.recover_vitals(id, i16::from(*percent), false, true, cues)?;
+                    }
+                }
             }
-            AttackEvent::RecoveryDown { color } => {
-                battle.apply_recovery_down(actor, sequence.target, *color, cues)?;
+            AttackEvent::Drain {
+                kind,
+                percent,
+                ex_bonus,
+            } => {
+                battle.drain_contact(
+                    actor,
+                    sequence.struck_damage,
+                    *kind,
+                    *percent,
+                    *ex_bonus,
+                    cues,
+                )?;
+            }
+            AttackEvent::RecoveryDown { color, duration } => {
+                battle.apply_recovery_down(actor, sequence.target, *color, *duration, cues)?;
             }
             AttackEvent::MarkCycloneTarget(appearance) => {
                 let [x, _, z] = battle.actors[sequence.target.index()].position;
@@ -1288,18 +1389,17 @@ pub(crate) fn step(
             AttackEvent::CycloneContact {
                 definition,
                 appearance,
-                opening,
+                capture,
             } => {
                 if let Some((target, marked)) = sequence.cyclone_target {
                     let recipient = &battle.actors[target.index()];
-                    const CAPTURE_RADIUS: f32 = 200.;
                     let dx = recipient.position[0] - marked[0];
                     let dz = recipient.position[2] - marked[2];
-                    if *opening
-                        && (battle.prepared.actor_setup[target.index()].resists_cyclone
+                    if capture.is_some_and(|capture| {
+                        battle.prepared.actor_setup[target.index()].size >= capture.resisted_from
                             || recipient.airborne()
-                            || dx * dx + dz * dz >= CAPTURE_RADIUS * CAPTURE_RADIUS)
-                    {
+                            || dx * dx + dz * dz >= capture.radius * capture.radius
+                    }) {
                         sequence.cyclone_target = None;
                     } else {
                         let origin = battle.actor_emission_centers[target.index()];
@@ -1335,7 +1435,7 @@ pub(crate) fn step(
                 )?;
             }
             AttackEvent::HammerProjectile(definition) => {
-                definition.emit(battle, id, actor, sequence.target)?;
+                definition.emit(battle, id, sequence)?;
             }
             AttackEvent::GroundProjectiles {
                 definitions,
@@ -1557,12 +1657,32 @@ pub(crate) fn step(
                 action: sequence.action,
                 duration: *duration,
             }),
+            AttackEvent::EffectNotice { text, duration } => cues.push(Cue::EffectNotice {
+                actor,
+                text: text.clone(),
+                duration: *duration,
+            }),
             AttackEvent::Trail { slot, duration } => {
                 cues.push(Cue::WeaponTrail {
                     actor,
                     slot: *slot,
                     duration: *duration,
                 });
+            }
+            AttackEvent::WeightedVoice { choice, priority } => {
+                let roll = (battle.voice_random.next_u16() % 100) as u8;
+                if let Some(sound) = choice.select(roll) {
+                    cues.push(
+                        battle.voice_cue(
+                            actor,
+                            sound,
+                            *priority,
+                            (*priority == crate::VoicePriority::Action
+                                && sequence.definition.normal.is_none())
+                            .then_some(id),
+                        ),
+                    );
+                }
             }
             AttackEvent::Voice { sound, priority } => {
                 let action = (*priority == VoicePriority::Action
@@ -1592,13 +1712,13 @@ pub(crate) fn step(
                     cues.push(cue);
                 }
             }
-            AttackEvent::Sound(sound) => {
+            AttackEvent::Sound { sound, priority } => {
                 if let Some(sound) = sound {
                     cues.push(Cue::Sound {
                         actor,
                         sound: *sound,
                         position: battle.actors[index].position,
-                        priority: 1,
+                        priority: *priority,
                     });
                 }
             }
@@ -1719,6 +1839,23 @@ pub(crate) fn step(
                 sequence.execution = crate::action::Execution::Finished;
                 return Ok(None);
             }
+            AttackEvent::WaitForLandingChain { settle } => {
+                let airborne = battle.actors[index].airborne();
+                if let Some(window) = &mut sequence.combo {
+                    // Input can buffer during the dive. The earliest landing is
+                    // the next visit while airborne, then the actual ground visit.
+                    let landing = sequence.age + u32::from(airborne);
+                    let tail = u32::from(*settle);
+                    let rebase =
+                        |at| landing + tail.saturating_sub(window.ends_at.saturating_sub(at));
+                    window.opens_at = rebase(window.opens_at);
+                    window.retry_at = window.retry_at.map(rebase);
+                    window.ends_at = landing + tail;
+                }
+                if airborne {
+                    break;
+                }
+            }
             AttackEvent::Land {
                 pose,
                 effect,
@@ -1787,6 +1924,11 @@ pub(crate) fn step(
                     protection.armor(u32::from(*duration));
                 }
             }
+            AttackEvent::TransitionProtection(duration) => battle.actors[index]
+                .reaction
+                .protection
+                .protect_transition(u32::from(*duration)),
+            AttackEvent::ActionScene { .. } => {}
             AttackEvent::StatUp { condition, amount } => {
                 let owner = &mut battle.actors[index];
                 owner
@@ -1803,37 +1945,39 @@ pub(crate) fn step(
                     fade_first: true,
                 });
             }
-            AttackEvent::AfflictOpponents { groups, dispel } => {
+            AttackEvent::AfflictOpponents {
+                groups,
+                value,
+                dispel,
+            } => {
+                use crate::conditions::{AilmentRoll, Cure};
                 let side = battle.actors[index].side;
-                for target in 0..battle.actors.len() {
-                    if battle.actors[target].side == side
-                        || battle.actors[target].hp == 0
-                        || battle.actors[target].availability == crate::ActorAvailability::Absent
-                    {
+                for index in 0..battle.actors.len() {
+                    let recipient = &battle.actors[index];
+                    if recipient.side == side || recipient.hp == 0 || !recipient.available() {
                         continue;
                     }
-                    let recipient = &mut battle.actors[target];
-                    if *dispel
-                        && recipient
-                            .conditions
-                            .cure(crate::conditions::Cure::AntiMagic)
-                    {
-                        recipient.elements.enchantment = None;
+                    let target = crate::ActorId(index as u8);
+                    if *dispel {
+                        battle.apply_cure(target, Cure::AntiMagic, cues);
                     }
                     let mut label = None;
                     for group in groups {
-                        let choice = usize::from(battle.random.next_u16()) % group.len();
-                        if let Some(applied) =
-                            recipient.conditions.apply_persistent_ailment(group[choice])
-                        {
-                            label = Some(applied);
+                        let condition = group[usize::from(battle.random.next_u16()) % group.len()];
+                        label = match battle.roll_direct_ailment(target, condition, 100) {
+                            AilmentRoll::Miss => continue,
+                            AilmentRoll::Resisted(kind) => Some(kind),
+                            AilmentRoll::Apply => battle.actors[index]
+                                .conditions
+                                .apply_persistent_ailment(condition, *value),
                         }
+                        .or(label);
                     }
                     if let Some(kind) = label {
                         cues.push(Cue::ConditionLabel {
-                            actor: crate::ActorId(target as u8),
+                            actor: target,
                             kind,
-                            position: recipient.condition_label_origin(),
+                            position: battle.actors[index].condition_label_origin(),
                         });
                     }
                 }
@@ -1886,7 +2030,14 @@ pub(crate) fn step(
                     rate: *rate,
                     repeat: *repeat,
                 }),
-            AttackEvent::WeaponVisibility(slots) => {
+            AttackEvent::WeaponVisibility(slots) | AttackEvent::ActionWeaponVisibility(slots) => {
+                if matches!(event, AttackEvent::ActionWeaponVisibility(_)) {
+                    battle
+                        .models
+                        .as_mut()
+                        .context("action weapon visibility has no model")?
+                        .override_action_weapons(actor, id, &[])?;
+                }
                 for &(slot, visible) in slots {
                     let hidden = &mut battle.actors[index].hidden_normal_weapons;
                     if sequence.definition.normal.is_some() && !visible {
@@ -1956,15 +2107,18 @@ pub(crate) fn step(
             matches!(
                 event,
                 AttackEvent::Notice { .. }
+                    | AttackEvent::EffectNotice { .. }
                     | AttackEvent::Trail { .. }
                     | AttackEvent::Voice { .. }
+                    | AttackEvent::WeightedVoice { .. }
                     | AttackEvent::VoiceChoice { .. }
-                    | AttackEvent::Sound(_)
+                    | AttackEvent::Sound { .. }
                     | AttackEvent::Pose(_)
                     | AttackEvent::PartialPose { .. }
                     | AttackEvent::PoseKeepingParts(_)
                     | AttackEvent::AnimationRate(_)
                     | AttackEvent::WeaponVisibility(_)
+                    | AttackEvent::ActionWeaponVisibility(_)
                     | AttackEvent::PrimaryWeapons(_)
                     | AttackEvent::Tint(_)
                     | AttackEvent::PassThrough { enabled: false, .. }
@@ -1973,6 +2127,7 @@ pub(crate) fn step(
                     | AttackEvent::ActionEffect { .. }
                     | AttackEvent::InitializedActionEffect { .. }
                     | AttackEvent::HoldEffects(_)
+                    | AttackEvent::BattlePause(_)
                     | AttackEvent::InitializedEffect { .. }
                     | AttackEvent::UnisonFeedback { .. }
             )
@@ -2088,6 +2243,135 @@ mod tests {
             silent.step(input())?;
             assert_eq!(battle.random_state(), silent.random_state());
         }
+        Ok(())
+    }
+
+    #[test]
+    fn authored_offsets_keep_live_root_aim_and_world_origins_distinct() -> Result<()> {
+        let mut battle = movement_battle(Vec::new())?;
+        let owner = ActorId(0);
+        let target = ActorId(1);
+        battle.actors[1].position = [100., 40., 200.];
+        battle.actors[1].body.center_offset = [0., 80., 0.];
+        let offset = [10., 5., 20.];
+        let root = AttackOrigin::TargetRootOffset {
+            offset,
+            rotated: true,
+        };
+        let aim = AttackOrigin::TargetAimOffset {
+            offset,
+            rotated: true,
+        };
+        let world = AttackOrigin::WorldOffset {
+            offset,
+            rotated: true,
+        };
+        let close = |actual: [f32; 3], expected: [f32; 3]| {
+            assert!(
+                actual
+                    .into_iter()
+                    .zip(expected)
+                    .all(|(a, b)| (a - b).abs() < 0.001)
+            )
+        };
+        close(root.resolve(&battle, owner, target)?.0, [120., 45., 190.]);
+        close(aim.resolve(&battle, owner, target)?.0, [120., 125., 190.]);
+        close(world.resolve(&battle, owner, target)?.0, [20., 5., -10.]);
+        battle.actors[1].position[0] += 50.;
+        close(root.resolve(&battle, owner, target)?.0, [170., 45., 190.]);
+        close(world.resolve(&battle, owner, target)?.0, [20., 5., -10.]);
+        let clamped = AttackOrigin::TargetAimHeight {
+            minimum_height: 200.,
+        };
+        close(
+            clamped.resolve(&battle, owner, target)?.0,
+            [150., 200., 200.],
+        );
+        battle.actors[1].position[1] = 300.;
+        close(
+            clamped.resolve(&battle, owner, target)?.0,
+            [150., 380., 200.],
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn action_pause_holds_gameplay_and_resumes_pending_events_once() -> Result<()> {
+        let mut battle = movement_battle(vec![
+            (1, AttackEvent::BattlePause(3)),
+            (2, AttackEvent::sound(Some(Sound::Cue(123)))),
+        ])?;
+        battle.step(movement_request())?;
+        let entered = battle.step(BattleInput::default())?;
+        assert_eq!(battle.timed_hold_remaining(), Some(3));
+        let age = battle.runtime[0].task().action().unwrap().1.age;
+        battle.step(BattleInput {
+            paused: true,
+            ..Default::default()
+        })?;
+        assert_eq!(battle.timed_hold_remaining(), Some(3));
+        for _ in 0..3 {
+            let frame = battle.step(BattleInput::default())?;
+            assert_eq!(frame.clock, crate::BattleClock::Rescue(ActorId(0)));
+            assert_eq!(frame.actors, entered.actors);
+            assert_eq!(battle.runtime[0].task().action().unwrap().1.age, age);
+            assert!(frame.cues.is_empty());
+        }
+        assert!(battle.timed_hold_remaining().is_none());
+        let resumed = battle.step(BattleInput::default())?;
+        assert_eq!(resumed.clock, crate::BattleClock::Running);
+        assert!(
+            resumed
+                .cues
+                .iter()
+                .any(|cue| matches!(cue, Cue::Sound { .. }))
+        );
+        assert!(
+            !battle
+                .step(BattleInput::default())?
+                .cues
+                .iter()
+                .any(|cue| matches!(cue, Cue::Sound { .. }))
+        );
+        assert!(movement_battle(vec![(0, AttackEvent::BattlePause(0))]).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn weighted_action_voice_selects_one_line_and_validates_probability() -> Result<()> {
+        use resonance_content::battle_voice::Choice;
+        let streams = [Sound::Stream(11), Sound::Stream(22)];
+        let cues = [Sound::Cue(10), Sound::Cue(20)];
+        let event = |first_chance, sounds: [Sound; 2]| AttackEvent::WeightedVoice {
+            choice: Choice {
+                sounds: sounds.map(Some),
+                first_chance,
+            },
+            priority: crate::VoicePriority::Action,
+        };
+        for (chance, sounds) in [(0, streams), (50, cues), (100, streams)] {
+            let mut battle = movement_battle(vec![(0, event(chance, sounds))])?;
+            let before = battle.random_state();
+            let frame = battle.step(movement_request())?;
+            assert_eq!(battle.random_state(), before);
+            let lines: Vec<_> = frame
+                .cues
+                .iter()
+                .filter(|cue| matches!(cue, Cue::Voice { .. }))
+                .collect();
+            assert!(matches!(
+                lines.as_slice(),
+                [Cue::Voice { action: Some(_), sound, priority: crate::VoicePriority::Action, .. }]
+                if (*sound == sounds[0] && chance > 0) || (*sound == sounds[1] && chance < 100)
+            ));
+        }
+        assert!(movement_battle(vec![(0, event(101, streams))]).is_err());
+        let choice = Choice {
+            sounds: [Some(Sound::Stream(11)), None],
+            first_chance: 75,
+        };
+        assert_eq!(choice.select(74), Some(Sound::Stream(11)));
+        assert_eq!(choice.select(75), None);
         Ok(())
     }
 
@@ -2333,33 +2617,115 @@ mod tests {
     }
 
     #[test]
-    fn opponent_affliction_dispels_buffs_but_respects_immunity_and_dead_allies() -> Result<()> {
-        use crate::conditions::{ConditionSet, Conditions, Layers};
+    fn nearby_ally_recovery_uses_recipient_traits_and_excludes_ineligible_actors() -> Result<()> {
+        let mut action = crate::tests::action(3);
+        crate::tests::attack_mut(&mut action).events = vec![(
+            1,
+            AttackEvent::HealOtherAllies {
+                radius: 220.,
+                percent: 5,
+                tint: None,
+            },
+        )];
+        let mut actors = (0..5)
+            .map(|_| crate::tests::actor(Side::Party))
+            .collect::<Vec<_>>();
+        // The boundary is inclusive and range ignores airborne world Y.
+        actors[1].position = [220., 800., 0.];
+        actors[1].equipment.max_hp = 200;
+        actors[1].equipment.recovery.boost = true;
+        actors[1].equipment.recovery.lucky = true;
+        actors[1].equipment.luck = u16::MAX;
+        actors[2].position = [220.01, 0., 0.];
+        actors[3].side = Side::Enemy;
+        actors[4].hp = 0;
+        actors[4].availability = crate::ActorAvailability::Dead;
+        let mut battle = crate::PreparedBattle::new(
+            actors
+                .into_iter()
+                .map(|actor| (actor, ActorSetup::default()))
+                .collect(),
+            vec![action].into(),
+            1,
+        )?
+        .finish()?;
+        battle.start_admitted_action(
+            crate::ActionRequest {
+                actor: ActorId(0),
+                action: crate::ActionKey(0),
+                target: ActorId(3),
+            },
+            &mut Vec::new(),
+        )?;
+        battle.step(BattleInput::default())?;
+        let frame = battle.step(BattleInput::default())?;
+        assert_eq!(
+            battle
+                .actors
+                .iter()
+                .map(|actor| actor.hp)
+                .collect::<Vec<_>>(),
+            [50, 62, 50, 50, 0]
+        );
+        let recovered = frame
+            .cues
+            .iter()
+            .filter_map(|cue| match cue {
+                Cue::Recovered {
+                    actor,
+                    nominal,
+                    applied,
+                    floating: true,
+                    ..
+                } => Some((*actor, *nominal, *applied)),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(recovered, [(ActorId(1), 12, 12)]);
+        Ok(())
+    }
+
+    #[test]
+    fn opponent_affliction_respects_protection_and_immunity() -> Result<()> {
+        use crate::conditions::{ConditionLabel, ConditionSet, Conditions, Cure, Layers, Traits};
 
         let mut action = crate::tests::action(3);
         let afflict = |physical, magical| AttackEvent::AfflictOpponents {
             groups: vec![vec![physical], vec![magical]],
+            value: -20,
             dispel: true,
         };
         crate::tests::attack_mut(&mut action).events = vec![
-            (1, afflict(Condition::PoisonSevere, Condition::Weak)),
+            (1, afflict(Condition::PoisonSevere, Condition::AttackDown)),
             (2, afflict(Condition::Paralysis, Condition::AttackDown)),
         ];
         let mut protected = crate::tests::actor(Side::Party);
+        protected.equipment.damage.ailment_resistance = true;
         protected.conditions = Conditions::new(Layers {
-            base: ConditionSet::of(&[Condition::PhysicalProtection, Condition::DefenseUp]),
-            immunity: Condition::Weak.into(),
+            base: ConditionSet::of(&[
+                Condition::PhysicalProtection,
+                Condition::DefenseUp,
+                Condition::Flare,
+            ]),
+            immunity: Condition::AttackDown.into(),
             ..Default::default()
         });
         let mut dead = crate::tests::actor(Side::Party);
         dead.hp = 0;
         dead.availability = crate::ActorAvailability::Dead;
+        let mut guarded = crate::tests::actor(Side::Party);
+        guarded.conditions = Conditions::default().with_traits(Traits {
+            physical_ailment_guard: true,
+            magical_ailment_guard: true,
+            ..Default::default()
+        });
         let mut battle = crate::PreparedBattle::new(
             vec![
                 (crate::tests::actor(Side::Enemy), ActorSetup::default()),
                 (protected, ActorSetup::default()),
                 (crate::tests::actor(Side::Party), ActorSetup::default()),
                 (dead, ActorSetup::default()),
+                (guarded, ActorSetup::default()),
             ],
             vec![action].into(),
             1,
@@ -2375,26 +2741,45 @@ mod tests {
         )?;
         battle.step(BattleInput::default())?;
         assert!(
-            !battle.actors[1]
+            battle.actors[1]
                 .conditions
                 .base()
-                .contains(Condition::PoisonSevere)
+                .contains(Condition::Flare)
         );
-        battle.step(BattleInput::default())?;
+        let mut expected = battle.random;
+        // Six group choices, four chances outside S. Guard, one physical resistance.
+        for _ in 0..11 {
+            expected.next_u16();
+        }
+        let frame = battle.step(BattleInput::default())?;
+        assert_eq!(battle.random.state(), expected.state());
         assert_eq!(battle.actors[0].conditions.base(), ConditionSet::EMPTY);
         assert_eq!(
             battle.actors[1].conditions.base(),
-            Condition::PoisonSevere.into()
+            ConditionSet::of(&[Condition::PhysicalProtection, Condition::DefenseUp])
         );
         assert_eq!(
             battle.actors[2].conditions.base(),
-            ConditionSet::of(&[Condition::PoisonSevere, Condition::Weak])
+            ConditionSet::of(&[Condition::PoisonSevere, Condition::AttackDown])
+        );
+        assert_eq!(
+            battle.actors[2].conditions.magnitude(Condition::AttackDown),
+            -20
         );
         assert_eq!(battle.actors[3].conditions.base(), ConditionSet::EMPTY);
+        assert_eq!(battle.actors[4].conditions.base(), ConditionSet::EMPTY);
+        assert!(frame.cues.iter().any(|cue| matches!(
+            cue,
+            Cue::ConditionLabel {
+                actor: ActorId(4),
+                kind: ConditionLabel::ExSkillEffect,
+                ..
+            }
+        )));
         let target = &mut battle.actors[2];
-        // The attacker precedes this recipient, so the first poison visit already ran.
+        // The target's first poison visit follows the attacker's turn.
         assert_eq!(target.conditions.periodic_effects()[0].remaining, 360);
-        target.conditions.cure(crate::conditions::Cure::Physical);
+        target.conditions.cure(Cure::Physical);
         target.conditions.apply_hit(crate::HitCondition {
             condition: Condition::PoisonSevere,
             chance: 100,
@@ -2424,7 +2809,7 @@ mod tests {
                 },
             ),
             (0, AttackEvent::Stun),
-            (0, AttackEvent::Sound(Some(Sound::Cue(1)))),
+            (0, AttackEvent::sound(Some(Sound::Cue(1)))),
         ];
         let mut battle = crate::PreparedBattle::new(
             vec![
@@ -2559,8 +2944,8 @@ mod tests {
                 let mut action = crate::tests::action(3);
                 action.tp_cost = 7;
                 crate::tests::attack_mut(&mut action).events = vec![
-                    (0, AttackEvent::Sound(Some(Sound::Cue(sound)))),
-                    (1, AttackEvent::Sound(Some(Sound::Cue(sound + 10)))),
+                    (0, AttackEvent::sound(Some(Sound::Cue(sound)))),
+                    (1, AttackEvent::sound(Some(Sound::Cue(sound + 10)))),
                 ];
                 Arc::new(action)
             };
@@ -2612,16 +2997,17 @@ mod tests {
 
     #[test]
     fn grave_blade_selects_once_after_payment_and_wind_uses_the_common_clock() {
-        for (uses, element, grave) in [
-            (198, Some(crate::Element::Earth), false),
-            (199, Some(crate::Element::Earth), true),
-            (200, None, false),
+        for (minimum, uses, element, grave) in [
+            (200, 198, Some(crate::Element::Earth), false),
+            (200, 199, Some(crate::Element::Earth), true),
+            (200, 200, None, false),
+            (17, 16, Some(crate::Element::Earth), true),
         ] {
             let variant = |sound| {
                 let mut definition = crate::tests::action(12);
                 definition.tp_cost = 16;
                 crate::tests::attack_mut(&mut definition).events = vec![
-                    (1, AttackEvent::Sound(Some(Sound::Cue(sound)))),
+                    (1, AttackEvent::sound(Some(Sound::Cue(sound)))),
                     (
                         1,
                         AttackEvent::SecondaryWind {
@@ -2630,11 +3016,10 @@ mod tests {
                         },
                     ),
                 ];
-                Arc::new(definition)
+                definition
             };
-            let mut entry = (*variant(1)).clone();
-            crate::tests::attack_mut(&mut entry).events =
-                vec![(0, AttackEvent::ChooseGraveBlade([variant(1), variant(2)]))];
+            let mut alternate = crate::tests::technique(crate::ActionKey(1), 5);
+            alternate.element = Some(crate::Element::Earth);
             let mut owner = crate::tests::actor(Side::Party);
             owner.equipment.base_element = element;
             owner.tp = 15;
@@ -2643,20 +3028,30 @@ mod tests {
                     (
                         owner,
                         ActorSetup {
-                            techniques: vec![crate::tests::technique(crate::ActionKey(0), 4)],
+                            techniques: vec![
+                                crate::tests::technique(crate::ActionKey(0), 4),
+                                alternate,
+                            ],
                             ..Default::default()
                         },
                     ),
                     (crate::tests::actor(Side::Enemy), ActorSetup::default()),
                 ],
-                vec![entry].into(),
+                vec![variant(1), variant(2)].into(),
                 1,
             )
+            .unwrap()
+            .with_elemental_variants([(
+                TechniqueId(4),
+                crate::Element::Earth,
+                TechniqueId(5),
+                minimum,
+            )])
             .unwrap()
             .with_technique_learning_members(vec![crate::tests::counted_techniques(
                 ActorId(0),
                 &[4],
-                &[(4, uses)],
+                &[(4, uses), (5, 0)],
             )])
             .unwrap()
             .finish()
@@ -2673,14 +3068,10 @@ mod tests {
             );
             assert_eq!(battle.actors[0].tp, 15);
             battle.actors[0].tp = 40;
-            let frame = battle.step(BattleInput::from(request)).unwrap();
+            battle.step(BattleInput::from(request)).unwrap();
             assert_eq!(
-                frame
-                    .cues
-                    .iter()
-                    .filter(|cue| matches!(cue, Cue::EffectNotice { .. }))
-                    .count(),
-                usize::from(grave)
+                battle.sequences().next().unwrap().1.action,
+                crate::ActionKey(usize::from(grave))
             );
             // Changing equipment after admission cannot replace the selected variant.
             battle.actors[0].equipment.base_element = if grave {
@@ -2717,7 +3108,7 @@ mod tests {
                     !frame
                         .cues
                         .iter()
-                        .any(|cue| matches!(cue, Cue::Sound { .. } | Cue::EffectNotice { .. }))
+                        .any(|cue| matches!(cue, Cue::Sound { .. } | Cue::MartialNotice { .. }))
                 );
                 assert_eq!(
                     battle.actors[0].secondary_wind.force[1],
@@ -2813,8 +3204,8 @@ mod tests {
                         }
                     },
                 ),
-                (1, AttackEvent::Sound(Some(Sound::Cue(1)))),
-                (3, AttackEvent::Sound(Some(Sound::Cue(2)))),
+                (1, AttackEvent::sound(Some(Sound::Cue(1)))),
+                (3, AttackEvent::sound(Some(Sound::Cue(2)))),
                 (
                     7,
                     AttackEvent::Move {
@@ -3032,7 +3423,7 @@ mod tests {
                     AttackEvent::CycloneContact {
                         definition: Arc::clone(&projectile),
                         appearance,
-                        opening: false,
+                        capture: None,
                     },
                 ),
                 (
@@ -3040,7 +3431,7 @@ mod tests {
                     AttackEvent::CycloneContact {
                         definition: projectile,
                         appearance,
-                        opening: false,
+                        capture: None,
                     },
                 ),
             ];
@@ -3236,7 +3627,7 @@ mod tests {
             let mut events = vec![
                 (1, AttackEvent::Projectile(Arc::new(projectile))),
                 (1, AttackEvent::Defeat { rewards }),
-                (2, AttackEvent::Sound(Some(Sound::Cue(1)))),
+                (2, AttackEvent::sound(Some(Sound::Cue(1)))),
             ];
             if defeat_first {
                 events.swap(0, 1);
@@ -3347,7 +3738,7 @@ mod tests {
                                 duration: 3,
                             },
                         ),
-                        (u16::MAX, AttackEvent::Sound(Some(Sound::Cue(1)))),
+                        (u16::MAX, AttackEvent::sound(Some(Sound::Cue(1)))),
                         (
                             u16::MAX,
                             AttackEvent::PassThrough {
@@ -3433,6 +3824,9 @@ mod tests {
                 tp_cost: 8,
                 execution: ActionExecution::Attack(PreparedAttack {
                     recovery: 3,
+                    chain_at: Some(6),
+                    chain_retry_at: Some(7),
+                    combo_input_until: Some(6),
                     events: vec![
                         (
                             0,
@@ -3448,6 +3842,7 @@ mod tests {
                                 duration: 14,
                             },
                         ),
+                        (2, AttackEvent::WaitForLandingChain { settle: 4 }),
                         (
                             2,
                             AttackEvent::Land {
@@ -3475,7 +3870,7 @@ mod tests {
                             },
                         ),
                     ],
-                    ..PreparedAttack::new(100)
+                    ..PreparedAttack::new(8)
                 }),
             }]
             .into(),
@@ -3501,7 +3896,10 @@ mod tests {
             assert_eq!(battle.activity(ActorId(0)), crate::Activity::Action);
         }
         let landed_age = battle.action_age(action).unwrap();
-        assert!(battle.sequence(&action).unwrap().melee.is_some());
+        let dive = battle.sequence(&action).unwrap();
+        assert!(dive.accepts_combo_input());
+        assert!(dive.combo.unwrap().opens_at > landed_age);
+        assert!(dive.melee.is_some());
         assert!(battle.bypasses_body_collision(ActorId(0)));
         battle.actors[0].position[1] = 0.;
         battle.actors[0].movement.vertical = 0.;
@@ -3518,6 +3916,12 @@ mod tests {
                 .unwrap();
             assert_eq!(battle.action_age(action), Some(landed_age + elapsed));
             let frame = battle.step(BattleInput::default()).unwrap();
+            let landing = battle.sequence(&action).unwrap();
+            let window = landing.player_combo_window().unwrap();
+            assert_eq!(window.opens_at, landed_age + 2);
+            assert_eq!(window.retry_at, Some(landed_age + 3));
+            assert_eq!(window.ends_at, landed_age + 4);
+            assert_eq!(landing.accepts_combo_input(), elapsed < 2);
             assert_eq!(
                 frame
                     .cues
@@ -3542,6 +3946,8 @@ mod tests {
             crate::ModelRequest::Play { actor: ActorId(0), motion: MotionBinding { model: ResourceId(1), clip: 0 }, pose } if pose.repeat && pose.blend == 3
         )));
         assert_eq!(battle.action_age(action), Some(landed_age + 4));
+        let recovery = battle.sequence(&action).unwrap();
+        assert!(recovery.player_combo_window().is_none());
         assert_eq!(battle.action_recovery_remaining(action), Some(3));
         assert_eq!(battle.actors[0].tp, 32);
         for remaining in (0..3).rev() {
