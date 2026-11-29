@@ -144,6 +144,7 @@ impl crate::GameWorld {
             Choice {
                 operation: choice.clone(),
                 selection: Selection::Lines(LineSelection {
+                    page_start: 0,
                     first_line,
                     last_line,
                     selected_line: first_line,
@@ -314,9 +315,11 @@ pub enum Selection {
     Number(NumberSelection),
 }
 
-/// Zero-based display lines; the script result is one based.
+/// The cursor uses zero-based lines on the visible page.
 #[derive(Debug, Clone)]
 pub struct LineSelection {
+    /// Number of message lines preceding the visible page.
+    pub(crate) page_start: u8,
     pub first_line: u8,
     pub last_line: u8,
     pub selected_line: u8,
@@ -348,7 +351,7 @@ impl Selection {
     }
     pub fn value(&self) -> i32 {
         match self {
-            Self::Lines(lines) => i32::from(lines.selected_line) + 1,
+            Self::Lines(lines) => i32::from(lines.page_start) + i32::from(lines.selected_line) + 1,
             Self::Number(number) => number.value,
         }
     }

@@ -1067,6 +1067,7 @@ impl NativeHost<'_> {
                 let choice = crate::dialogue::Choice {
                     operation: self.world.operations.begin()?,
                     selection: crate::dialogue::Selection::Lines(crate::dialogue::LineSelection {
+                        page_start: page_start as u8,
                         first_line: (first - page_start) as u8,
                         last_line: (last - page_start) as u8,
                         selected_line: (initial - page_start) as u8,
