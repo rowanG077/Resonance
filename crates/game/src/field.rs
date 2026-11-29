@@ -860,7 +860,10 @@ impl FieldSession {
                     && !actor.interaction_anchor
                     && !actor.anchored_to_player()
                 {
+                    // Enemy symbols follow navigable surfaces and model barriers. Only
+                    // ordinary actors clip their steps against character cylinders.
                     if id != controlled_actor
+                        && actor.enemy.is_none()
                         && !event_paused
                         && actor.collidable
                         && actor.contact == resonance_events::ActorContact::Cylinder
@@ -2532,33 +2535,32 @@ mod tests {
     }
 
     #[test]
-    fn enemies_see_the_player_only_after_a_live_barrier_opens() {
-        let mut session = empty_session();
+    fn enemies_chase_past_actor_cylinders_after_a_live_barrier_opens() {
+        let mut code = vec![4, 0, 0, 0];
+        native(
+            &mut code,
+            NativeCall::SpawnEnemyActor,
+            &[2, 0, 0, 0, 0, 0, 0, 0, 8, 0, 2, 1, 0, 1, 600, 0],
+        );
+        code.push(0x20ff);
+        let resources = ResourceLibrary {
+            bindings: [(2, (ResourceKind::Model, 2))].into(),
+            ..Default::default()
+        };
+        let mut session = session(runtime(code, resources));
+        session.walkmesh = navigation::WalkMesh::new(&[resonance_content::field::CollisionGroup {
+            surface: 0,
+            vertices: vec![[-500., -500., 0.], [500., -500., 0.], [0., 500., 0.]],
+            triangles: vec![[0, 1, 2]],
+        }])
+        .unwrap();
         let world = &mut session.events.world;
         world.controlled_actor = 1;
         world.input_enabled = true;
         let mut player = Actor::new(1, [0., -300., 0.]);
         player.grounded = false;
         world.insert_actor(1, player);
-        let mut enemy = Actor::new(2, [0.; 3]);
-        enemy.grounded = false;
-        enemy.enemy = Some(resonance_events::Enemy {
-            event: 0,
-            behavior: 0,
-            normal_speed: 0.,
-            alert_speed: 0.,
-            random_turns: 0,
-            alert_response: 0,
-            sight_angle: 90.,
-            sight_distance: 600.,
-            alerted: false,
-            event_parameters: [0; 2],
-            pause_ticks: 0,
-            pause_outside_view: false,
-            script_flag: false,
-            reaction: resonance_events::effect::StunEffect::None,
-        });
-        world.insert_actor(2, enemy);
+        world.insert_actor(4, Actor::new(4, [0., -40., 0.]));
         let mut door = Actor::new(3, [0., -150., 0.]);
         door.grounded = false;
         door.model_collision = Some(resonance_content::test_support::solid_box(
@@ -2583,6 +2585,12 @@ mod tests {
                 .unwrap()
                 .alerted
         );
+        for _ in 0..16 {
+            session.step(FieldInput::default()).unwrap();
+        }
+        let enemy = &session.events.world.actors[&2];
+        let obstacle = &session.events.world.actors[&4];
+        assert!(enemy.position[1] + enemy.radius < obstacle.position[1] - obstacle.radius);
     }
 
     #[test]
