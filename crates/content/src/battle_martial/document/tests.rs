@@ -16,15 +16,25 @@ fn member_document(contact_power: Value, projectile_override: bool) -> Value {
     let pose = json!({"clip":"idle","blend":0,"rate":0.0});
     let attack = json!({
         "status":"prepared",
+        "skill_effects":true, "presentation":[],
         "duration":50,"recovery":10,"events":[[0,contact],[0,shot],[3,{"projectile":{"member":3}}]],
         "callback_hits":{"1":hit},"pose_sequence":[{"start":{"at":0},"pose":pose}],
-        "flight":{"gravity_at":10,"gravity":-1.0,"finish_pose":pose},
-        "hammer":{"pattern":{"kind":"single","alternate_events":[[2,contact],[4,shot]]},"hits":[hit,hit,hit],"impact_effect":1,"impact_sound":2},
+        "finish_pose":pose,
+        "hammer":{"member":7,"birth_effects":[15,16,17],"pattern":{"kind":"single","toss_luck_divisor":8,
+            "ice":{"member":17,"variant":1},"toss":{"member":17,"variant":2}},
+            "hits":[hit,hit,hit],"impact_effect":1,"impact_sound":2},
         "steal":{"attempt_at":10,"bonus_at":15,"success_duration":60,"success_events":[[3,contact]],
-            "bonus_hit":hit,"bonus_offset":[0.0,0.0,0.0],"bonus_forward_speed":1.0,"bonus_velocity_jitter":[0.0,0.0,0.0]},
-        "fierce_fang":{"hits":[hit,hit]},"hurricane_hit":hit
+            "bonus_member":7,"bonus_effect":14,"bonus_hit":hit,
+            "bonus_offset":[0.0,0.0,0.0],"bonus_forward_speed":1.0,"bonus_velocity_jitter":[0.0,0.0,0.0]},
+        "fierce_fang":{"hits":[hit,hit],"earth_projectile":9,"earth_effect":11,"finisher_recoil":7,"lifetime":2,"size":90.0},
+        "contact_burst":{"hit":hit,"projectile":{"cylinder":{"lifetime":2,"radius":100.0,"height":50.0}},"effect":108}
     });
-    json!({"variants":{"0":attack,"1":attack,"2":{"status":"unsupported","reason":"unresolved authored command"}}})
+    json!({"variants":{
+        "0":attack,
+        "1":{"status":"prepared","duration":50,"recovery":10,"events":[[2,contact],[4,shot]]},
+        "2":{"status":"prepared","duration":55,"recovery":15,"events":[[6,shot]]},
+        "3":{"status":"unsupported","reason":"unresolved authored command"}
+    }})
 }
 
 fn member() -> Result<Member> {
@@ -55,50 +65,54 @@ fn native_contacts_keep_main_hammer_and_theft_tracks_and_explicit_overrides() ->
     );
     let library = f.open(&[])?;
     let catalogue = library.document::<Catalogue>(MARTIAL_ATTACKS)?;
-    for variant in [0, 1] {
-        let attack = catalogue.variant(Binding {
-            member: 17,
-            variant,
-        })?;
-        let hammer = attack.hammer.as_ref().unwrap();
-        let HammerPattern::Single { alternate_events } = &hammer.pattern else {
-            panic!("expected single hammer pattern")
-        };
-        let theft = attack.steal.as_ref().unwrap();
-        for (events, expected) in [
-            (&attack.events, &[(0, None), (0, Some(2)), (3, Some(3))][..]),
-            (alternate_events, &[(2, None), (4, Some(2))][..]),
-            (&theft.success_events, &[(3, None)][..]),
-        ] {
-            let observed: Vec<_> = events
-                .iter()
-                .map(|(tick, event)| {
-                    let projectile = match event {
-                        Event::Contact(contact) => {
-                            assert_eq!(contact.hit.power, Power::Fixed(0));
-                            None
-                        }
-                        Event::Projectile { member, hit, .. } => {
-                            assert!(hit.is_none());
-                            Some(*member)
-                        }
-                        other => panic!("unexpected event at tick {tick}: {other:?}"),
-                    };
-                    (*tick, projectile)
-                })
-                .collect();
-            assert_eq!(observed, expected);
-        }
-        assert_eq!(attack.callback_hits[&1].power, Power::Normal);
-        assert_eq!(attack.duration, 50);
-        assert_eq!(hammer.hits.len(), 3);
-        assert_eq!(theft.success_duration, 60);
+    let attack = catalogue.variant(Binding {
+        member: 17,
+        variant: 0,
+    })?;
+    let hammer = attack.hammer.as_ref().unwrap();
+    let HammerPattern::Single { ice, toss, .. } = &hammer.pattern else {
+        panic!("expected single hammer pattern")
+    };
+    let theft = attack.steal.as_ref().unwrap();
+    for (events, expected) in [
+        (&attack.events, &[(0, None), (0, Some(2)), (3, Some(3))][..]),
+        (
+            &catalogue.variant(*ice)?.events,
+            &[(2, None), (4, Some(2))][..],
+        ),
+        (&catalogue.variant(*toss)?.events, &[(6, Some(2))][..]),
+        (&theft.success_events, &[(3, None)][..]),
+    ] {
+        let observed: Vec<_> = events
+            .iter()
+            .map(|(tick, event)| {
+                let projectile = match event {
+                    Event::Contact(contact) => {
+                        assert_eq!(contact.hit.power, Power::Fixed(0));
+                        None
+                    }
+                    Event::Projectile { member, hit, .. } => {
+                        assert!(hit.is_none());
+                        Some(*member)
+                    }
+                    other => panic!("unexpected event at tick {tick}: {other:?}"),
+                };
+                (*tick, projectile)
+            })
+            .collect();
+        assert_eq!(observed, expected);
     }
+    assert_eq!(attack.callback_hits[&1].power, Power::Normal);
+    assert_eq!(attack.duration, 50);
+    assert!(attack.skill_effects);
+    assert!(attack.presentation.as_ref().is_some_and(Vec::is_empty));
+    assert_eq!(hammer.hits.len(), 3);
+    assert_eq!(theft.success_duration, 60);
     assert!(
         catalogue
             .variant(Binding {
                 member: 17,
-                variant: 2
+                variant: 3
             })
             .is_err()
     );
@@ -149,7 +163,7 @@ fn explicit_native_bindings_require_existing_members_and_variants() -> Result<()
         decoded
             .variant(Binding {
                 member: 17,
-                variant: 3
+                variant: 4
             })
             .is_err()
     );
@@ -172,15 +186,10 @@ fn explicit_native_bindings_require_existing_members_and_variants() -> Result<()
 #[test]
 fn secondary_track_changes_remain_local_without_equal_recipe_aliases() -> Result<()> {
     let mut original = member()?;
-    original.variants.retain(|id, _| *id == 0);
-    let SceneAction::Prepared(attack) = original.variants.get_mut(&0).unwrap() else {
+    let SceneAction::Prepared(ice) = original.variants.get_mut(&1).unwrap() else {
         panic!()
     };
-    let HammerPattern::Single { alternate_events } = &mut attack.hammer.as_mut().unwrap().pattern
-    else {
-        panic!()
-    };
-    let Event::Contact(contact) = &mut alternate_events[0].1 else {
+    let Event::Contact(contact) = &mut ice.events[0].1 else {
         panic!()
     };
     contact.radius += 1.;
@@ -193,11 +202,7 @@ fn secondary_track_changes_remain_local_without_equal_recipe_aliases() -> Result
     let Event::Contact(main) = &attack.events[0].1 else {
         panic!()
     };
-    let HammerPattern::Single { alternate_events } = &attack.hammer.as_ref().unwrap().pattern
-    else {
-        panic!()
-    };
-    let Event::Contact(alternate) = &alternate_events[0].1 else {
+    let Event::Contact(alternate) = &decoded.variants[&1].prepared()?.events[0].1 else {
         panic!()
     };
     let Event::Contact(theft) = &attack.steal.as_ref().unwrap().success_events[0].1 else {
