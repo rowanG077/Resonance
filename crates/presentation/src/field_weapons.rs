@@ -729,19 +729,15 @@ fn dynamics<const VISIT: u8>(
             if let Some(actor) = field.events.world.field_model_actor(actor_id) {
                 rig.controls(actor, &field.events.world);
             }
-            let yaw = helper
+            let rotation = helper
                 .compute_global_transform(entity)
-                .map(|world| {
-                    super::sparse_animation::affine::rotation(world.affine())
-                        .to_euler(EulerRot::ZYX)
-                        .0
-                        .to_degrees()
-                })
-                .unwrap_or_default();
+                .map(|world| super::sparse_animation::affine::rotation(world.affine()))
+                .unwrap_or(Quat::IDENTITY);
             if rig
                 .advance(
                     &helper,
-                    yaw,
+                    rotation,
+                    None,
                     field.events.tick(),
                     state.checkpoint.is_some(),
                     layer
