@@ -27,8 +27,12 @@ fn prepared_defense_system_follows_content_and_rejects_missing_bindings() -> Res
     let session = SessionData::load(&files)?;
     let menus = session.rules.as_deref().unwrap();
     let party = Party::new(&session, Default::default())?;
+    let library = files.library().context("named library required")?;
+    let field = library.native_key::<resonance_content::field::document::Definition>(332)?;
+    let formation = library.native_key::<resonance_content::battle_rules::Formation>(43)?;
+    let arena = library.native_key::<resonance_content::battle_stage::document::Definition>(13)?;
     let options = || PrepareOptions {
-        map: 332,
+        field: Some(field.clone()),
         story: 2500,
         random_seed: 0x2345,
         event_flags: Default::default(),
@@ -55,8 +59,9 @@ fn prepared_defense_system_follows_content_and_rejects_missing_bindings() -> Res
             &party,
             Setup {
                 route: [0; 5],
-                encounter: Encounter::Formation(43),
-                arena: 13,
+                encounter: Encounter::Formation(formation.clone()),
+                arena: arena.clone(),
+                native_arena: Some(13),
                 music: None,
                 defeat: DefeatPolicy::ResumeEvent,
             },
@@ -66,7 +71,14 @@ fn prepared_defense_system_follows_content_and_rejects_missing_bindings() -> Res
         let (assets, prepared, _) = inputs.prepare_named(menus, options(), &catalogue)?;
         Ok::<_, anyhow::Error>((assets, prepared))
     }?;
-    let content: Definition = resonance_content::battle_rules::defense(&files)?;
+    let content = resonance_content::battle_rules::defense(&files)?;
+    let catalogue = resonance_content::battle_audio::document::Catalogue::capture(
+        &mut library.snapshot(),
+        &|| false,
+    )?;
+    let bound = content.clone().try_map(Ok, |key| {
+        catalogue.bind(&key, resonance_content::sound::Role::Effect)
+    })?;
     let first_enemy = prepared.characters.len();
     let members: Vec<_> = assets
         .enemies
@@ -76,24 +88,26 @@ fn prepared_defense_system_follows_content_and_rejects_missing_bindings() -> Res
         .map(|(index, spawn)| {
             Ok((
                 ActorId::from_index(first_enemy + index)?,
-                assets.enemies.resources[spawn.resource].monster.id,
+                assets.enemies.resources[usize::from(spawn.resource)]
+                    .key
+                    .clone(),
             ))
         })
         .collect::<Result<_>>()?;
-    for &(actor, monster) in &members {
+    for &(actor, ref monster) in &members {
         assert_eq!(
             prepared.core.actors()[actor.index()].one_damage_per_hit,
-            monster == content.arm
+            monster == &content.arm
         );
     }
     let core = members
         .iter()
-        .find(|(_, enemy)| *enemy == content.core.enemy)
+        .find(|(_, enemy)| enemy == &content.core.enemy)
         .unwrap()
         .0;
     let core_model = prepared.core.models().unwrap().definition(core).unwrap();
     let audio = |sound| Ok(Some(sound));
-    let native = definition(&content, &members, core_model, audio)?;
+    let native = definition(&bound, &members, core_model, audio)?;
     assert_eq!(native.arms.map(|arm| arm.anchor.bone), [6, 3, 11, 9]);
     assert_eq!(
         prepared.core.actors()[core.index()].position,
@@ -107,11 +121,16 @@ fn prepared_defense_system_follows_content_and_rejects_missing_bindings() -> Res
     assert_eq!(native.deployment_ticks, 120);
     assert_eq!(native.deployment_hp_percent, 66);
 
-    let mut changed = content.clone();
-    changed.core.enemy = 11;
-    changed.arm = 12;
-    changed.orbit = 13;
-    changed.repair.enemy = 14;
+    let mut changed = bound.clone();
+    let component = |name| {
+        resonance_content::battle_enemy::document::Key::new(format!(
+            "battle/enemies/remapped-{name}"
+        ))
+    };
+    changed.core.enemy = component("core")?;
+    changed.arm = component("arm")?;
+    changed.orbit = component("orbit")?;
+    changed.repair.enemy = component("repair")?;
     changed.arm_joints.reverse();
     changed.repair.position = [300., 20., -50.];
     changed.repair.heading = 27.;
@@ -123,20 +142,20 @@ fn prepared_defense_system_follows_content_and_rejects_missing_bindings() -> Res
     changed.repair_cycle.self_ticks = 7;
     changed.repair_cycle.orbit_ticks = 3;
     changed.messages.automatic = "Test repair".into();
-    changed.repair_sound = 77;
+    changed.repair_sound = resonance_battle::Sound::Cue(77);
     let renamed: Vec<_> = members
         .iter()
-        .map(|&(actor, enemy)| {
+        .map(|(actor, enemy)| {
             (
-                actor,
-                if enemy == content.core.enemy {
-                    changed.core.enemy
-                } else if enemy == content.arm {
-                    changed.arm
-                } else if enemy == content.orbit {
-                    changed.orbit
+                *actor,
+                if enemy == &content.core.enemy {
+                    changed.core.enemy.clone()
+                } else if enemy == &content.arm {
+                    changed.arm.clone()
+                } else if enemy == &content.orbit {
+                    changed.orbit.clone()
                 } else {
-                    changed.repair.enemy
+                    changed.repair.enemy.clone()
                 },
             )
         })
@@ -169,14 +188,17 @@ fn prepared_defense_system_follows_content_and_rejects_missing_bindings() -> Res
     assert!(!assets.files.diagnostics().has_errors() && !prepared.core.is_diagnostic());
     #[cfg(feature = "test-support")]
     {
-        use resonance_battle::{ActorAvailability, BattleClock, BattleInput, Cue, Sound};
+        use resonance_battle::{ActorAvailability, BattleClock, BattleInput, Cue};
         let mut assets = assets;
         let mut recipe = content.clone();
         recipe.repair_cycle.self_ticks = 4;
         recipe.repair_cycle.orbit_ticks = 3;
         recipe.repair_cycle.self_percent = 40;
         recipe.repair_cycle.orbit_percent = 30;
-        recipe.repair_sound = 77;
+        let repair_sound = catalogue.bindings.sounds.target(77)?.clone();
+        let prepared_sound =
+            catalogue.bind(&repair_sound, resonance_content::sound::Role::Effect)?;
+        recipe.repair_sound = repair_sound.clone();
         recipe.messages.automatic = "Prepared repair".into();
         recipe.repair.heading = 27.;
         recipe.core.heading = -75.;
@@ -214,7 +236,7 @@ fn prepared_defense_system_follows_content_and_rejects_missing_bindings() -> Res
                 recipe.core.heading
             );
         }
-        assert!(selected.sounds.contains(&77));
+        assert!(selected.sounds.contains(&repair_sound));
         assert!(live.feedback.recovery_tint.is_some());
         live.core.suppress_automatic_decisions();
         let base_defense = live.core.actors()[core.index()].equipment.stats.defense;
@@ -268,10 +290,8 @@ fn prepared_defense_system_follows_content_and_rejects_missing_bindings() -> Res
                     }
                     Cue::EffectNotice { text, .. } => notices.push(text.clone()),
                     Cue::Sound {
-                        sound: Sound::Cue(77),
-                        priority: 2,
-                        ..
-                    } => sounds += 1,
+                        sound, priority: 2, ..
+                    } if *sound == prepared_sound => sounds += 1,
                     _ => (),
                 }
             }

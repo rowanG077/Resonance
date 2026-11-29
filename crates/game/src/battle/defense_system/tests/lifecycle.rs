@@ -42,8 +42,18 @@ pub(super) fn check_repeated_contact_deaths(
             .context("repair model missing")?
             .defeat_appearance
             == resonance_battle::DefeatAppearance::Fade;
-        let attack =
-            battle.record_technique_acquisition(leader, resonance_battle::TechniqueId(1))?;
+        let arte = assets
+            .files
+            .library()
+            .context("named library required")?
+            .native_key::<resonance_content::arte::document::Entry>(1)?;
+        let id = resonance_battle::TechniqueId(u16::try_from(
+            assets
+                .files
+                .catalogue::<resonance_content::arte::document::Entry>()?
+                .resolve(&arte)?,
+        )?);
+        let attack = battle.record_technique_acquisition(leader, id)?;
         // Keep the original attack geometry and death flow, shortening only damage.
         battle.set_instant_kill(true);
         let mut frames: Vec<BattleFrame> = Vec::new();

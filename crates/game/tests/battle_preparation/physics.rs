@@ -2,7 +2,7 @@
 //! GC reference receipts are retained in tools/oracle/fixtures/battle-physics.json.
 use super::*;
 use resonance_battle::{Activity, ActorId, Control, ControlInput, Cue, TechniqueId};
-use resonance_content::{diagnostics::Diagnostics, session::SessionData};
+use resonance_content::session::SessionData;
 
 struct Fixture {
     files: Files,
@@ -11,13 +11,7 @@ struct Fixture {
 
 impl Fixture {
     fn load() -> Result<Self> {
-        let files = resonance_content::preparation::capture(
-            &resonance_content::library::Library::open(&common::asset_root(), &[])?,
-            &[],
-            || false,
-            Diagnostics::new(true),
-        )?;
-        let session = SessionData::load(&files)?;
+        let (files, session, _) = super::installed_session()?;
         Ok(Self { files, session })
     }
 
@@ -32,7 +26,7 @@ impl Fixture {
         mode: Control,
         configure: impl Fn(&mut Actor),
     ) -> Result<FixtureBattle> {
-        self.battle_with_loadout(character, learned, mode, 1, [0; 4], configure)
+        self.battle_with_loadout(character, learned, mode, 1, Default::default(), configure)
     }
 
     fn battle_with_loadout(
@@ -41,29 +35,58 @@ impl Fixture {
         learned: &[u16],
         mode: Control,
         formation: u16,
-        skills: [u8; 4],
+        skills: [Option<resonance_content::ex_skills::Key>; 4],
         configure: impl Fn(&mut Actor),
     ) -> Result<FixtureBattle> {
         let menus = self.session.rules.as_ref().context("missing rules")?;
         let mut party = resonance_events::party::Party::new(&self.session, Default::default())?;
-        party.formation = vec![character];
-        party.field_leader = character;
+        let owner =
+            native_key::<resonance_content::characters::Entry>(&self.files, u32::from(character))?;
+        party.formation = vec![owner.clone()];
+        party.field_leader = Some(owner.clone());
         party.settings.battle_controls = [0; 4];
-        let member = &mut party.members[usize::from(character - 1)];
+        let index = party.member_index(&owner).map_err(anyhow::Error::msg)?;
+        let member = &mut party.members[index];
         // Keep learning transitions from replacing an input during these loops.
         let catalogue = resonance_content::arte::Catalogue::load(&self.files)?;
-        let character_kind = battle::party::Character::try_from(character)?;
-        member.techniques.extend(
-            catalogue
-                .learned_by(character)?
-                .iter()
-                .copied()
-                .filter(|&arte| battle::martial::technique(character_kind, arte).is_some()),
-        );
-        member.techniques.extend(learned);
-        member.shortcuts = [learned[0]; 4];
+        let role = self
+            .files
+            .catalogue::<resonance_content::characters::Entry>()?
+            .get(&owner)?
+            .native_role;
+        for key in catalogue.learned_by(&owner)? {
+            let entry = self
+                .files
+                .catalogue::<resonance_content::arte::document::Entry>()?
+                .get(key)?;
+            let action = self
+                .files
+                .catalogue::<resonance_content::action::Definition>()?
+                .get(&entry.action)?;
+            let supported = match action.execution {
+                resonance_content::action::Execution::NativeRecipe { original_arte } => role
+                    .is_some_and(|role| battle::martial::technique(role, original_arte).is_some()),
+                resonance_content::action::Execution::Martial(_)
+                | resonance_content::action::Execution::Spell(_) => true,
+                _ => false,
+            };
+            if supported {
+                member.techniques.insert(key.clone());
+            }
+        }
+        let learned = learned
+            .iter()
+            .map(|&id| {
+                native_key::<resonance_content::arte::document::Entry>(&self.files, u32::from(id))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        member.techniques.extend(learned.iter().cloned());
+        member.shortcuts = std::array::from_fn(|_| learned.first().cloned());
         member.ex_skills = skills;
-        member.ex_gems = skills.map(|skill| if skill == 0 { 0 } else { 4 });
+        member.ex_gems = member
+            .ex_skills
+            .each_ref()
+            .map(|skill| if skill.is_some() { 4 } else { 0 });
         member.compound_ex_skills.clear();
         member.overlimit = 0;
         member.base_stats[0] = 9000;
@@ -76,15 +99,16 @@ impl Fixture {
             &self.session,
             &party,
             opening_setup(
+                &self.files,
                 formation,
                 resonance_events::battle::DefeatPolicy::ResumeEvent,
-            ),
+            )?,
             self.files.diagnostics().clone(),
             &|| false,
         )?;
         let prepared = assets.prepare_fixture(
             menus,
-            opening_options(1),
+            opening_options(&self.files, 1)?,
             |_| Ok(None),
             |actors| {
                 for (index, (actor, setup)) in actors.iter_mut().enumerate() {
@@ -100,7 +124,7 @@ impl Fixture {
                 Ok(())
             },
         )?;
-        let mut battle = FixtureBattle(prepared.core);
+        let mut battle = FixtureBattle(prepared.core, self.files.clone());
         for index in 1..battle.actors().len() {
             battle.set_fixture_neutral_control(ActorId::from_index(index)?)?;
         }
@@ -114,7 +138,7 @@ impl Fixture {
 /// The published frame owns requests emitted after contact resolution. Consume
 /// them exactly as the ordinary game host does, before the next physics step.
 /// Dropping these requests leaves hurt poses stale and changes collision geometry.
-struct FixtureBattle(Battle);
+struct FixtureBattle(Battle, Files);
 
 impl std::ops::Deref for FixtureBattle {
     type Target = Battle;
@@ -168,9 +192,10 @@ fn cast_after_normals(battle: &mut FixtureBattle, count: u8) -> Result<usize> {
     let mut input = buttons(true, false, false);
     let mut normals = 0;
     let mut hits = 0;
+    let mut after_pose = None;
     for _ in 0..300 {
         let frame = battle.step(input)?;
-        input = BattleInput::default();
+        input = after_pose.take().unwrap_or_default();
         hits += frame
             .cues
             .iter()
@@ -186,7 +211,13 @@ fn cast_after_normals(battle: &mut FixtureBattle, count: u8) -> Result<usize> {
             })
         {
             normals += 1;
-            input = buttons(normals < count, normals == count, false);
+            let next = buttons(normals < count, normals == count, false);
+            if normals == 1 {
+                input = next;
+            } else {
+                // A chained normal discards input edges on its first pose update.
+                after_pose = Some(next);
+            }
         }
         if battle.casting_remaining(owner).is_some() {
             assert_eq!(normals, count);
@@ -218,7 +249,7 @@ fn published_spells_cancel_normal_recovery_and_allow_another_normal_chain() -> R
             1
         };
         let tp = battle.actors()[0].tp;
-        let uses = battle.technique_uses(owner, TechniqueId(spell));
+        let uses = battle.technique_uses(owner, technique_id(&battle.1, spell)?);
         assert_eq!(uses, Some(0));
         let mut total_hits = 0;
         for cycle in 0..4 {
@@ -238,7 +269,10 @@ fn published_spells_cancel_normal_recovery_and_allow_another_normal_chain() -> R
                 battle.actors()[0].tp,
                 (tp + total_hits as u16).min(battle.actors()[0].equipment.max_tp)
             );
-            assert_eq!(battle.technique_uses(owner, TechniqueId(spell)), uses);
+            assert_eq!(
+                battle.technique_uses(owner, technique_id(&battle.1, spell)?),
+                uses
+            );
             assert_eq!(
                 total_hits,
                 usize::from(count) * (cycle + 1),
@@ -280,9 +314,9 @@ fn published_demon_fang_picks_up_lloyd_knockdowns() -> Result<()> {
     Ok(())
 }
 
-fn assigned(technique: u16) -> BattleInput {
+fn assigned(technique: TechniqueId) -> BattleInput {
     BattleInput::from(ControlInput {
-        assigned_arte: Some(TechniqueId(technique)),
+        assigned_arte: Some(technique),
         ..ControlInput::neutral(ActorId::from_index(0).unwrap())
     })
 }
@@ -317,15 +351,16 @@ fn first_pickup_contact(
     let owner = ActorId::from_index(0)?;
     let target = ActorId::from_index(1)?;
     let opening = battle
-        .prepared_technique(owner, TechniqueId(arte))
+        .prepared_technique(owner, technique_id(&battle.1, arte)?)
         .unwrap()
         .action;
     let follow = battle
-        .prepared_technique(owner, TechniqueId(fang))
+        .prepared_technique(owner, technique_id(&battle.1, fang)?)
         .unwrap()
         .action;
     let mut hits = 0;
-    let mut frame = continuous_step(battle, assigned(arte), &mut hits)?;
+    let input = assigned(technique_id(&battle.1, arte)?);
+    let mut frame = continuous_step(battle, input, &mut hits)?;
     for _ in 0..240 {
         if frame.cues.iter().any(|cue| {
             matches!(cue,
@@ -350,7 +385,8 @@ fn first_pickup_contact(
         assert_eq!(battle.activity(target), Activity::KnockedDown);
     }
     let window = battle.actors()[1].reaction.stagger.window;
-    let mut frame = continuous_step(battle, assigned(fang), &mut hits)?;
+    let input = assigned(technique_id(&battle.1, fang)?);
+    let mut frame = continuous_step(battle, input, &mut hits)?;
     let mut follow_started = false;
     for _ in 0..240 {
         follow_started |= frame.cues.iter().any(|cue| {
@@ -457,16 +493,19 @@ fn published_late_pickups_preserve_reaction_poses_and_enemy_model_parts() -> Res
         (Control::Manual, 9, 87, false, false),
         (Control::SemiAuto, 9, 462, false, false),
     ] {
-        let skills = [
-            if follow_up {
-                resonance_content::menu_data::ex_effect::FOLLOW_UP
-            } else {
-                0
-            },
-            0,
-            0,
-            0,
-        ];
+        let owner = native_key::<resonance_content::characters::Entry>(&fixture.files, 1)?;
+        let skill = fixture.session.rules.as_ref().unwrap().ex_skills.characters[&owner]
+            .levels
+            .iter()
+            .flatten()
+            .find(|key| {
+                fixture.session.rules.as_ref().unwrap().ex_skills.skills[*key]
+                    .effects
+                    .contains(&resonance_content::menu_data::ex_effect::FOLLOW_UP)
+            })
+            .context("Lloyd has no declared Follow Up skill")?
+            .clone();
+        let skills = [follow_up.then_some(skill), None, None, None];
         let mut battle =
             fixture.battle_with_loadout(1, &[arte, 1], mode, formation, skills, |_| {})?;
         assert_eq!(
@@ -520,9 +559,10 @@ fn published_lloyd_pickup_loops_preserve_the_combo_and_exhaust_the_window() -> R
         battle.restore_fixture_placement(owner, [side * 650., 0., 0.], Some(side * 90.))?;
         battle.restore_fixture_placement(target, [side * 760., 0., 0.], Some(-side * 90.))?;
         let mut hits = 0;
-        continuous_step(&mut battle, assigned(arte), &mut hits)?;
+        let input = assigned(technique_id(&battle.1, arte)?);
+        continuous_step(&mut battle, input, &mut hits)?;
         let arcane = battle
-            .prepared_technique(owner, TechniqueId(arte))
+            .prepared_technique(owner, technique_id(&battle.1, arte)?)
             .unwrap()
             .action;
         let mut windows = Vec::new();
@@ -565,9 +605,11 @@ fn published_lloyd_pickup_loops_preserve_the_combo_and_exhaust_the_window() -> R
             );
             windows.push(battle.actors()[1].reaction.stagger.window);
             let before = hits;
-            continuous_step(&mut battle, assigned(1), &mut hits)?;
+            let input = assigned(technique_id(&battle.1, 1)?);
+            continuous_step(&mut battle, input, &mut hits)?;
             continuous_step(&mut battle, BattleInput::default(), &mut hits)?;
-            continuous_step(&mut battle, assigned(arte), &mut hits)?;
+            let input = assigned(technique_id(&battle.1, arte)?);
+            continuous_step(&mut battle, input, &mut hits)?;
             let mut contact = None;
             for _ in 0..120 {
                 let frame = continuous_step(&mut battle, BattleInput::default(), &mut hits)?;

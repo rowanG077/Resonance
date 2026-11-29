@@ -1,6 +1,8 @@
 //! Prepare optional feedback for a confirmed defeat.
 use anyhow::{Result, ensure};
 use resonance_battle::{ActorId, EffectAppearance, Sound};
+use symphonia_constants::BattleCue;
+use symphonia_constants::CommonEffect;
 
 #[derive(Clone)]
 pub struct Feedback {
@@ -16,11 +18,13 @@ pub struct AllyReaction {
     pub voices: [Option<Sound>; 2],
 }
 
-/// The highest-affinity companion reacts to Lloyd; ties favor the lowest character ID.
-fn closest(affinities: [i32; 9]) -> u8 {
-    (2..=9)
-        .max_by_key(|&id| (affinities[usize::from(id - 1)], std::cmp::Reverse(id)))
-        .unwrap()
+/// Ties follow the explicitly declared cohort order, independent of party rows.
+fn closest<K>(affinities: impl IntoIterator<Item = (K, i32)>) -> Option<K> {
+    affinities
+        .into_iter()
+        .enumerate()
+        .max_by_key(|(index, (_, affinity))| (*affinity, std::cmp::Reverse(*index)))
+        .map(|(_, (owner, _))| owner)
 }
 
 /// Prepare optional relationship voice lines and enemy defeat feedback.
@@ -31,63 +35,59 @@ pub fn feedback(
     common_resource: resonance_battle::ResourceId,
     mut resolve: impl FnMut(super::voice::Sound) -> Result<Option<resonance_battle::Sound>>,
 ) -> Result<Feedback> {
-    let affinities = party
-        .members
-        .iter()
-        .take(9)
-        .map(|member| member.affinity)
-        .collect::<Vec<_>>()
-        .try_into()
-        .map_err(|_| anyhow::anyhow!("missing party affinities"))?;
     let table = voices.party_table();
-    let pairs: std::collections::BTreeSet<_> = table.death_voice_pairs.iter().copied().collect();
+    let pairs: std::collections::BTreeSet<_> = table.death_voice_pairs.iter().cloned().collect();
     ensure!(
-        pairs.len() == table.death_voice_pairs.len()
-            && pairs.iter().flatten().all(|id| (1..=9).contains(id)),
-        "invalid death voice pair"
+        pairs.len() == table.death_voice_pairs.len(),
+        "duplicate death voice pair"
     );
-    let nearest = closest(affinities);
-    let voices = actors
+    let nearest = table.affinity_voice.as_ref().and_then(|policy| {
+        closest(
+            policy
+                .among
+                .iter()
+                .filter_map(|key| party.member(key).map(|member| (key, member.affinity))),
+        )
+    });
+    let lines = actors
         .iter()
-        .map(|&actor| {
+        .cloned()
+        .map(|actor| {
             Ok([
-                voices.select(actor, |v| v.ally_defeated[0], &mut resolve)?,
-                voices.select(actor, |v| v.ally_defeated[1], &mut resolve)?,
+                voices.select(actor.clone(), |v| v.ally_defeated[0].clone(), &mut resolve)?,
+                voices.select(actor, |v| v.ally_defeated[1].clone(), &mut resolve)?,
             ])
         })
         .collect::<Result<Vec<_>>>()?;
     let mut allies = Vec::new();
-    for (victim_index, &victim) in actors.iter().enumerate() {
+    for (victim_index, victim) in actors.iter().enumerate() {
         let super::model::ModelSource::Party(victim) = victim else {
             continue;
         };
-        for (recipient_index, &recipient) in actors.iter().enumerate() {
+        for (recipient_index, recipient) in actors.iter().enumerate() {
             let super::model::ModelSource::Party(recipient) = recipient else {
                 continue;
             };
-            let selected = if victim == super::party::Character::Lloyd {
-                recipient as u8 == nearest
-            } else if recipient == super::party::Character::Lloyd {
-                victim as u8 == nearest
-            } else {
-                pairs.contains(&[victim as u8, recipient as u8])
+            let selected = match table.affinity_voice.as_ref() {
+                Some(policy) if victim == &policy.center => nearest == Some(recipient),
+                Some(policy) if recipient == &policy.center => nearest == Some(victim),
+                _ => pairs.contains(&[victim.clone(), recipient.clone()]),
             };
-            if !selected {
-                continue;
+            if selected {
+                allies.push(AllyReaction {
+                    victim: ActorId::from_index(victim_index)?,
+                    recipient: ActorId::from_index(recipient_index)?,
+                    voices: lines[recipient_index],
+                });
             }
-            allies.push(AllyReaction {
-                victim: ActorId::from_index(victim_index)?,
-                recipient: ActorId::from_index(recipient_index)?,
-                voices: voices[recipient_index],
-            });
         }
     }
     Ok(Feedback {
         appearance: resonance_battle::EffectAppearance {
             resource: common_resource,
-            member: 14,
+            member: CommonEffect::Defeat.raw(),
         },
-        sound: resolve(super::voice::Sound::Cue(73))?,
+        sound: resolve(super::voice::Sound::from(BattleCue::Defeat))?,
         allies,
     })
 }
@@ -98,10 +98,46 @@ mod tests {
 
     #[test]
     fn closest_companion_uses_affinity_then_character_order() {
-        assert_eq!(closest([0; 9]), 2);
-        assert_eq!(closest([100, 0, 1, 0, 0, 0, 0, 0, 0]), 3);
+        assert_eq!(closest((2..=9).map(|id| (id, 0))), Some(2));
+        assert_eq!(
+            closest([
+                (2, 0),
+                (3, 1),
+                (4, 0),
+                (5, 0),
+                (6, 0),
+                (7, 0),
+                (8, 0),
+                (9, 0)
+            ]),
+            Some(3)
+        );
         // All companions participate, including those outside the active formation.
-        assert_eq!(closest([-5, 4, 4, 9, 0, 0, 0, 0, 0]), 4);
-        assert_eq!(closest([0, -3, -2, -1, 0, 1, 2, 3, 4]), 9);
+        assert_eq!(
+            closest([
+                (2, 4),
+                (3, 4),
+                (4, 9),
+                (5, 0),
+                (6, 0),
+                (7, 0),
+                (8, 0),
+                (9, 0)
+            ]),
+            Some(4)
+        );
+        assert_eq!(
+            closest([
+                (2, -3),
+                (3, -2),
+                (4, -1),
+                (5, 0),
+                (6, 1),
+                (7, 2),
+                (8, 3),
+                (9, 4)
+            ]),
+            Some(9)
+        );
     }
 }
