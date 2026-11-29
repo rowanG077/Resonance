@@ -378,6 +378,80 @@ fn idle_charge_accumulates_once_per_visit_including_action_admission() -> Result
 }
 
 #[test]
+fn save_frontlines_selects_support_buffs_by_level_and_known_weakness() -> Result<()> {
+    use crate::Character::{Colette, Sheena};
+    use crate::Element::{Fire, Water};
+    use crate::conditions::Buff::{HolySong, Quartz};
+    use resonance_content::arte::AiTargetScope::{Group, Single};
+
+    for (buff, party_level, known_water, should_cast) in [
+        (Quartz(Water), 20, false, false),
+        (Quartz(Water), 20, true, true),
+        (HolySong, 20, false, true),
+        (HolySong, 21, false, false),
+    ] {
+        let (caster, scope, targets, cost) = if buff == HolySong {
+            (Colette, Group, crate::RecoveryTargets::LivingAllies, 35)
+        } else {
+            (Sheena, Single, crate::RecoveryTargets::Target, 14)
+        };
+        let mut prepared = prepared_with_spell(crate::TechniqueCapabilities {
+            spell: true,
+            target: crate::TechniqueTarget::Ally,
+            ai_target_scope: scope,
+            ..Default::default()
+        })?;
+        let owner = ActorId(2);
+        let setup = &mut prepared.resources.actor_setup[owner.index()];
+        let policy = setup.companion.as_mut().unwrap();
+        policy.character = caster;
+        policy.initial_policy = [1, 4, 1]; // Nearest, Save, Frontlines.
+        policy.limits[4].tp_reserve_percent = 75;
+        policy.limits[4].buff_max_level_advantage = 0;
+        let spell = setup.techniques[0].action;
+        prepared.resources.actions.entries[spell.0] = Arc::new(recovery_cast(
+            crate::SpellBenefit::Buff(buff),
+            targets,
+            cost,
+        ));
+        for actor in &mut prepared.actors {
+            actor.equipment.stats.level = if actor.side == Side::Party {
+                party_level
+            } else {
+                20
+            };
+        }
+        prepared.actors[owner.index()].equipment.max_tp = 100;
+        prepared.actors[owner.index()].tp = 74;
+        // Only the farther enemy is weak to water. Colette starts with no enemy knowledge.
+        prepared.actors[3].weakness_known = caster == Sheena;
+        prepared.actors[3].equipment.affinities[Fire as usize + 1] = crate::Affinity::Weak;
+        prepared.actors[4].weakness_known = known_water;
+        prepared.actors[4].equipment.affinities[Water as usize + 1] = crate::Affinity::Weak;
+        let mut battle = prepared.finish()?;
+        for _ in 0..120 {
+            battle.step(crate::BattleInput::default())?;
+            if battle.runtime[owner.index()].task().action().is_some() {
+                break;
+            }
+        }
+        let (_, action) = battle.runtime[owner.index()]
+            .task()
+            .action()
+            .context("companion never started its opening action")?;
+        assert_eq!(battle.target(owner), Some(ActorId(3)));
+        if should_cast {
+            assert_eq!(action.action, spell, "{caster:?} {buff:?}");
+            assert_eq!(battle.actors[action.target.index()].side, Side::Party);
+        } else {
+            assert!(action.normal.is_some(), "{caster:?} {buff:?}");
+            assert_eq!(action.target, ActorId(3));
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn hold_position_keeps_current_spot_and_suppresses_autonomous_healing() -> Result<()> {
     let mut prepared = prepared_with_spell(spell_capabilities(true))?;
     prepared.resources.actor_setup[2]

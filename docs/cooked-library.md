@@ -1484,8 +1484,12 @@ entry, the engine subtracts the enemy roster's average level from the party
 roster's average level and clamps the result to -8..8. Buffs are considered when
 this difference is at most the configured limit, including equality. This value
 stays fixed through deaths and revivals. Healing and cures remain independent of
-the buff limit; affordable support techniques can be used below the offensive TP
-reserve. `do-not-use` blocks idle technique selection. In a committed combo,
+the buff limit. Affordable support techniques can be used on Frontlines and below
+the offensive TP reserve. For example, with the default Save thresholds, Colette
+can cast Holy Song at 75% TP or less when the party's average level is at most
+the enemy average. Sheena only chooses an elemental seal when at least one enemy
+has a known weakness to its element.
+`do-not-use` blocks idle technique selection. In a committed combo,
 `skills-and-magic` overrides that restriction, matching the original. Other combo
 positions use the imported reserve: lowering `do-not-use.tp_reserve_percent`
 allows affordable combo techniques above that value while idle selection stays
