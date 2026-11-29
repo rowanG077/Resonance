@@ -846,6 +846,13 @@ impl Battle {
         self.clear_hourglass();
         self.timed_hold = None;
     }
+
+    fn clear_unison_scene(&mut self, cues: &mut Vec<Cue>) {
+        if let Some(camera) = &mut self.camera {
+            camera.clear_scene();
+        }
+        cues.extend([Cue::ClearEffects, Cue::ClearStageTint]);
+    }
 }
 
 impl State {
@@ -875,6 +882,7 @@ impl State {
             }
         }
         if run.phase == UnisonPhase::Staging {
+            battle.clear_unison_scene(cues);
             battle.actors[run.target.unwrap().index()].position = [0.; 3];
             run.phase = UnisonPhase::Executing;
             run.elapsed = 0;
@@ -1280,6 +1288,7 @@ impl Run {
         let prelude = definition.combination_prelude.as_ref().unwrap();
         let combined = self.combined.as_mut().unwrap();
         battle.clear_unison_work(cues);
+        battle.clear_unison_scene(cues);
         battle.actors[self.target.unwrap().index()].position = [0.; 3];
         for (slot, &actor) in combined.actors.iter().enumerate() {
             let member = definition
@@ -1415,6 +1424,7 @@ impl Run {
 
     fn restore(&mut self, battle: &mut Battle, cues: &mut Vec<Cue>) {
         battle.clear_unison_work(cues);
+        battle.clear_unison_scene(cues);
         if let Some(models) = &mut battle.models {
             models.end_unison_weapons();
         }

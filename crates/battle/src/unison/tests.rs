@@ -931,7 +931,32 @@ fn surviving_target_keeps_combo_through_unison_and_ordinary_recovery() {
                     }
                     _ => Default::default(),
                 };
+                let previous = run.phase;
                 let frame = battle.step(input).unwrap();
+                let phase = frame.unison.as_ref().map(|scene| scene.phase);
+                let reset = matches!(
+                    (previous, phase),
+                    (UnisonPhase::Staging, Some(UnisonPhase::Executing))
+                        | (UnisonPhase::Executing, Some(UnisonPhase::CombinationPose))
+                        | (UnisonPhase::Restoring, None)
+                );
+                let first_move = frame
+                    .cues
+                    .iter()
+                    .position(|cue| matches!(cue, Cue::Started { .. } | Cue::EffectDuringPause(_)))
+                    .unwrap_or(frame.cues.len());
+                let (before_move, after_start) = frame.cues.split_at(first_move);
+                for cue in [Cue::ClearEffects, Cue::ClearStageTint] {
+                    assert_eq!(
+                        before_move.contains(&cue),
+                        reset,
+                        "{cue:?} at {previous:?} -> {phase:?}"
+                    );
+                    assert!(
+                        !after_start.contains(&cue),
+                        "{cue:?} after the move started"
+                    );
+                }
                 let reaction = &battle.actors[2].reaction;
                 if frame.unison.is_none() && !can_knock_down {
                     assert_eq!((reaction.combo_hits, reaction.combo_damage), (0, 0));
