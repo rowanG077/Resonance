@@ -8,6 +8,7 @@ use anyhow::{Context, Result, ensure};
 use std::{collections::BTreeSet, sync::Arc};
 
 const WINDUP_TICKS: u16 = 60;
+const OPENER_PROTECTION_TICKS: u32 = 60;
 const FIRST_SELECTION_TICKS: u16 = 90;
 const COMBINATION_POSE_TICKS: u16 = 60;
 const START_GRADE: i64 = 50;
@@ -1059,6 +1060,10 @@ impl State {
                 && !battle.enemy_conversations.active(*target)
         });
         battle.interrupt_actor(actor, cues);
+        battle.actors[actor.index()]
+            .reaction
+            .protection
+            .protect_transition(OPENER_PROTECTION_TICKS);
         battle.request_pose(actor, Some(member.windup_motion), member.windup_pose);
         if let Some(voice) = member.windup_voice {
             cues.push(battle.voice_cue(actor, voice, crate::VoicePriority::Action, None));
@@ -1146,6 +1151,7 @@ impl Run {
         for index in 0..battle.actors.len() {
             let actor = ActorId(index as u8);
             battle.end_overlimit(actor)?;
+            battle.actors[index].reaction.protection = Default::default();
             if battle.actors[index].available() {
                 if Some(actor) == self.target {
                     battle.reset_idle_state(actor);

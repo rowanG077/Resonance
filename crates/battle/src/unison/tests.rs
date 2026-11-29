@@ -226,6 +226,64 @@ fn contact(battle: &mut Battle, action: ActionId) {
 }
 
 #[test]
+fn opener_avoids_spell_damage_but_can_be_interrupted_by_a_forced_reaction() -> Result<()> {
+    let ally = ActorId(0);
+    let initiator = ActorId(1);
+    for force in [false, true] {
+        let mut battle = fixture(false);
+        battle.actors[initiator.index()].control = Control::Manual;
+        let mut spell = crate::tests::contact_projectile(false, true);
+        spell.lifetime = None;
+        // Give the lingering spell one contact point at each party member.
+        spell.motion.contact_path = vec![vec![
+            battle.actor(initiator)?.position,
+            battle.actor(ally)?.position,
+        ]];
+        let contact = spell.contact.as_mut().unwrap();
+        contact.cooldown = 1;
+        contact.hit.kind = crate::DamageKind::Magic;
+        contact.hit.reaction.force = force;
+        battle.emit_at(
+            Arc::new(spell),
+            ActionId(99),
+            ActorId(2),
+            initiator,
+            [0.; 3],
+            0.,
+        )?;
+
+        // Age the projectile past its birth frame so it hits as soon as windup ends.
+        battle.step(Default::default())?;
+        let hp = battle.actor(initiator)?.hp;
+        let ally_hp = battle.actor(ally)?.hp;
+        battle.step(BattleInput {
+            unison: Some(UnisonInput::Activate(initiator)),
+            ..Default::default()
+        })?;
+        advance_to_phase(&mut battle, UnisonPhase::Opening, 70);
+        assert_eq!(battle.actor(initiator)?.hp, hp);
+        assert!(battle.actor(ally)?.hp < ally_hp);
+        if force {
+            assert_eq!(battle.activity(initiator), crate::Activity::Hurt);
+            continue;
+        }
+        assert_eq!(battle.activity(initiator), crate::Activity::Action);
+
+        // After a miss, the sixtieth ordinary actor update ends protection.
+        crate::tests::step_idle(&mut battle, 58)?;
+        assert_eq!(
+            battle.last_unison_completion(),
+            Some(&UnisonCompletion::Cancelled)
+        );
+        assert_eq!(battle.actor(initiator)?.hp, hp);
+        battle.step(Default::default())?;
+        assert!(battle.actor(initiator)?.hp < hp);
+        assert_eq!(battle.activity(initiator), crate::Activity::Hurt);
+    }
+    Ok(())
+}
+
+#[test]
 fn companion_kill_during_unison_leaves_the_hud_with_the_opener_until_it_returns() -> Result<()> {
     let mut encounter = fixture(false);
     let target = ActorId(2);
@@ -937,9 +995,17 @@ fn selected_artes_defer_defeat_then_restore_the_ordinary_battle() {
         battle.actors[2].reaction.contributor_hits[0] = 3;
         contact(&mut battle, action);
         advance_to_phase(&mut battle, UnisonPhase::Selecting, 4);
+        battle.actors[1].reaction.protection.item();
+        battle.actors[2].reaction.protection.recover();
         let positions: Vec<_> = battle.actors.iter().map(|actor| actor.position).collect();
         let staged = battle.step(select(0b11)).unwrap().unison.unwrap();
         assert_eq!(staged.phase, UnisonPhase::Staging);
+        assert!(
+            battle
+                .actors
+                .iter()
+                .all(|actor| actor.reaction.protection == crate::Protection::default())
+        );
         assert_eq!(staged.selected, [ActorId(0)]);
         assert_eq!(battle.actors[2].reaction.combo_hits, 4);
         assert_eq!(battle.actors[2].reaction.combo_damage, 31);
