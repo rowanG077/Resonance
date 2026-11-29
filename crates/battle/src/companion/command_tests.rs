@@ -1,5 +1,19 @@
 use super::*;
 
+fn assist_input(
+    battle: &mut Battle,
+    actor: ActorId,
+    action: crate::ActionKey,
+) -> Result<crate::ControlInput> {
+    let leader = ActorId(0);
+    battle
+        .prepare_assist_shortcut(leader, 0, Some((actor, action)))?
+        .commit();
+    let mut input = crate::ControlInput::neutral(leader);
+    input.assist[0].pressed = true;
+    Ok(input)
+}
+
 fn terminal_checkpoint(retry: bool, recovery: u16) -> Result<(Battle, crate::ActionId)> {
     let mut prepared = prepared_combo_arte(true)?;
     let attack =
@@ -310,30 +324,163 @@ fn explicit_command_bypasses_autonomous_enable_setting() -> Result<()> {
     Ok(())
 }
 
+fn approach_to_support(battle: &mut Battle, caster: ActorId, recipient: ActorId) -> Result<()> {
+    battle.refresh_strategy(&rows(battle, [1, 8, 2]))?;
+    battle.advance_companion_ai(caster, &mut Vec::new())?;
+    assert_eq!(battle.activity(caster), crate::Activity::Approaching);
+    assert_eq!(battle.runtime[caster.index()].support_target, recipient);
+    Ok(())
+}
+
 #[test]
-fn queued_support_spell_waits_for_idle_target_resolution() -> Result<()> {
-    let prepared = prepared_with_spell(crate::TechniqueCapabilities {
-        uses_weapon_reach: true,
-        ..spell_capabilities(true)
-    })?;
-    let mut battle = prepared.finish().unwrap();
+fn support_shortcuts_select_the_lowest_hp_percentage_when_casting_starts() -> Result<()> {
+    use crate::conditions::Condition::AttackUp;
+
+    let caster = ActorId(2);
+    let action = crate::ActionKey(7);
+    let buff = crate::SpellBenefit::Stat {
+        condition: AttackUp,
+        percent: 10,
+        duration: 600,
+    };
+    let heal = crate::SpellBenefit::Hp(30);
+    for (benefit, approach_control) in [
+        (heal, None),
+        (heal, Some(Control::Auto)),
+        (buff, None),
+        (buff, Some(Control::SemiAuto)),
+    ] {
+        let healing = matches!(benefit, crate::SpellBenefit::Hp(_));
+        let mut prepared = prepared_with_spell(crate::TechniqueCapabilities {
+            healing,
+            ..spell_capabilities(true)
+        })?;
+        prepared.resources.actions.entries[7] =
+            Arc::new(recovery_cast(benefit, crate::RecoveryTargets::Target, 0));
+        prepared.actors[1].control_slot = crate::ControllerPort::Three;
+        prepared.actors[2].control_slot = crate::ControllerPort::Two;
+        prepared.actors[caster.index()].control = approach_control.unwrap_or(Control::Auto);
+        prepared.actors[1].equipment.max_hp = 1000;
+        prepared.actors[2].equipment.max_hp = 2000;
+        // Both shortcuts would pick the leader if they chose on button press.
+        prepared.actors[0].hp = 1;
+        let mut battle = prepared.finish()?;
+        let mut assigned = crate::ControlInput::neutral(caster);
+        assigned.assigned_arte = Some(TechniqueId(66));
+        if approach_control == Some(Control::SemiAuto) {
+            battle.step(assigned.into())?;
+            assert_eq!(battle.activity(caster), crate::Activity::Approaching);
+            assert!(battle.command_admission_allowed());
+            battle.set_control_mode(caster, Control::Auto)?;
+        } else if approach_control == Some(Control::Auto) {
+            approach_to_support(&mut battle, caster, ActorId(0))?;
+        }
+        battle.set_technique_enabled(caster, action, false)?;
+        battle.runtime[caster.index()].idle_timer = 2;
+        let input = if healing || approach_control.is_some() {
+            assigned
+        } else {
+            assist_input(&mut battle, caster, action)?
+        };
+        battle.step(input.into())?;
+        assert_eq!(battle.pending_technique(caster), Some(action));
+        assert_eq!(battle.casting_remaining(caster), None);
+        if approach_control.is_some() {
+            assert_eq!(battle.activity(caster), crate::Activity::Approaching);
+        }
+        // The leader has the fewest hit points. For the buff all three tie at
+        // 20% after rounding down, and actor 1 occupies the last formation slot.
+        battle.actors[0].hp = 20;
+        battle.actors[1].hp = 209;
+        battle.actors[2].hp = if healing { 250 } else { 400 };
+        crate::tests::step_idle(&mut battle, 120)?;
+        if healing {
+            assert_eq!(battle.actors[caster.index()].hp, 850);
+        } else {
+            assert!(battle.actors[1].conditions.effective().contains(AttackUp));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn explicitly_targeted_support_spell_keeps_its_recipient() -> Result<()> {
     let owner = ActorId(2);
     let recipient = ActorId(1);
-    assert!(battle.queue_technique_target(owner, crate::ActionKey(7), recipient)?);
-    assert_eq!(battle.queue_pending_technique_chain(owner)?, Some(false));
-    assert_eq!(battle.pending_technique(owner), Some(crate::ActionKey(7)));
-    let mut cues = Vec::new();
-    assert!(battle.request_queued_technique(owner, &mut cues)?);
-    assert_eq!(battle.runtime[2].support_target, recipient);
-    let action = cues
-        .iter()
-        .find_map(|cue| match cue {
-            crate::Cue::Started { actor, action, .. } if *actor == owner => Some(*action),
-            _ => None,
-        })
-        .expect("queued support starts against its recipient");
-    assert_eq!(battle.sequence(&action).unwrap().target, recipient);
-    assert!(battle.runtime[2].task().approach().is_none());
+    let action = crate::ActionKey(7);
+    for approaching in [false, true] {
+        let mut prepared = prepared_with_spell(crate::TechniqueCapabilities {
+            uses_weapon_reach: true,
+            ..spell_capabilities(true)
+        })?;
+        prepared.actors[0].hp = 1;
+        prepared.actors[3].position[0] = -200.;
+        let mut battle = prepared.finish()?;
+        if approaching {
+            approach_to_support(&mut battle, owner, ActorId(0))?;
+        }
+        assert!(battle.queue_technique_target(owner, action, recipient)?);
+        assert_eq!(battle.queue_pending_technique_chain(owner)?, Some(false));
+        if approaching {
+            // The caster must finish facing the surviving enemy and still heal the selected ally.
+            let opponent = battle.target(owner).unwrap();
+            battle.actors[opponent.index()].hp = 0;
+            battle.enter_death(opponent, &mut Vec::new());
+        }
+        for _ in 0..60 {
+            battle.step(crate::BattleInput::default())?;
+            if battle.activity(owner) != crate::Activity::Approaching {
+                break;
+            }
+            assert!(approaching);
+        }
+        let cast = battle
+            .sequences()
+            .find(|(_, sequence)| sequence.actor == owner);
+        assert_eq!(
+            cast.map(|(_, sequence)| (sequence.action, sequence.target)),
+            Some((action, recipient))
+        );
+        if approaching {
+            let facing =
+                crate::control::direction_from_heading(battle.actors[owner.index()].heading);
+            assert!(
+                facing[0] > 0.,
+                "the caster should face the enemy to its right"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn revival_assist_cancels_when_the_last_fallen_ally_recovers_during_approach() -> Result<()> {
+    let caster = ActorId(2);
+    let fallen = ActorId(1);
+    let action = crate::ActionKey(7);
+    let mut prepared = prepared_with_spell(crate::TechniqueCapabilities {
+        revives: true,
+        ..spell_capabilities(true)
+    })?;
+    prepared.resources.actions.entries[7] = Arc::new(recovery_cast(
+        crate::SpellBenefit::Resurrect(30),
+        crate::RecoveryTargets::Target,
+        10,
+    ));
+    prepared.actors[fallen.index()].hp = 0;
+    prepared.actors[fallen.index()].availability = crate::ActorAvailability::Dead;
+    let mut battle = prepared.finish()?;
+    approach_to_support(&mut battle, caster, fallen)?;
+    let tp = battle.actors[caster.index()].tp;
+    let input = assist_input(&mut battle, caster, action)?;
+    battle.step(input.into())?;
+    assert_eq!(battle.pending_technique(caster), Some(action));
+    assert_eq!(battle.activity(caster), crate::Activity::Approaching);
+
+    crate::tests::revive(&mut battle, fallen, 30, &mut Vec::new())?;
+    crate::tests::step_idle(&mut battle, 120)?;
+    assert_eq!(battle.pending_technique(caster), None);
+    assert_eq!(battle.actors[caster.index()].tp, tp);
     Ok(())
 }
 
@@ -347,16 +494,13 @@ fn queued_enemy_command_uses_the_edited_target_handler() -> Result<()> {
         .target_strategies[0] = crate::TargetPolicy::Farthest;
     let mut battle = prepared.finish()?;
     let owner = ActorId(2);
-    assert!(battle.queue_technique(owner, crate::ActionKey(7))?);
-    battle.runtime[2]
-        .control
-        .as_mut()
-        .unwrap()
-        .queued_technique
-        .as_mut()
-        .unwrap()
-        .target = None;
-    assert!(battle.request_queued_technique(owner, &mut Vec::new())?);
+    let input = assist_input(&mut battle, owner, crate::ActionKey(7))?;
+    let frame = battle.step(input.into())?;
+    assert!(
+        frame
+            .cues
+            .contains(&crate::Cue::TechniqueQueued { actor: owner })
+    );
     assert_eq!(battle.target(owner), Some(ActorId(4)));
     Ok(())
 }
