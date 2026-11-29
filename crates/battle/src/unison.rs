@@ -337,6 +337,15 @@ impl State {
         self.run.is_some()
     }
 
+    pub(crate) fn camera_update(&self) -> Option<crate::camera::Update> {
+        let run = self.run.as_ref()?;
+        match run.phase {
+            UnisonPhase::Windup => Some(crate::camera::Update::CloseUp(run.initiator)),
+            UnisonPhase::Selecting => Some(crate::camera::Update::PausedTracking),
+            _ => None,
+        }
+    }
+
     pub(crate) fn staged(&self) -> bool {
         self.run
             .as_ref()

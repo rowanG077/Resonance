@@ -226,6 +226,80 @@ fn contact(battle: &mut Battle, action: ActionId) {
 }
 
 #[test]
+fn windup_frames_the_initiator_then_returns_to_the_fight() -> Result<()> {
+    let mut battle = fixture(false);
+    let initiator = ActorId(1);
+    Arc::make_mut(battle.unison.definition.as_mut().unwrap()).members[1].opener_contact_ticks = 8;
+    battle.actors[1].control = Control::Manual;
+    battle.actors[0].position = [-286., 0., 0.];
+    battle.actors[1].position = [-32.5, 0., 0.];
+    battle.actors[2].position = [286., 0., 0.];
+    let camera = crate::camera::Camera::new(
+        crate::CameraDefinition {
+            leader: ActorId(0),
+            stage_pitch: 0.,
+            auto_zoom: true,
+            yaw_limits: None,
+        },
+        &battle.actors,
+        ActorId(2),
+    )?;
+    battle.camera = Some(camera);
+    crate::tests::step_idle(&mut battle, 30)?;
+    let wide = battle.camera.as_ref().unwrap().frame();
+    let start = battle.step(BattleInput {
+        unison: Some(UnisonInput::Activate(initiator)),
+        ..Default::default()
+    })?;
+    assert!(start.camera.unwrap().focus[0] < wide.focus[0]);
+    crate::tests::step_idle(&mut battle, u32::from(WINDUP_TICKS - 1))?;
+    let close = battle.step(Default::default())?.camera.unwrap();
+    assert_eq!([close.focus[0], close.focus[2]], [-32.5, 0.]);
+    assert!((close.radius - 1900.).abs() < 0.1);
+    assert!(close.radius < wide.radius);
+
+    let swing = battle.step(Default::default())?;
+    assert_eq!(swing.unison.unwrap().phase, UnisonPhase::Opening);
+    assert!(swing.camera.unwrap().focus[0] > close.focus[0]);
+    crate::tests::step_idle(&mut battle, 6)?;
+    let pullback = battle.step(Default::default())?.camera.unwrap();
+    // At this distance the recorded camera is already easing back at ordinary speed.
+    assert!((pullback.eye[2] - 2273.).abs() < 3., "{pullback:?}");
+
+    // Land the opener off the combat line with one update of scene framing left.
+    battle.actors[2].position = [-32.5, 0., 100.];
+    let opener = battle.unison.run.as_ref().unwrap().opener_action.unwrap();
+    let mut contacts = crate::contact::Contacts::default();
+    contacts.melee(initiator, opener, &hit(1, false), &[])?;
+    contacts.resolve(&mut battle, &mut vec![], &[])?;
+    let camera = battle.camera.as_mut().unwrap();
+    camera.request_scene(crate::SpellCamera {
+        bounds: resonance_content::battle_scene::CameraBounds {
+            minimum_distance: 3000.,
+            minimum_elevation: 60.,
+        },
+        duration: 1,
+    });
+    let selection = battle.step(Default::default())?;
+    assert_eq!(selection.unison.unwrap().phase, UnisonPhase::Selecting);
+    crate::tests::step_idle(&mut battle, u32::from(FIRST_SELECTION_TICKS) + 1)?;
+    let held = battle.camera.as_ref().unwrap().frame();
+    assert_eq!(held.yaw, pullback.yaw);
+    assert!(held.focus[2] > pullback.focus[2] && held.pitch > pullback.pitch);
+
+    let staged = battle.clone().step(select(1))?;
+    assert_eq!(staged.unison.unwrap().phase, UnisonPhase::Staging);
+    let timeout = battle.step(Default::default())?;
+    assert!(timeout.unison.is_none());
+    let timeout = timeout.camera.unwrap();
+    for resumed in [staged.camera.unwrap(), timeout] {
+        assert!(resumed.yaw > held.yaw && resumed.pitch > held.pitch);
+    }
+    assert!(battle.step(Default::default())?.camera.unwrap().pitch < timeout.pitch);
+    Ok(())
+}
+
+#[test]
 fn opener_avoids_spell_damage_but_can_be_interrupted_by_a_forced_reaction() -> Result<()> {
     let ally = ActorId(0);
     let initiator = ActorId(1);
