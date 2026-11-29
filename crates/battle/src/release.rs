@@ -183,10 +183,15 @@ pub enum SpellStartup {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum RecoveryTargets {
     Target,
+    /// The ally chosen when the spell placed its scene.
+    SceneTarget,
     Caster,
     LivingAllies,
     LivingOpponents,
-    Area { radius: f32, inclusive: bool },
+    Area {
+        radius: f32,
+        inclusive: bool,
+    },
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -812,6 +817,8 @@ pub(crate) struct Volley {
     pub definition: Arc<PreparedSpell>,
     pub actor: ActorId,
     pub target: ActorId,
+    /// Recipient selected at dispatch, retained until each recovery pulse checks eligibility.
+    pub(crate) release_target: ActorId,
     /// Aim captured during the caster's visit, before later actors move.
     pub projectile_target: [f32; 3],
     pub slot: SpellSlot,
@@ -826,6 +833,28 @@ pub(crate) struct Volley {
     /// Release feedback waits until the stored scene's opening ends.
     pub scene_action: Option<crate::ActionKey>,
     pub transfer_phase: TransferPhase,
+}
+
+fn resolve_recipient(
+    battle: &Battle,
+    selected: ActorId,
+    side: crate::Side,
+    accepts: impl Fn(&crate::Actor) -> bool,
+) -> ActorId {
+    let eligible = |actor: &crate::Actor| actor.side == side && accepts(actor);
+    if eligible(&battle.actors[selected.index()]) {
+        return selected;
+    }
+    battle
+        .actors
+        .iter()
+        .enumerate()
+        .filter(|(_, actor)| eligible(actor))
+        .min_by_key(|(index, actor)| match side {
+            crate::Side::Party => actor.control_slot.index(),
+            crate::Side::Enemy => *index,
+        })
+        .map_or(selected, |(index, _)| ActorId(index as u8))
 }
 
 impl Volley {
@@ -958,20 +987,19 @@ impl Volley {
             origin
         } else {
             let target = &battle.actors[self.target.index()];
-            let available = |actor: &crate::Actor| {
-                self.definition
+            let available = |actor: &crate::Actor| match self.definition.policy {
+                // Charge follows its selected ally and checks eligibility on arrival.
+                SpellPolicy::TransferRecovery { .. } => true,
+                _ => self
+                    .definition
                     .recovery
                     .first()
-                    .map_or_else(|| actor.available(), |pulse| pulse.benefit.accepts(actor))
+                    .map_or_else(|| actor.available(), |pulse| pulse.benefit.accepts(actor)),
             };
-            if !available(target)
-                && let Some(index) = battle
-                    .actors
-                    .iter()
-                    .position(|a| a.side == target.side && available(a))
-            {
-                self.target = ActorId::from_index(index)?;
-                self.projectile_target = battle.actor_start_centers[index];
+            let fallback = resolve_recipient(battle, self.target, target.side, available);
+            if self.target != fallback {
+                self.target = fallback;
+                self.projectile_target = battle.actor_start_centers[fallback.index()];
             }
             let actor = &battle.actors[self.actor.index()];
             let target = &battle.actors[self.target.index()];
@@ -1413,14 +1441,14 @@ impl Volley {
                 .contains(&self.age)
         }) {
             let side = battle.actors[self.actor.index()].side;
-            let eligible =
-                |actor: &crate::Actor| actor.side == side && recovery.benefit.accepts(actor);
-            if matches!(recovery.targets, RecoveryTargets::Target)
-                && !eligible(&battle.actors[self.target.index()])
-                && let Some(index) = battle.actors.iter().position(eligible)
-            {
-                self.target = ActorId(index as u8);
-            }
+            let recipient = matches!(recovery.targets, RecoveryTargets::Target).then(|| {
+                resolve_recipient(
+                    battle,
+                    self.recipient.unwrap_or(self.release_target),
+                    side,
+                    |actor| recovery.benefit.accepts(actor),
+                )
+            });
             let targets: Vec<_> = battle
                 .actors
                 .iter()
@@ -1432,7 +1460,8 @@ impl Volley {
                     let id = ActorId(index as u8);
                     let selected = match recovery.targets {
                         RecoveryTargets::Caster => id == self.actor && actor.side == side,
-                        RecoveryTargets::Target => id == self.target && actor.side == side,
+                        RecoveryTargets::Target => Some(id) == recipient && actor.side == side,
+                        RecoveryTargets::SceneTarget => id == self.target && actor.side == side,
                         RecoveryTargets::LivingAllies => actor.side == side,
                         RecoveryTargets::LivingOpponents => actor.side != side,
                         RecoveryTargets::Area { radius, inclusive } => {
@@ -1578,6 +1607,7 @@ impl Battle {
             definition,
             actor,
             target,
+            release_target: target,
             projectile_target: self.actor_start_centers[target.index()],
             slot,
             age: 0,
@@ -1949,6 +1979,7 @@ mod advanced_tests {
                 definition: Arc::new(definition),
                 actor: ActorId(0),
                 target: ActorId(2),
+                release_target: ActorId(2),
                 projectile_target,
                 slot: SpellSlot::Primary,
                 age: 0,
