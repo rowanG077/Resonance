@@ -234,6 +234,37 @@ impl AttachedActors<'_, '_> {
         &self,
         world: &resonance_events::GameWorld,
         helper: &TransformHelper,
+        resolved: impl FnMut(Entity, &ActorPart, Option<(&resonance_events::Attachment, Transform)>),
+    ) -> BTreeMap<Entity, Pose> {
+        self.roots_with(
+            world,
+            |root, _| helper.local(root).ok(),
+            |_, bone, parents| helper.global_with(bone, parents, None).ok(),
+            resolved,
+        )
+    }
+
+    /// Sample the same rigid sockets used to place the finished models.
+    pub(super) fn carrier_frames(
+        &self,
+        world: &resonance_events::GameWorld,
+        local: impl Fn(Entity, &ActorPart) -> Option<Pose>,
+        socket: impl FnMut(Entity, Entity, &BTreeMap<Entity, Pose>) -> Option<GlobalTransform>,
+    ) -> BTreeMap<Entity, GlobalTransform> {
+        let mut frames = BTreeMap::new();
+        self.roots_with(world, local, socket, |root, _, frame| {
+            if let Some((_, parent)) = frame {
+                frames.insert(root, parent.into());
+            }
+        });
+        frames
+    }
+
+    fn roots_with(
+        &self,
+        world: &resonance_events::GameWorld,
+        local: impl Fn(Entity, &ActorPart) -> Option<Pose>,
+        mut socket: impl FnMut(Entity, Entity, &BTreeMap<Entity, Pose>) -> Option<GlobalTransform>,
         mut resolved: impl FnMut(Entity, &ActorPart, Option<(&resonance_events::Attachment, Transform)>),
     ) -> BTreeMap<Entity, Pose> {
         let mut parents = BTreeMap::new();
@@ -275,7 +306,7 @@ impl AttachedActors<'_, '_> {
                         .get(entity)
                         .ok()
                         .filter(|name| name.as_str() == attachment.bone)?;
-                    let pose = helper.global_with(entity, &parents, None).ok()?;
+                    let pose = socket(owner, entity, &parents)?;
                     Some(
                         Transform::from_translation(pose.translation()).with_rotation(
                             super::sparse_animation::affine::rotation(pose.affine()),
@@ -295,7 +326,7 @@ impl AttachedActors<'_, '_> {
             if let Some(parent) = parent {
                 // sync() already applied the child's own scale, Euler rotation,
                 // fixed facing and visual displacement to its root.
-                let Ok(local) = helper.local(root) else {
+                let Some(local) = local(root, part) else {
                     continue;
                 };
                 let target = Pose::Affine(parent.compute_affine() * local.global().affine());

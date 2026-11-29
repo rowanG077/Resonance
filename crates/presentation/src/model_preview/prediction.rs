@@ -94,21 +94,18 @@ pub(super) fn present(
                 });
                 let mut actor = resonance_events::Actor::new(0, [0.; 3]);
                 actor.heading = next.yaw;
-                if let Some(pose) = rig.predict(
-                    &actor,
-                    &Default::default(),
-                    menu.tick,
-                    Vec3::splat(model.scale),
-                    roots,
-                    |e| {
+                let mut world = resonance_events::GameWorld::default();
+                world.tick = menu.tick;
+                if let Some(pose) =
+                    rig.predict(&actor, &world, Vec3::splat(model.scale), None, roots, |e| {
                         Some((
                             helper
                                 .predicted_global(e, &locals, &authored, &empty, None)
                                 .ok()?,
                             helper.predicted_has_affine(e, &locals),
                         ))
-                    },
-                ) {
+                    })
+                {
                     for part in viewer
                         .parts
                         .iter()

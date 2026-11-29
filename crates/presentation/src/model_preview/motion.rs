@@ -26,7 +26,14 @@ pub(super) fn apply(
         .map(|index| primary.spec.scene.clips[index].pose_chains.as_slice())
         .unwrap_or_default();
     let helper = transforms.p0();
-    let Some(()) = rig.advance(&helper, preview.yaw, menu.tick, true, roots) else {
+    let Some(()) = rig.advance(
+        &helper,
+        Quat::from_rotation_z(preview.yaw.to_radians()),
+        None,
+        menu.tick,
+        true,
+        roots,
+    ) else {
         return;
     };
     let pose = &rigs.get(root).unwrap().pose;
