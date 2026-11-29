@@ -42,11 +42,5 @@ pub(super) fn apply(
             locals.extend(rig.locals(&helper, pose));
         }
     }
-    let (mut transforms, mut affine) = transforms.p1();
-    for (entity, local) in locals {
-        if let Ok(mut transform) = transforms.get_mut(entity) {
-            affine.remember_authored(entity, *transform);
-            local.apply(entity, &mut transform, &mut affine);
-        }
-    }
+    crate::secondary_motion::publish(locals, transforms.p1(), true);
 }

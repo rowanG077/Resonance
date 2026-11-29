@@ -10,13 +10,9 @@ impl Canvas<'_, '_> {
         if let Some((texture, [width, height])) = self.draw.status_art(&member.character)? {
             let w = if w == 0. { width } else { w };
             let h = if h == 0. { height } else { h };
-            self.draw.quad_role(
-                DrawRole::Content,
-                texture,
-                [x, y, x + w, y + h],
-                [0., 0., width, height],
-                [1.; 4],
-            );
+            let uv = [0., 0., width, height];
+            self.draw
+                .quad_role(Content, texture, bounds([x, y, w, h]), uv, [1.; 4]);
         }
         Ok(())
     }

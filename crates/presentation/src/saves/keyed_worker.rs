@@ -30,11 +30,10 @@ fn first<T: Resource>(library: &Library) -> Result<&T> {
 
 fn load(app: &mut App) -> Result<new_game::Session> {
     super::start(app.world_mut(), Command::Load(0))?;
-    let task = app
-        .world_mut()
-        .remove_resource::<Loading>()
-        .context("load worker missing")?;
-    crate::test_support::await_preparation(&task.0)
+    let Some(Pending::Load(task)) = app.world_mut().remove_resource::<Pending>() else {
+        anyhow::bail!("load worker missing");
+    };
+    crate::test_support::await_preparation(&task)
 }
 
 fn replace_menu(app: &mut App, page: Page) {

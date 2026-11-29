@@ -1,6 +1,11 @@
 //! Fatal defeat owns the retained caller until loading a save or returning to title.
 use super::{audio, battle_audio, field_ui::GameOverArt, loading, new_game, saves};
-use crate::native::DistanceFog;
+use crate::{
+    field_ui::{Resident, Surface},
+    field_view,
+    materials::TitleOutput,
+    session_screen,
+};
 use anyhow::{Result, ensure};
 use bevy::{camera::visibility::RenderLayers, prelude::*};
 use resonance_game::game_over::{Cue, Destination, Screen};
@@ -63,25 +68,8 @@ pub(super) fn enter(world: &mut World, art: GameOverArt) -> Result<()> {
     for entity in art.entities() {
         world.entity_mut(entity).insert(RenderLayers::default());
     }
-    for mut camera in world
-        .query_filtered::<&mut Camera, With<super::FieldCamera>>()
-        .iter_mut(world)
-    {
-        camera.is_active = false;
-    }
-    for mut camera in world
-        .query_filtered::<&mut Camera, With<super::FieldOverlayCamera>>()
-        .iter_mut(world)
-    {
-        camera.is_active = true;
-        camera.clear_color = ClearColorConfig::Custom(Color::BLACK);
-    }
-    super::materials::TitleOutput::update(&mut world.resource_mut(), |b| {
-        *b = Vec4::new(1., 0., 0., 0.)
-    });
-    world
-        .resource_mut::<super::field_view::Controls>()
-        .clear_actions();
+    set_cameras(world, true);
+    TitleOutput::update(&mut world.resource_mut(), |b| *b = Vec4::X);
     clear_title_input(world);
     world.insert_resource(Active {
         screen: Screen::default(),
@@ -92,85 +80,60 @@ pub(super) fn enter(world: &mut World, art: GameOverArt) -> Result<()> {
 }
 
 fn advance(world: &mut World) {
-    let Some(mut active) = world.remove_resource::<Active>() else {
+    if world.get_resource::<Active>().is_none_or(Active::loading) {
         return;
-    };
-    if !active.loading {
-        let input = world
-            .resource_mut::<super::field_view::Controls>()
-            .consume();
-        if let Some(mut scenario) = world.get_resource_mut::<saves::ScenarioInput>() {
-            scenario.acknowledge_input();
-        }
-        let result = active
-            .screen
-            .step(input, world.resource::<super::Clock>().0.tick());
-        if let Some(cue) = result.cue
-            && let Some(audio) = world.get_resource::<battle_audio::Playback>()
-        {
-            let result = (|| -> Result<()> {
-                if cue == Cue::Confirm {
-                    audio.music(None, 0)?;
-                }
-                audio.system_cue(
-                    if cue == Cue::Navigate {
-                        EffectId::Navigate
-                    } else {
-                        EffectId::Confirm
-                    }
-                    .raw(),
-                )
-            })();
-            if !audio_result(world, result) {
-                world.insert_resource(active);
-                return;
-            }
-        }
-        match result.destination {
-            Some(Destination::Load) => {
-                let server = world.resource::<AssetServer>().clone();
-                let ui_resident = world
-                    .get_resource::<super::field_ui::Resident>()
-                    .cloned()
-                    .unwrap_or_default();
-                let menu = active.art.load_menu(
-                    &server,
-                    &mut world.resource_mut::<Assets<super::field_ui::Surface>>(),
-                    &ui_resident,
-                );
-                let menu = menu.and_then(|art| {
-                    Ok((
-                        art,
-                        saves::title::TitleMenu::open(world, resonance_game::TitleAction::Load)?,
-                    ))
-                });
-                let (overlay, menu) = match menu {
-                    Ok(menu) => menu,
-                    Err(error) => {
-                        world.insert_resource(active);
-                        fail(world, error);
-                        return;
-                    }
-                };
-                // Never complete the suspended battle operation with a success code.
-                discard_field(world);
-                active.art.hide(&mut world.commands());
-                world.insert_resource(overlay);
-                world.insert_resource(menu);
-                active.loading = true;
-                clear_title_input(world);
-            }
-            Some(Destination::Title) => {
-                world.insert_resource(active);
-                if let Err(error) = return_to_title(world) {
-                    fail(world, error);
-                }
-                return;
-            }
-            None => {}
+    }
+    let input = world.resource_mut::<field_view::Controls>().consume();
+    if let Some(mut scenario) = world.get_resource_mut::<saves::ScenarioInput>() {
+        scenario.acknowledge_input();
+    }
+    let tick = world.resource::<super::Clock>().0.tick();
+    let result = world.resource_mut::<Active>().screen.step(input, tick);
+    if let Some(cue) = result.cue
+        && let Some(audio) = world.get_resource::<battle_audio::Playback>()
+    {
+        let played = match cue {
+            Cue::Confirm => audio
+                .music(None, 0)
+                .and_then(|_| audio.system_cue(EffectId::Confirm.raw())),
+            Cue::Navigate => audio.system_cue(EffectId::Navigate.raw()),
+        };
+        if !audio_result(world, played) {
+            return;
         }
     }
-    world.insert_resource(active);
+    let result = match result.destination {
+        Some(Destination::Load) => open_load(world),
+        Some(Destination::Title) => return_to_title(world),
+        None => return,
+    };
+    if let Err(error) = result {
+        fail(world, error);
+    }
+}
+
+fn open_load(world: &mut World) -> Result<()> {
+    let resident = world
+        .get_resource::<Resident>()
+        .cloned()
+        .unwrap_or_default();
+    let overlay = world.resource_scope(|world, mut materials: Mut<Assets<Surface>>| {
+        world
+            .resource::<Active>()
+            .art
+            .load_menu(world.resource(), &mut materials, &resident)
+    })?;
+    let menu = saves::title::TitleMenu::open(world, resonance_game::TitleAction::Load)?;
+    // Never complete the suspended battle operation with a success code.
+    discard_field(world);
+    world.resource_scope(|world, mut active: Mut<Active>| {
+        active.art.hide(&mut world.commands());
+        active.loading = true;
+    });
+    world.insert_resource(overlay);
+    world.insert_resource(menu);
+    clear_title_input(world);
+    Ok(())
 }
 fn transition(world: &mut World) {
     if world
@@ -183,23 +146,19 @@ fn transition(world: &mut World) {
     }
 }
 fn render(world: &mut World) {
-    let Some(mut active) = world.remove_resource::<Active>() else {
+    if world.get_resource::<Active>().is_none_or(Active::loading) {
         return;
-    };
-    if !active.loading {
-        let fraction = world
-            .get_resource::<super::field_view::Prediction>()
-            .map_or(0., |prediction| prediction.alpha);
-        let result = active
-            .art
-            .render(&active.screen, fraction, &mut world.commands());
-        if let Err(error) = result {
-            world.insert_resource(active);
-            fail(world, error);
-            return;
-        }
     }
-    world.insert_resource(active);
+    let fraction = world
+        .get_resource::<field_view::Prediction>()
+        .map_or(0., |p| p.alpha);
+    let result = world.resource_scope(|world, mut active: Mut<Active>| {
+        let Active { art, screen, .. } = &mut *active;
+        art.render(screen, fraction, &mut world.commands())
+    });
+    if let Err(error) = result {
+        fail(world, error);
+    }
 }
 
 /// The save loader calls this only after its complete replacement is validated.
@@ -208,17 +167,9 @@ pub(super) fn loaded(world: &mut World) {
         return;
     }
     retire(world);
-    restore_cameras(world);
-    world
-        .resource::<loading::Resident>()
-        .battle
-        .store(false, Ordering::Release);
 }
 fn discard_field(world: &mut World) {
-    crate::overworld::warm::Candidate::abort(world);
-    if let Some(mut session) = world.remove_resource::<new_game::Session>() {
-        session.events_mut().cancel();
-    }
+    session_screen::cancel_session(world);
     super::field_view::retire_live(world);
 }
 fn retire(world: &mut World) {
@@ -230,86 +181,42 @@ fn retire(world: &mut World) {
     // left to resume and no consumer available for a queued End request.
     world.remove_resource::<battle_audio::Playback>();
     super::field_audio::retire(world);
+    world
+        .resource::<loading::Resident>()
+        .battle
+        .store(false, Ordering::Release);
+    set_cameras(world, false);
 }
-fn restore_cameras(world: &mut World) {
-    for mut camera in world
-        .query_filtered::<&mut Camera, With<super::FieldCamera>>()
-        .iter_mut(world)
-    {
-        camera.is_active = true;
-    }
-    for mut camera in world
-        .query_filtered::<&mut Camera, With<super::FieldOverlayCamera>>()
-        .iter_mut(world)
-    {
-        camera.is_active = true;
-        camera.clear_color = ClearColorConfig::None;
+fn set_cameras(world: &mut World, defeat: bool) {
+    use crate::{FieldCamera, FieldOverlayCamera};
+    type Cameras = Or<(With<FieldCamera>, With<FieldOverlayCamera>)>;
+    let mut cameras = world.query_filtered::<(&mut Camera, Has<FieldOverlayCamera>), Cameras>();
+    for (mut camera, overlay) in cameras.iter_mut(world) {
+        camera.is_active = overlay || !defeat;
+        if overlay {
+            camera.clear_color = if defeat {
+                ClearColorConfig::Custom(Color::BLACK)
+            } else {
+                ClearColorConfig::None
+            };
+        }
     }
 }
+
 pub(super) fn return_to_title(world: &mut World) -> Result<()> {
-    // Build the new event lifetime before cancelling the failed field.
-    let title = world.resource::<super::session_screen::Title>();
-    let session = resonance_game::TitleSession {
-        has_saves: saves::has_saves(world),
-        sound_test: world.resource::<super::Menu>().0.sound_test,
-        ..default()
-    };
-    let ui = crate::battle::MenuMemory::retained(world);
-    let selector = saves::title::Selector::open(title.menu_scripts.clone(), session, ui)?;
-    let events = title
-        .events
-        .as_ref()
-        .map(resonance_events::EventRuntime::fresh)
-        .transpose();
-    let events = super::diagnostics::policy(world)
-        .attempt("title return script", events)?
-        .flatten();
-    let audio = title.audio.clone();
+    session_screen::enter_title(world, session_screen::TitleEntry::Recover)
+}
+
+pub(super) fn retire_defeat(world: &mut World, audio: Option<audio::PlaybackAssets>) {
     discard_field(world);
     retire(world);
-    world.insert_resource(selector);
-    let resident = world.resource::<loading::Resident>();
-    *resident.files.write().unwrap() = world
-        .resource::<super::session_screen::Title>()
-        .files
-        .clone();
-    resident.active.store(false, Ordering::Release);
-    resident.battle.store(false, Ordering::Release);
     if let Some(mut old) = world.remove_resource::<super::Events>() {
         old.0.cancel();
     }
-    if let Some(events) = events {
-        world.insert_resource(super::Events(events));
-    }
-    world.insert_resource(super::Menu(session));
-    super::scene::resume_title(world);
     world.resource_mut::<super::timing::Ready>().0 = false;
-    let projection =
-        super::title_field::projection(world.resource::<super::display::Display>().0.aspect());
-    for (mut camera, mut fog) in world
-        .query_filtered::<(&mut Projection, &mut DistanceFog), With<super::FieldCamera>>()
-        .iter_mut(world)
-    {
-        *camera = projection.clone();
-        *fog = DistanceFog::default();
-    }
-    for mut visible in world
-        .query_filtered::<&mut Visibility, Or<(
-            With<super::TitleQuad>,
-            With<super::glow::GlowMesh>,
-            With<super::scene::PartRoot>,
-        )>>()
-        .iter_mut(world)
-    {
-        *visible = Visibility::Inherited;
-    }
-    restore_cameras(world);
-    super::materials::TitleOutput::update(&mut world.resource_mut(), |b| {
-        *b = Vec4::new(1., 0., 0., 0.)
-    });
+    TitleOutput::update(&mut world.resource_mut(), |b| *b = Vec4::X);
     clear_title_input(world);
     world.insert_resource(Returning(audio));
-    Ok(())
 }
 fn finish_return(world: &mut World) {
     if !world.resource::<super::timing::Ready>().0 {

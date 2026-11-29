@@ -140,15 +140,7 @@ fn sync(
         heat_transform,
         heat_uv: heat.map_or(Vec4::ZERO, |(recipe, _)| Vec4::from_array(recipe.sprite.uv)),
     };
-    let camera = world
-        .field_camera
-        .as_ref()
-        .map_or(Transform::IDENTITY, |c| {
-            prediction.as_ref().map_or_else(
-                || super::field_view::camera_transform(c),
-                |p| p.camera_transform(c),
-            )
-        });
+    let camera = crate::field_view::prediction::view(world, prediction.as_deref());
     let view_from_world = camera.to_matrix().inverse();
     for (entity, projection) in &views {
         let clip_from_world = projection.get_clip_from_view() * view_from_world;

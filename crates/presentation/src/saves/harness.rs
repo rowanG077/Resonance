@@ -49,21 +49,13 @@ pub(super) fn app_with_target(
     let (mut app, _) = crate::build_app_with_display(
         crate::RunOptions {
             mods: options.mods.to_vec(),
-            assets: root.into(),
             reveal: saves.load.is_none(),
             saves,
-            presentation_start: None,
-            replay: None,
-            capture_at: None,
             capture: (!window).then(|| output.join("unused.png")),
-            silent: true,
             paranoid: options.paranoid,
             skip_intro: true,
-            record_playthrough: None,
             record_title_ticks: 0,
-            skip_battles: false,
-            allow_incomplete_scripts: false,
-            speculative: false,
+            ..crate::RunOptions::probe(root)
         },
         options.resolution,
     )?;

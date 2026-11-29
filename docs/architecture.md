@@ -43,16 +43,65 @@ cargo build -p resonance-script --no-default-features --bin symphonia-script
 
 The [asset attribute](../crates/asset-schema-derive/src/asset.rs) derives
 Serde and script metadata from the same fields. Use `strict` to reject
-unknown fields, `snake_case` for named variants and `omit_none` for
-optional fields whose absence means the default. Explicit Serde field
-attributes override that last policy. Preserve the difference between
-an omitted field and an explicit null when editing an existing format.
+unknown fields, `snake_case` for named variants and `kind` for a tagged
+enum with snake-case names. Preserve the difference between an omitted
+field and an explicit null when editing an existing format.
+
+| How a document stores a field | Declaration |
+|---|---|
+| An absent optional value is omitted | `asset(omit_none)` |
+| A few named fields are omitted when equal to their type defaults | `asset(sparse(speed, flags))` |
+| Most fields are omitted at their type defaults | `asset(sparse)` with `#[required]` on exceptions |
+| A field starts at a specific value and is omitted at that value | `#[initial(1.0)]` on the field |
+| Only differences from the record's own defaults are stored | `asset(overrides)` on a settings record |
+
+Explicit Serde field attributes take precedence over `sparse` and
+`omit_none`. Neither policy skips positional tuple elements. Use `overrides`
+when the record has a custom default that differs from the field's type
+default. Combining that default with `sparse` could discard an explicit
+zero or false on save. See the
+[technique definitions](../crates/content/src/arte.rs) for examples.
+
+### Publishing native identities
+
+Use `ids!` for individual identities with independent names. For an
+indexed table, [catalogue!](../crates/asset-schema-derive/src/catalogue.rs)
+expands into the same declaration. Both supply the Rust enum and the
+script names, documentation and initial resource keys. Each range declares
+both ends, so adding a name without assigning it an ID fails the build.
+
+- Use `plain` for IDs without resource keys, `named` for kebab-case keys
+  and `numbered` to append the four-digit ID to a key. The `motion` tables
+  use lowercase selectors.
+- A directory string sets the prefix for following keys. A name before
+  the directory sets the Rust variant prefix. Use `= "key"` for an
+  exception within that directory or `= ""` for an unmapped member.
+- Write the IDs as a list or an inclusive range followed by the names
+  in order. A single name ending in `*` gets the padded ID appended to
+  each variant, as in [formations](../crates/symphonia-constants/src/formations.rs).
+  Duplicate IDs fail the build. Publication sorts by ID unless the table
+  specifies `in_source_order`. [Treasure](../crates/symphonia-constants/src/treasure.rs)
+  uses that option to publish scripted pickups after ordinary chests.
+
+Use [scene_flags!](../crates/symphonia-constants/src/scene_flags.rs) when
+rooms share session bits. Place the room types in brackets and declare each
+shared bit once. A suffix such as `in [7, 9]` limits the alias to those
+rooms. Put shared notes before the group and bit-specific notes on the
+member. Each room still has a distinct `FieldNNNNFlag` type, and the script
+visitor traverses the rooms in declaration order.
+
+### Selecting resources
 
 A [catalogue](../crates/content/src/resources.rs) owns the admitted rows.
 Selecting a subset keeps a sorted index into that storage. Handles are
 local to each view. Use a typed key when crossing views or saving state.
 The [registry](../crates/content/src/resources/registry.rs) associates a
 family with its schema, validation and native lookup rules.
+
+Use `Files::resource` when the caller must have prepared the resource.
+Use the catalogue when the caller needs metadata from an admitted entry
+outside that prepared set. For example, an encounter can use the suspended
+field's music preference without loading its scenery into the battle.
 
 ### Following an encounter
 
@@ -75,6 +124,16 @@ family with its schema, validation and native lookup rules.
    resolves icons and stage models, and takes the final file snapshot.
    It releases the source models and action bindings before handing the
    prepared battle and its visual inputs to the scene.
+5. On victory, [reward calculation](../crates/game/src/battle/rewards.rs)
+   reads a single `MemberBonuses` record per character from
+   `RewardModifiers.members`. It applies changes to a candidate party and
+   random state. The results screen consumes the ordered `Awarded.notices`
+   for maximum HP, TP and Happiness payouts without recalculating them.
+
+Rust callers constructing a `CommonBody` share its `source` via
+`Arc<battle_model::Party>`. The same prepared descriptor can be used in a
+preview and the encounter. These changes leave the on-disk party and
+script interfaces intact.
 
 ### Adding an item or a case
 
@@ -152,33 +211,52 @@ Scripts, data files, and tools in other languages need a separate review.
 The targets of 320,000 production lines and 150,000 testing lines guide
 that review. Preserve diagnostics, safety checks and distinct assertions.
 
-### First consolidation pass
+### Consolidation results
 
-The starting revision was `0d8ec94cc`. Reproduce the comparison against
-that tree after committing with `python3 tools/check-architecture.py --base
-0d8ec94cc --details`. The table groups moved files with their destination
-on both sides. For example, audio includes the old device, cooking and
+The starting revision was `0d8ec94cc` and the package consolidation
+checkpoint was `da33f1323`. Reproduce the comparison with
+`python3 tools/check-architecture.py --base 0d8ec94cc --details`.
+The table groups moved files with their destination in each revision.
+For example, audio includes the old device, cooking and
 playback packages. The website has a separate workspace. Its sources
 count toward Rust totals, while its lockfile is separate.
 
-| Area | Production before | Production after | Tests before | Tests after |
-|---|---:|---:|---:|---:|
-| Presentation | 87,018 | 85,060 | 80,895 | 74,525 |
-| Battle | 44,472 | 44,498 | 60,114 | 52,609 |
-| Game and simulation memory | 50,635 | 50,425 | 55,253 | 50,046 |
-| Events | 34,788 | 34,074 | 18,353 | 16,020 |
-| Content, schema and model behavior | 48,520 | 46,101 | 17,875 | 17,424 |
-| Audio | 10,922 | 10,549 | 9,772 | 7,564 |
-| Scripting and script commands | 21,917 | 21,653 | 11,126 | 9,749 |
-| Importers and texture command | 52,254 | 51,795 | 6,781 | 6,694 |
-| Media, file formats and saves | 5,384 | 5,386 | 1,168 | 1,168 |
-| Oracle | 4,502 | 4,543 | 1,707 | 1,707 |
-| Constants, game command and website | 20,493 | 20,493 | 4,015 | 4,015 |
-| **Total** | **380,905** | **374,577** | **267,059** | **241,521** |
+| Area | Production start | Checkpoint | Rebuild | Tests start | Checkpoint | Rebuild |
+|---|---:|---:|---:|---:|---:|---:|
+| Presentation | 87,018 | 85,060 | 81,576 | 80,895 | 74,525 | 74,587 |
+| Battle | 44,472 | 44,498 | 40,954 | 60,114 | 52,609 | 52,491 |
+| Game and simulation memory | 50,635 | 50,425 | 47,229 | 55,253 | 50,046 | 50,049 |
+| Events | 34,788 | 34,074 | 31,190 | 18,353 | 16,020 | 16,020 |
+| Content, schema and model behavior | 48,520 | 46,101 | 45,083 | 17,875 | 17,424 | 17,424 |
+| Audio | 10,922 | 10,549 | 9,809 | 9,772 | 7,564 | 7,568 |
+| Scripting and script commands | 21,917 | 21,653 | 20,040 | 11,126 | 9,749 | 9,749 |
+| Importers and texture command | 52,254 | 51,795 | 50,312 | 6,781 | 6,694 | 6,696 |
+| Media, file formats and saves | 5,384 | 5,386 | 4,269 | 1,168 | 1,168 | 1,168 |
+| Oracle | 4,502 | 4,543 | 4,095 | 1,707 | 1,707 | 1,735 |
+| Constants, game command and website | 20,493 | 20,493 | 16,006 | 4,015 | 4,015 | 4,015 |
+| **Total** | **380,905** | **374,577** | **350,563** | **267,059** | **241,521** | **241,502** |
 
+The first pass combined packages and shared test setups and observations.
+Outside Rust, it added 70 lines of tabular test cases and a 241-line
+architecture checker. The second pass added no scripts, fixtures or tools.
 Workspace packages fell from 30 to 18 and lockfile entries from 623 to
-597. Fifteen production functions exceeded 500 lines at the start. The
-largest now spans 487 lines. The encounter coordinator went from 1,774
-to 458 lines. Its helpers still count toward the game total. The smaller
-coordinator made ownership clearer, while the largest line savings came
-from shared test setups and observations.
+597. Both counts held through the second pass. Fifteen production
+functions exceeded 500 lines at the start. The largest now spans 470
+lines. The encounter coordinator went from 1,774 to 458 to 415 lines.
+Its helpers still count toward the game total.
+
+The second pass removed 24,014 production lines and 19 test lines.
+The largest changes affected how subsystems share data.
+
+- Battle contact checks read the actors directly. They no longer need to
+  copy a frame for the renderer. Combat and menu previews use the same
+  arte and equipment bindings.
+- Menu queries share their registration, backing data and caches across
+  the two script hosts. Event handlers share command decoding, and the
+  compiler reuses the control-flow analysis for lowering.
+- Animation bindings select nodes from the decoded graph. Native draw
+  passes share GPU bindings, and dialogue and menu surfaces share the
+  UI renderer.
+- Indexed identities and room aliases use the declarations above. Changes
+  to those declarations must preserve numeric values, resource keys,
+  order and the documentation exposed to script authors.

@@ -13,7 +13,12 @@ use bevy::{
     prelude::*,
 };
 pub(super) use prefetch::{FieldPending, FieldPrefetch};
-use resonance_content::prepared::Files;
+use resonance_content::{
+    diagnostics::Diagnostics,
+    library::{Library, Snapshot},
+    prepared::Files,
+    session::SessionData,
+};
 use std::{
     path::{Path, PathBuf},
     sync::{
@@ -89,8 +94,8 @@ impl SharedCommon {
 #[derive(Resource, Clone)]
 pub(super) struct Resident {
     /// Keep startup resolution alive independently of the current scene's bytes.
-    pub(super) library: Option<resonance_content::library::Library>,
-    pub diagnostics: resonance_content::diagnostics::Diagnostics,
+    pub(super) library: Option<Library>,
+    pub diagnostics: Diagnostics,
     pub files: Arc<RwLock<Option<Arc<Files>>>>,
     scopes: Arc<Mutex<Vec<std::sync::Weak<LoadScope>>>>,
     pub(crate) cache: Arc<Mutex<Cache>>,
@@ -105,7 +110,7 @@ impl Default for Resident {
         let common = SharedCommon::default();
         Self {
             library: None,
-            diagnostics: resonance_content::diagnostics::Diagnostics::new(true),
+            diagnostics: Diagnostics::new(true),
             files: Default::default(),
             scopes: Default::default(),
             cache: Arc::new(Mutex::new(Cache {
@@ -165,10 +170,7 @@ impl Resident {
     }
     /// Slot previews and selected saves use the same definitions, including
     /// command-line loads that start before common preparation completes.
-    pub(super) fn save_data(
-        &self,
-        root: &Path,
-    ) -> Result<Arc<resonance_content::session::SessionData>> {
+    pub(super) fn save_data(&self, root: &Path) -> Result<Arc<SessionData>> {
         if let Some(common) = self.common.get() {
             return Ok(common.data.clone());
         }
@@ -176,14 +178,12 @@ impl Resident {
         let mut snapshot = library.snapshot();
         resonance_content::preparation::records(&mut snapshot, &|| false)?;
         let files = Files::from_snapshot(snapshot, || false, self.diagnostics.clone())?;
-        Ok(Arc::new(resonance_content::session::SessionData::load(
-            &files,
-        )?))
+        Ok(Arc::new(SessionData::load(&files)?))
     }
 
     pub fn change_language(
         &mut self,
-        library: resonance_content::library::Library,
+        library: Library,
         common: Arc<startup::Common>,
         audio: crate::field_audio::Cache,
         files: Arc<Files>,
@@ -196,7 +196,7 @@ impl Resident {
         *self.files.write().unwrap() = Some(files);
     }
 
-    pub fn library(&self, root: &Path) -> Result<resonance_content::library::Library> {
+    pub fn library(&self, root: &Path) -> Result<Library> {
         if let Some(library) = &self.library {
             return Ok(library.clone());
         }
@@ -208,7 +208,7 @@ impl Resident {
             .and_then(|files| files.library())
         {
             Some(library) => Ok(library.clone()),
-            None => resonance_content::library::Library::open(root, &[]),
+            None => Library::open(root, &[]),
         }
     }
 }
@@ -220,10 +220,7 @@ pub(super) struct Cache {
     pub previous: std::sync::Weak<Files>,
 }
 impl Cache {
-    pub(super) fn snapshot(
-        &self,
-        library: &resonance_content::library::Library,
-    ) -> Result<resonance_content::library::Snapshot> {
+    pub(super) fn snapshot(&self, library: &Library) -> Result<Snapshot> {
         match self.common.get() {
             Some(common) => library.snapshot_with(&common.files),
             None => Ok(library.snapshot()),
@@ -336,16 +333,12 @@ fn asset_error(error: anyhow::Error) -> AssetReaderError {
     AssetReaderError::Io(std::io::Error::other(format!("{error:#}")).into())
 }
 
-pub(super) fn install(app: &mut App, library: Option<&resonance_content::library::Library>) {
+pub(super) fn install(app: &mut App, library: Option<&Library>) {
     prefetch::install(app);
     super::model_preview::register(app);
     let resident = Resident {
         library: library.cloned(),
-        diagnostics: app
-            .world()
-            .get_resource::<super::diagnostics::Diagnostics>()
-            .map(|policy| policy.0.clone())
-            .unwrap_or_else(|| resonance_content::diagnostics::Diagnostics::new(true)),
+        diagnostics: crate::diagnostics::policy(app.world()),
         ..Default::default()
     };
     resident_source(app, &resident);
@@ -362,6 +355,16 @@ pub(super) fn resident_source(app: &mut App, resident: &Resident) {
             })
         }),
     );
+}
+
+/// Return the worker error as data. Each caller joins all its parallel
+/// branches before checking the results in dependency order.
+pub(super) fn joined<T>(
+    task: std::thread::ScopedJoinHandle<'_, Result<T>>,
+    branch: &str,
+) -> Result<T> {
+    task.join()
+        .map_err(|_| anyhow::anyhow!("{branch} preparation panicked"))?
 }
 
 pub(super) type Pending = Task<super::new_game::Session>;
@@ -455,7 +458,7 @@ impl Pending {
 pub(super) type WorldPending = Task<super::overworld::Package>;
 impl WorldPending {
     pub fn overworld(
-        library: resonance_content::library::Library,
+        library: Library,
         resident: &Resident,
         cinematic: Option<resonance_content::overworld::document::cinematics::Key>,
         assets: Vec<symphonia_script::authored::AssetReference>,
@@ -496,6 +499,21 @@ impl BattlePending {
 }
 
 impl<T: Send + 'static> Task<T> {
+    /// Extend the active snapshot on a worker, retaining the exact scene bytes.
+    pub(super) fn media(
+        name: impl Into<String>,
+        files: Arc<Files>,
+        missing: &'static str,
+        prepare: impl FnOnce(&mut Snapshot, &dyn Fn() -> bool) -> Result<T> + Send + 'static,
+    ) -> Result<Self> {
+        let library = files.library().context(missing)?.clone();
+        Self::spawn(name, move |stop| {
+            let mut snapshot = library.snapshot();
+            snapshot.reuse(files)?;
+            prepare(&mut snapshot, &|| stop.load(Ordering::Relaxed))
+        })
+    }
+
     pub(super) fn spawn(
         name: impl Into<String>,
         job: impl FnOnce(Arc<AtomicBool>) -> Result<T> + Send + 'static,
@@ -512,18 +530,13 @@ impl<T: Send + 'static> Task<T> {
                 let _span = info_span!("scene_preparation", job = %worker_name).entered();
                 let started = Instant::now();
                 let result = job(stop.clone()).with_context(|| format!("preparing {worker_name}"));
+                let elapsed_ms = started.elapsed().as_millis();
                 match &result {
-                    Ok(_) => info!(
-                        elapsed_ms = started.elapsed().as_millis(),
-                        "Preparation completed"
-                    ),
+                    Ok(_) => info!(elapsed_ms, "Preparation completed"),
                     Err(error) if stop.load(Ordering::Relaxed) => {
                         debug!("Preparation cancelled: {error:#}")
                     }
-                    Err(error) => error!(
-                        elapsed_ms = started.elapsed().as_millis(),
-                        "Preparation failed: {error:#}"
-                    ),
+                    Err(error) => error!(elapsed_ms, "Preparation failed: {error:#}"),
                 }
                 let _ = send.send(result);
             })?;
@@ -541,6 +554,11 @@ impl<T: Send + 'static> Task<T> {
             Err(mpsc::TryRecvError::Empty) => Ok(None),
             Err(error) => Err(error).with_context(|| format!("preparation worker for {} stopped after {:.3}s (possibly panicked; see crash report)", self.name, self.started.elapsed().as_secs_f64())),
         }
+    }
+
+    /// A completed job and a stopped worker both produce terminal results.
+    pub(super) fn result(&self) -> Option<Result<T>> {
+        self.poll().transpose().map(Result::flatten)
     }
 
     /// CPU preparation runs independently of application and render updates.

@@ -139,7 +139,7 @@ fn checked<const N: usize>(values: [f32; N]) -> Result<[f32; N]> {
 fn gradient(batch: &mut Batch, bounds: [f32; 4], colors: [[f32; 4]; 4], skew: f32) {
     // The HUD consumes byte colors in reading order and doubles RGB.
     let [tl, tr, br, bl] = colors.map(|c| c.map(|v| (v * 255.).round() as u8));
-    party::slanted_quad(batch, bounds, [0.5; 4], skew, [tl, tr, bl, br]);
+    batch.strip(bounds, skew, [tl, tr, bl, br]);
 }
 
 impl Canvas<'_> {
@@ -347,14 +347,11 @@ impl paint::Canvas for Canvas<'_> {
                     Font::Dialogue => (2, self.snapshot.font, text::Advance::Dialogue(advance)),
                     Font::Hud => (3, &self.snapshot.art.font, text::Advance::Fixed(advance)),
                 };
-                text::italic(
-                    &mut self.batches[layer],
+                self.batches[layer].caption(
                     font,
                     value,
                     [x, y],
-                    [w, h],
-                    advance,
-                    skew,
+                    ([w, h], advance, skew),
                     colors,
                 )?;
                 Ok(0)

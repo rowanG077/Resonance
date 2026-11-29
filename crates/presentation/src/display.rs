@@ -27,14 +27,17 @@ pub struct Resolution {
     pub width: u32,
     pub height: u32,
 }
-impl Default for Resolution {
-    fn default() -> Self {
-        Self {
-            width: WIDTH,
-            height: HEIGHT,
-        }
+impl From<[u32; 2]> for Resolution {
+    fn from([width, height]: [u32; 2]) -> Self {
+        Self { width, height }
     }
 }
+impl Default for Resolution {
+    fn default() -> Self {
+        [WIDTH, HEIGHT].into()
+    }
+}
+
 impl std::str::FromStr for Resolution {
     type Err = String;
     fn from_str(value: &str) -> Result<Self, Self::Err> {
@@ -192,25 +195,41 @@ impl GraphicsPreview {
     }
 }
 
+#[derive(bevy::ecs::system::SystemParam)]
+pub(super) struct Preview<'w> {
+    display: ResMut<'w, InteractiveDisplay>,
+    session: Option<ResMut<'w, crate::new_game::Session>>,
+    title: Option<ResMut<'w, crate::saves::title::TitleMenu>>,
+}
+impl<'w> Preview<'w> {
+    // Map without marking: the session and title only change if the menu does.
+    fn active(
+        self,
+    ) -> (
+        ResMut<'w, InteractiveDisplay>,
+        Option<(MenuOwner, Mut<'w, resonance_game::menu::Menu>)>,
+    ) {
+        let menu = crate::input::active_menu(
+            self.session
+                .and_then(|s| s.filter_map_unchanged(crate::new_game::Session::menu_mut)),
+            self.title.map(|t| t.map_unchanged(|title| &mut title.0)),
+        )
+        .filter(|(_, menu)| menu.page() == resonance_game::menu::Page::Customize);
+        (self.display, menu)
+    }
+}
+
 /// The configured fullscreen shortcut changes only this interactive session. The normal display
 /// application path still owns monitor selection, geometry and Wayland fallback.
 pub(super) fn toggle_fullscreen(
     input: Res<crate::input::HostInput>,
     preferences: Res<crate::config::Preferences>,
-    mut display: ResMut<InteractiveDisplay>,
-    mut session: Option<ResMut<crate::new_game::Session>>,
-    mut title: Option<ResMut<crate::saves::title::TitleMenu>>,
+    preview: Preview,
 ) {
     if !input.pressed(resonance_content::input::StandardAction::Fullscreen) {
         return;
     }
-    let mut menu = crate::input::active_menu(
-        session
-            .as_deref_mut()
-            .and_then(|session| session.menu_mut()),
-        title.as_deref_mut().map(|title| &mut title.0),
-    )
-    .filter(|(_, menu)| menu.page() == resonance_game::menu::Page::Customize);
+    let (mut display, mut menu) = preview.active();
     let current = if let Some((owner, menu)) = menu.as_mut() {
         display.enter_customize(*owner, &mut menu.customize);
         menu.customize.display_mode()
@@ -224,7 +243,7 @@ pub(super) fn toggle_fullscreen(
     } else {
         DisplayMode::Windowed
     };
-    if let Some((_, menu)) = menu {
+    if let Some((_, mut menu)) = menu {
         // Derive intent before cancelling: F1 must exit a fullscreen preview,
         // rather than re-enter it after restoring its windowed baseline.
         menu.customize.revert_display_change();
@@ -256,14 +275,7 @@ fn monitor_resolutions(
         );
     }
     // Match both the renderer's allocation limit and the saved-settings limit.
-    choices.retain(|size| {
-        Resolution {
-            width: size[0],
-            height: size[1],
-        }
-        .validate(limit.min(8192))
-        .is_ok()
-    });
+    choices.retain(|&size| Resolution::from(size).validate(limit.min(8192)).is_ok());
     (choices, native)
 }
 
@@ -272,20 +284,13 @@ fn monitor_resolutions(
 /// them with the confirmed session override.
 /// Instant keeps the timeout independent of gameplay speed, pause and fixed ticks.
 pub(super) fn preview_preferences(
-    mut display: ResMut<InteractiveDisplay>,
-    session: Option<ResMut<crate::new_game::Session>>,
-    title: Option<ResMut<crate::saves::title::TitleMenu>>,
+    preview: Preview,
     device: Option<Res<bevy::render::renderer::RenderDevice>>,
     windows: Query<Option<&OnMonitor>, With<PrimaryWindow>>,
     monitors: Query<&Monitor>,
 ) {
     use resonance_game::menu::customize::DisplayPreview;
-    // Map without marking: the session and title only change if the menu does.
-    let menu = crate::input::active_menu(
-        session.and_then(|session| session.filter_map_unchanged(|session| session.menu_mut())),
-        title.map(|title| title.map_unchanged(|title| &mut title.0)),
-    )
-    .filter(|(_, menu)| menu.page() == resonance_game::menu::Page::Customize);
+    let (mut display, menu) = preview.active();
     let Some((owner, mut menu)) = menu else {
         display.preview = None;
         display.confirmation = None;
@@ -319,8 +324,7 @@ pub(super) fn preview_preferences(
         ..
     }) = menu.customize.display_preview
     {
-        let [width, height] = menu.customize.draft.resolution;
-        let valid = Resolution { width, height }.validate(limit);
+        let valid = Resolution::from(menu.customize.draft.resolution).validate(limit);
         if display
             .confirmation
             .as_ref()
@@ -459,10 +463,7 @@ pub(super) fn apply_preferences(
     if applied.applied == Some(desired) && applied.monitor == monitor_entity {
         return;
     }
-    let size = Resolution {
-        width: desired.1[0],
-        height: desired.1[1],
-    };
+    let size = Resolution::from(desired.1);
     let limit = device
         .as_ref()
         .map_or(8192, |device| device.limits().max_texture_dimension_2d);
@@ -517,10 +518,7 @@ pub(super) fn apply_preferences(
 
 /// Standalone previews use the same scene target and output conversion as the game.
 pub(super) fn preview_window(app: &mut App) {
-    let size = Resolution {
-        width: 960,
-        height: 720,
-    };
+    let size = Resolution::from([960, 720]);
     let mut window = window(size);
     window.present_mode = bevy::window::PresentMode::AutoVsync;
     let renderer = crate::renderer::plugin(app, false);
@@ -552,15 +550,7 @@ pub(super) fn preview_window(app: &mut App) {
          targets: Res<Targets>,
          mut meshes: ResMut<Assets<Mesh>>,
          mut outputs: ResMut<Assets<crate::TitleOutput>>| {
-            targets.spawn_output(
-                &mut commands,
-                &mut meshes,
-                &mut outputs,
-                Camera {
-                    order: 1,
-                    ..default()
-                },
-            );
+            targets.spawn_output(&mut commands, &mut meshes, &mut outputs, None);
         },
     );
 }
@@ -573,28 +563,22 @@ pub(super) struct Targets {
 impl Targets {
     /// Scene art is combined in encoded color space, then converted once for display.
     pub(super) fn new(images: &mut Assets<Image>, size: Resolution, offscreen: bool) -> Self {
-        let output = offscreen.then(|| {
-            let mut image = Image::new_target_texture(
-                size.width,
-                size.height,
-                TextureFormat::Bgra8UnormSrgb,
-                None,
-            );
+        let mut target = |height, format, sampler| {
+            let mut image = Image::new_target_texture(size.width, height, format, None);
             image.texture_descriptor.usage |= TextureUsages::COPY_SRC;
+            if let Some(sampler) = sampler {
+                image.sampler = sampler;
+            }
             images.add(image)
-        });
-        let mut scene = Image::new_target_texture(
-            size.width,
+        };
+        use TextureFormat::{Bgra8Unorm, Bgra8UnormSrgb};
+        let output = offscreen.then(|| target(size.height, Bgra8UnormSrgb, None));
+        let source = target(
             size.scene_height(),
-            TextureFormat::Bgra8Unorm,
-            None,
+            Bgra8Unorm,
+            Some(ImageSampler::linear()),
         );
-        scene.sampler = ImageSampler::linear();
-        scene.texture_descriptor.usage |= TextureUsages::COPY_SRC;
-        Self {
-            source: images.add(scene),
-            output,
-        }
+        Self { source, output }
     }
 
     fn projection() -> Projection {
@@ -605,6 +589,17 @@ impl Targets {
             },
             ..OrthographicProjection::default_2d()
         })
+    }
+
+    fn camera(camera: Camera, target: RenderTarget) -> impl Bundle {
+        (
+            Camera2d,
+            Tonemapping::Linear,
+            Msaa::Off,
+            camera,
+            target,
+            Self::projection(),
+        )
     }
 
     pub(super) fn spawn_overlay(&self, commands: &mut Commands, order: isize) {
@@ -619,15 +614,11 @@ impl Targets {
     }
 
     pub(super) fn spawn_ui(&self, commands: &mut Commands, camera: Camera) {
+        let target = RenderTarget::Image(self.source.clone().into());
         commands.spawn((
-            Camera2d,
-            Tonemapping::Linear,
-            Msaa::Off,
-            camera,
+            Self::camera(camera, target),
             crate::FieldOverlayCamera,
             crate::camera::overlay_alignment(),
-            RenderTarget::Image(self.source.clone().into()),
-            Self::projection(),
         ));
     }
 
@@ -636,14 +627,17 @@ impl Targets {
         commands: &mut Commands,
         meshes: &mut Assets<Mesh>,
         outputs: &mut Assets<crate::materials::TitleOutput>,
-        camera: Camera,
+        camera: Option<Camera>,
     ) -> (Entity, Entity) {
+        let camera = camera.unwrap_or_else(|| Camera {
+            order: 1,
+            ..default()
+        });
         let target = self
             .output
-            .as_ref()
-            .map_or_else(RenderTarget::default, |image| {
-                RenderTarget::Image(image.clone().into())
-            });
+            .clone()
+            .map(|image| RenderTarget::Image(image.into()))
+            .unwrap_or_default();
         commands.insert_resource(crate::Framebuffer(target.clone()));
         let quad = commands
             .spawn((
@@ -657,15 +651,7 @@ impl Targets {
             ))
             .id();
         let camera = commands
-            .spawn((
-                Camera2d,
-                Tonemapping::Linear,
-                Msaa::Off,
-                RenderLayers::layer(2),
-                camera,
-                target,
-                Self::projection(),
-            ))
+            .spawn((Self::camera(camera, target), RenderLayers::layer(2)))
             .id();
         (quad, camera)
     }
@@ -679,15 +665,7 @@ impl Targets {
     ) -> (Handle<Image>, Entity) {
         let targets = Self::new(images, size, true);
         targets.spawn_overlay(commands, 0);
-        let (quad, output_camera) = targets.spawn_output(
-            commands,
-            meshes,
-            outputs,
-            Camera {
-                order: 1,
-                ..default()
-            },
-        );
+        let (quad, output_camera) = targets.spawn_output(commands, meshes, outputs, None);
         commands.entity(output_camera).insert(OutputCamera);
         // The native renderer selects cameras by these targets, including offscreen.
         let source = targets.source.clone();

@@ -151,7 +151,7 @@ fn caches_release_retired_images_and_obsolete_attachments() {
         .world_mut()
         .spawn((Mesh2d(mesh), MeshMaterial2d(material.clone())))
         .id();
-    let old_key = Material::Backdrop { source: old };
+    let old_key = Material::image(Prepare::Backdrop, old);
     wait(&mut app, "backdrop not prepared", |app| {
         renderer(app).materials.contains_key(&old_key)
     });
@@ -191,7 +191,7 @@ fn caches_release_retired_images_and_obsolete_attachments() {
             && !renderer(app).materials.contains_key(&old_key)
     });
     app.world_mut().entity_mut(quad).insert(Visibility::Visible);
-    let current_key = Material::Backdrop { source: current };
+    let current_key = Material::image(Prepare::Backdrop, current);
     wait(&mut app, "render-only backdrop not prepared", |app| {
         renderer(app).materials.contains_key(&current_key)
     });

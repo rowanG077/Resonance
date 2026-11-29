@@ -2,6 +2,7 @@
 //! selected language, font, window and canvas transform of the native menu.
 use super::shapes::bounds;
 use super::*;
+use paint_art::Cursor as Pointer;
 use resonance_content::menu_screen::Screen;
 use resonance_game::menu::script::{Draw, MAX_COMMANDS};
 
@@ -42,7 +43,7 @@ impl MenuArtwork {
     pub(in crate::field_ui) fn render_commands(
         &mut self,
         frame: Option<&ScriptFrame>,
-        preferences: Option<&resonance_content::menu_data::CustomizeSettings>,
+        preferences: Option<&CustomizeSettings>,
         tick: u32,
         commands: &mut Commands,
     ) -> Result<()> {
@@ -81,9 +82,21 @@ impl Clip {
         Self([x, y, right.max(x), bottom.max(y)])
     }
 
+    /// Row scrolls clip only vertically, independent of the page's X offset.
+    pub(super) fn rows(top: f32, bottom: f32) -> Self {
+        Self(overlay_rect([
+            f32::NEG_INFINITY,
+            top,
+            f32::INFINITY,
+            bottom,
+        ]))
+    }
+
     pub(super) fn apply(self, batch: &mut Batch, start: usize) {
         let [x, y, right, bottom] = self.0;
-        batch.clip_axis::<0>(start, x - 320., right - 320.);
+        if x.is_finite() {
+            batch.clip_axis::<0>(start, x - 320., right - 320.);
+        }
         batch.clip_vertical(start, 240. - y, 240. - bottom);
     }
 }
@@ -118,106 +131,66 @@ impl Runs {
 impl Drawing<'_> {
     /// Draw a checked primitive either immediately or while replaying a display list.
     pub(super) fn primitive(&mut self, command: &Draw) -> Result<()> {
-        match command {
-            Draw::Sprite(blit) => self.blit(blit)?,
+        match *command {
+            Draw::Sprite(ref blit) => self.blit(blit)?,
             Draw::Frame {
                 rect,
                 ornament,
                 decorated_left,
                 style,
-            } => {
-                let color = match style {
-                    paint_art::WindowStyle::Normal if !ornament && !decorated_left => {
-                        return self.frame(*rect);
-                    }
-                    paint_art::WindowStyle::Normal => self.menu_color(),
-                    paint_art::WindowStyle::Popup => self.popup_color(),
-                    paint_art::WindowStyle::Dim => self.dim_window_color(),
-                    paint_art::WindowStyle::Rgba(color) => *color,
-                    paint_art::WindowStyle::Backing(alpha) => {
-                        let mut color = self.menu_color();
-                        color[3] = *alpha;
-                        self.quad_role(
-                            DrawRole::Background,
-                            FONT,
-                            bounds(*rect),
-                            [0.5; 4],
-                            rgba(color),
-                        );
-                        return Ok(());
-                    }
-                };
-                self.frame_detail(*rect, *ornament, color, *decorated_left)?;
-            }
+            } => self.frame(rect, style, ornament, decorated_left)?,
             Draw::StatusPortrait {
-                who,
+                ref who,
                 rect: [x, y, w, h],
                 fade: [start, end],
                 alpha,
             } => {
                 if let Some((texture, [u, v])) = self.status_art(who)? {
-                    let top = [255, 255, 255, *alpha];
-                    let bottom = [255, 255, 255, 0];
+                    let top = tint(alpha);
+                    let bottom = white(0.);
                     // Keep the face at full strength. Interpolate the lower
                     // vertices of the second quad all the way to zero.
                     let cut = v * start / h;
-                    if *start > 0. {
-                        self.quad_role(
-                            DrawRole::Content,
-                            texture,
-                            [*x, *y, x + w, y + start],
-                            [0., 0., u, cut],
-                            rgba(top),
-                        );
+                    if start > 0. {
+                        let head = bounds([x, y, w, start]);
+                        self.quad_role(Content, texture, head, [0., 0., u, cut], top);
                     }
-                    self.slanted(
-                        DrawRole::Content,
-                        texture,
-                        [*x, y + start, x + w, y + end],
-                        [0., cut, u, v * end / h],
-                        [top, top, bottom, bottom].map(rgba),
-                        0.,
-                    );
+                    let face = [x, y + start, x + w, y + end];
+                    let colors = [top, top, bottom, bottom];
+                    let uv = [0., cut, u, v * end / h];
+                    self.slanted(Content, texture, face, uv, colors, 0.);
                 }
             }
             Draw::Quad {
                 bounds,
                 brush,
                 skew,
-            } => self.painted_quad(*bounds, *brush, *skew)?,
+            } => self.painted_quad(bounds, brush, skew)?,
             Draw::Text {
-                text,
+                ref text,
                 at,
                 size,
                 color,
-            } => {
-                self.text_size(text, *at, *size, *color)?;
-            }
+            } => self.text_size(text, at, size, color)?,
             Draw::Image {
-                screen,
-                name,
+                ref screen,
+                ref name,
                 rect,
                 tint,
             } => {
-                let image = self
-                    .library
-                    .catalogue::<Screen>()?
-                    .get(screen)?
+                let screen_art = self.library.catalogue::<Screen>()?.get(screen)?;
+                let image = screen_art
                     .images
                     .get(name)
                     .with_context(|| format!("unknown menu image {name:?} on {screen}"))?;
-                let slot = self.spec.image_texture(image)?;
-                self.quad(
-                    MaterialKey::Texture(slot),
-                    bounds(*rect),
-                    bounds(image.rect.map(|value| value as f32)),
-                    rgba(*tint),
-                );
+                let key = Texture(self.spec.image_texture(image)?);
+                let uv = bounds(image.rect.map(|n| n as f32));
+                self.quad(key, bounds(rect), uv, rgba(tint));
             }
             Draw::Cursor(at, style) => match style {
-                paint_art::Cursor::Animated => self.cursor(self.cursor_position(*at, 255), 255),
-                paint_art::Cursor::Fixed(alpha) => self.cursor(*at, *alpha),
-                paint_art::Cursor::Trail(alpha) => self.cursor_trail(*at, *alpha),
+                Pointer::Animated => self.cursor(self.cursor_position(at, 255), 255),
+                Pointer::Fixed(alpha) => self.cursor(at, alpha),
+                Pointer::Trail(alpha) => self.cursor_trail(at, alpha),
             },
             Draw::Clip(_) | Draw::EndClip | Draw::Scene(_) | Draw::Texture(..) => {
                 anyhow::bail!("expected a standalone menu primitive")

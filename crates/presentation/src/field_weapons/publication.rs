@@ -12,7 +12,10 @@ pub(crate) fn publish(
     let layers: Vec<_> = roots.iter().map(|(root, _)| root).collect();
     let mut selected = BTreeMap::new();
     for (owner, part) in &actors {
-        let Some((binding, item)) = request(part, world, &cache) else {
+        if part.disabled {
+            continue;
+        }
+        let Some((_, request)) = cache.request(part, world) else {
             continue;
         };
         // Once the prop breaks, its independently animated fragments own the
@@ -22,23 +25,18 @@ pub(crate) fn publish(
         }) {
             continue;
         }
-        let model = item
-            .and_then(|item| cache.equipment.get(item))
-            .filter(|model| model.ready);
-        let empty = item.is_none() || model.is_some_and(|model| model.part(binding).is_none());
-        let next = if empty {
-            None
-        } else if model.is_some_and(|model| model.complete(owner, item.unwrap(), binding, &layers))
-        {
-            item.cloned()
-        } else {
-            // Active layers were committed together in an earlier frame.
-            let mut previous = layers
-                .iter()
-                .filter(|layer| layer.owner == owner && layer.active)
-                .peekable();
-            let item = previous.peek().map(|layer| layer.item.clone());
-            item.filter(|_| previous.all(|layer| layer.prepared))
+        let next = match request {
+            Request::Empty => None,
+            Request::Model(item, ..) if request.complete(owner, &layers) => Some(item.clone()),
+            _ => {
+                // Active layers were committed together in an earlier frame.
+                let mut previous = layers
+                    .iter()
+                    .filter(|layer| layer.owner == owner && layer.active)
+                    .peekable();
+                let item = previous.peek().map(|layer| layer.item.clone());
+                item.filter(|_| previous.all(|layer| layer.prepared))
+            }
         };
         let visible = visibility
             .get(owner)
@@ -65,10 +63,8 @@ pub(crate) fn publish(
     for (mut root, mut visible) in &mut roots {
         let selection = selected.get(&root.owner);
         root.active = selection.is_some_and(|(item, _)| item.as_ref() == Some(&root.item));
-        *visible = if root.active && selection.is_some_and(|(_, visible)| *visible) {
-            Visibility::Inherited
-        } else {
-            Visibility::Hidden
-        };
+        *visible = super::super::field_view::visibility(
+            root.active && selection.is_some_and(|(_, visible)| *visible),
+        );
     }
 }

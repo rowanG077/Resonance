@@ -254,16 +254,8 @@ pub(crate) fn rect(atlas: &Atlas, input: &PhysicalInput) -> [u32; 4] {
     rect_state(atlas, input, false)
 }
 pub(crate) fn rect_state(atlas: &Atlas, input: &PhysicalInput, pressed: bool) -> [u32; 4] {
-    let name = name(input);
-    named_state(
-        atlas,
-        if atlas.icons.contains_key(&name) {
-            &name
-        } else {
-            "button"
-        },
-        pressed,
-    )
+    let key = icon_name(atlas, input);
+    named_state(atlas, key.as_deref().unwrap_or("button"), pressed)
 }
 pub(crate) fn short_label(input: &PhysicalInput) -> String {
     match input {
@@ -291,60 +283,34 @@ pub(crate) fn name(input: &PhysicalInput) -> String {
         }
         PhysicalInput::Direction(direction) => {
             use resonance_content::input::{DirectionSlot::*, DirectionSource::*};
-            match (direction.source, direction.slot) {
-                (Keyboard, Horizontal) => "key_horizontal",
-                (DPad, Horizontal) => "pad_dpad_horizontal",
-                (Keyboard, Left) => "key_left",
-                (Keyboard, Right) => "key_right",
-                (Keyboard, Up) => "key_up",
-                (Keyboard, Down) => "key_down",
-                (DPad, Left) => "pad_dpad_left",
-                (DPad, Right) => "pad_dpad_right",
-                (DPad, Up) => "pad_dpad_up",
-                (DPad, Down) => "pad_dpad_down",
-                (LeftStick, Horizontal) => "stick_l_horizontal",
-                (RightStick, Horizontal) => "stick_r_horizontal",
-                (LeftStick, Left) => "stick_l_left",
-                (LeftStick, Right) => "stick_l_right",
-                (LeftStick, Up) => "stick_l_up",
-                (LeftStick, Down) => "stick_l_down",
-                (RightStick, Left) => "stick_r_left",
-                (RightStick, Right) => "stick_r_right",
-                (RightStick, Up) => "stick_r_up",
-                (RightStick, Down) => "stick_r_down",
-            }
-            .into()
+            let prefix = match direction.source {
+                Keyboard => "key",
+                DPad => "pad_dpad",
+                LeftStick => "stick_l",
+                RightStick => "stick_r",
+            };
+            let suffix = match direction.slot {
+                Horizontal => "horizontal",
+                Left => "left",
+                Right => "right",
+                Up => "up",
+                Down => "down",
+            };
+            format!("{prefix}_{suffix}")
         }
         PhysicalInput::Key(key) => {
             let name = match key.as_str() {
-                "Enter" | "NumpadEnter" => "enter",
-                "Escape" => "escape",
-                "Space" => "space",
-                "Tab" => "tab",
                 "ArrowLeft" => "left",
                 "ArrowRight" => "right",
                 "ArrowUp" => "up",
                 "ArrowDown" => "down",
-                "Home" => "home",
                 "PageUp" => "page_up",
                 "PageDown" => "page_down",
                 "ShiftLeft" | "ShiftRight" => "shift",
                 "ControlLeft" | "ControlRight" => "control",
                 "AltLeft" | "AltRight" => "alt",
-                "Backspace" => "backspace",
-                "Delete" => "delete",
-                "Insert" => "insert",
                 "BracketLeft" => "bracket_left",
                 "BracketRight" => "bracket_right",
-                "Minus" => "minus",
-                "Equal" => "equal",
-                "Comma" => "comma",
-                "Period" => "period",
-                "Semicolon" => "semicolon",
-                "Slash" => "slash",
-                "Backslash" => "backslash",
-                "Quote" => "quote",
-                "Backquote" => "backquote",
                 "SuperLeft" | "SuperRight" => "win",
                 "Fn" => "function",
                 "NumpadAdd" => "plus",
@@ -352,19 +318,12 @@ pub(crate) fn name(input: &PhysicalInput) -> String {
                 "NumpadMultiply" => "asterisk",
                 "NumpadDivide" => "slash",
                 "NumpadDecimal" => "period",
-                other => {
-                    return format!(
-                        "key_{}",
-                        other
-                            .strip_prefix("Key")
-                            .or_else(|| other.strip_prefix("Digit"))
-                            .or_else(|| other.strip_prefix("Numpad"))
-                            .unwrap_or(other)
-                            .to_lowercase()
-                    );
-                }
+                other => ["Key", "Digit", "Numpad"]
+                    .iter()
+                    .find_map(|prefix| other.strip_prefix(prefix))
+                    .unwrap_or(other),
             };
-            format!("key_{name}")
+            format!("key_{}", name.to_lowercase())
         }
         PhysicalInput::Button(button) => match button.as_str() {
             "South" => "pad_a",
@@ -405,16 +364,40 @@ pub(crate) fn name(input: &PhysicalInput) -> String {
         .into(),
     }
 }
+fn icon_name(atlas: &Atlas, input: &PhysicalInput) -> Option<String> {
+    let name = name(input);
+    (atlas.icons.contains_key(&name)
+        && !matches!(input, PhysicalInput::Button(_) if name=="button"))
+    .then_some(name)
+}
 pub(crate) fn has_specific_icon(atlas: &Atlas, input: &PhysicalInput) -> bool {
-    atlas.icons.contains_key(&name(input))
-        && !matches!(input, PhysicalInput::Button(_) if name(input) == "button")
+    icon_name(atlas, input).is_some()
 }
 
 pub(crate) struct PromptQuad {
     pub rect: [f32; 4],
     pub uv: [u32; 4],
-    pub input: Option<PhysicalInput>,
+    pub label: Option<String>,
     pub pressed: bool,
+}
+impl PromptQuad {
+    pub fn key(atlas: &Atlas, input: &PhysicalInput, rect: [f32; 4], pressed: bool) -> Self {
+        let key = icon_name(atlas, input);
+        Self {
+            rect,
+            pressed,
+            uv: named_state(atlas, key.as_deref().unwrap_or("button"), pressed),
+            label: key.is_none().then(|| short_label(input)),
+        }
+    }
+
+    /// Generic caps put a short label above the centre of the key.
+    pub fn caption(&self, size: f32) -> Option<(&str, [f32; 2], [f32; 2])> {
+        let label = self.label.as_deref()?;
+        let width = (size / label.len().max(1) as f32).min(12.);
+        let [x, y, ..] = self.rect;
+        Some((label, [x + 3., y + size * 0.3], [width, size * 0.4]))
+    }
 }
 /// Resolve script glyphs at draw time, including remaps and the active device.
 /// A keyboard direction group consists of individual configured keys, never a
@@ -431,76 +414,53 @@ pub(crate) fn controller_quads(
     let glyph = resonance_content::input_prompts::controller_glyph(id)
         .ok_or_else(|| anyhow::anyhow!("unknown controller glyph {id}"))?;
     let rect = [left, top, right, bottom];
-    let icon = |input: PhysicalInput, rect, pressed| PromptQuad {
-        uv: rect_state(atlas, &input, pressed),
-        rect,
-        input: Some(input),
-        pressed,
-    };
-    if let G::Action(action, pressed) = glyph {
-        return Ok(action_input(map, action, device)
-            .map(|input| icon(input.clone(), rect, pressed && pressed_frame))
-            .into_iter()
-            .collect());
-    }
+    use StandardAction::*;
     let actions: &[StandardAction] = match glyph {
-        G::Movement => &[
-            StandardAction::MoveUp,
-            StandardAction::MoveLeft,
-            StandardAction::MoveDown,
-            StandardAction::MoveRight,
-        ],
-        G::Camera => &[
-            StandardAction::CameraUp,
-            StandardAction::CameraLeft,
-            StandardAction::CameraDown,
-            StandardAction::CameraRight,
-        ],
-        G::Orders => &[
-            StandardAction::OrderUp,
-            StandardAction::OrderLeft,
-            StandardAction::OrderCancel,
-            StandardAction::OrderRight,
-        ],
-        G::Horizontal => &[StandardAction::MoveLeft, StandardAction::MoveRight],
+        G::Movement => &[MoveUp, MoveLeft, MoveDown, MoveRight],
+        G::Camera => &[CameraUp, CameraLeft, CameraDown, CameraRight],
+        G::Orders => &[OrderUp, OrderLeft, OrderCancel, OrderRight],
+        G::Horizontal => &[MoveLeft, MoveRight],
         G::Panel => anyhow::bail!("window ornament is not an input prompt"),
-        G::Action(..) => unreachable!(),
+        G::Action(action, pressed) => {
+            return Ok(action_input(map, action, device)
+                .map(|input| PromptQuad::key(atlas, input, rect, pressed && pressed_frame))
+                .into_iter()
+                .collect());
+        }
     };
-    let inputs: Vec<_> = actions
-        .iter()
-        .filter_map(|&action| action_input(map, action, device))
-        .collect();
-    if !inputs.is_empty() && inputs.iter().all(|i| matches!(i, PhysicalInput::Axis(_))) {
-        return Ok(vec![PromptQuad {
-            rect,
-            uv: named_state(
-                atlas,
-                if glyph == G::Horizontal {
-                    "stick_horizontal"
-                } else {
-                    "stick"
-                },
-                glyph == G::Horizontal && pressed_frame,
-            ),
-            input: None,
-            pressed: glyph == G::Horizontal && pressed_frame,
-        }]);
-    }
-    let size = ((right - left) / if actions.len() == 2 { 2. } else { 3. }).min((bottom - top) / 2.);
-    let x = left + ((right - left) - size * if actions.len() == 2 { 2. } else { 3. }) / 2.;
-    let y = top + ((bottom - top) - size * 2.) / 2.;
-    Ok(actions
+    let horizontal = glyph == G::Horizontal;
+    let inputs = actions
         .iter()
         .enumerate()
-        .filter_map(|(index, &action)| {
-            let input = action_input(map, action, device)?;
-            let [dx, dy] = if actions.len() == 2 {
+        .filter_map(|(i, &action)| action_input(map, action, device).map(|input| (i, input)));
+    let mut group = inputs.clone().peekable();
+    if group.peek().is_some() && group.all(|(_, input)| matches!(input, PhysicalInput::Axis(_))) {
+        let pressed = horizontal && pressed_frame;
+        let name = if horizontal {
+            "stick_horizontal"
+        } else {
+            "stick"
+        };
+        return Ok(vec![PromptQuad {
+            rect,
+            uv: named_state(atlas, name, pressed),
+            label: None,
+            pressed,
+        }]);
+    }
+    let columns = if horizontal { 2. } else { 3. };
+    let size = ((right - left) / columns).min((bottom - top) / 2.);
+    let x = left + ((right - left) - size * columns) / 2.;
+    let y = top + ((bottom - top) - size * 2.) / 2.;
+    Ok(inputs
+        .map(|(index, input)| {
+            let [dx, dy] = if horizontal {
                 [index as f32, 0.5]
             } else {
                 [[1., 0.], [0., 1.], [1., 1.], [2., 1.]][index]
             };
             let [x, y] = [x + dx * size, y + dy * size];
-            Some(icon(input.clone(), [x, y, x + size, y + size], false))
+            PromptQuad::key(atlas, input, [x, y, x + size, y + size], false)
         })
         .collect())
 }

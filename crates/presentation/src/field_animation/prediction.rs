@@ -178,8 +178,6 @@ pub(crate) fn prepare(
                 .remove(&root)
                 .unwrap_or_else(|| rig.next_pose(part, model, actor, world, echo, camera));
             locals.insert(root, target_root.into());
-            let empty = BTreeMap::new();
-            let mut future_cache = bevy::ecs::entity::EntityHashMap::default();
             let mut dynamics = BTreeMap::new();
             let mut driven = BTreeMap::new();
             if let Some(secondary) = secondary
@@ -189,20 +187,7 @@ pub(crate) fn prepare(
                     target_root.scale,
                     frames.get(&root).copied(),
                     &animated_roots,
-                    |entity| {
-                        Some((
-                            helper
-                                .predicted_global(
-                                    entity,
-                                    &locals,
-                                    &adjustments,
-                                    &empty,
-                                    Some(&mut future_cache),
-                                )
-                                .ok()?,
-                            helper.predicted_has_affine(entity, &locals),
-                        ))
-                    },
+                    crate::secondary_motion::predicted(&helper, &locals, &adjustments),
                 )
             {
                 pose.bind(secondary, &mut dynamics, &mut driven);

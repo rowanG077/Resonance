@@ -161,11 +161,8 @@ impl Actor {
             toon,
             layer,
             diagnostics: resident.diagnostics.clone(),
-            order: ActorOrder {
-                // Each preview owns a performer and an optional training target.
-                actors: vec![0, 0],
-                independent: Vec::new(),
-            },
+            // Each preview owns a performer and an optional training target.
+            order: ActorOrder::preview(vec![0, 0]),
             draws: Vec::new(),
             ready: false,
         })
@@ -187,28 +184,21 @@ impl Actor {
                 return Ok(false);
             }
         }
-        let mut ready = true;
-        for model in self.models.values_mut() {
-            for part in model.instances.iter_mut().flat_map(|i| &mut i.parts) {
-                part.prepare(
-                    &mut renderer.commands,
-                    &renderer.server,
-                    &mut renderer.assets,
-                    &mut renderer.sampled,
-                    &self.toon,
-                    model.lit,
-                    model.bone_count,
-                    model.weapon_style,
-                    &model.suppressed_nodes,
-                    model.weapon_style.is_none(),
-                    self.layer,
-                    None,
-                )?;
-                // Newly queued instances start hidden. Wait for deferred spawns
-                // before publishing any pose, including weapon attachments.
-                ready &= part.bound && part.root.is_some_and(|e| renderer.globals.contains(e));
-            }
+        Preparation {
+            commands: &mut renderer.commands,
+            server: &renderer.server,
+            assets: &mut renderer.assets,
+            sampled: &mut renderer.sampled,
+            toon: &self.toon,
+            layer: self.layer,
+            battle: None,
         }
+        .prepare(std::iter::empty(), &mut self.models)?;
+        // Newly queued instances start hidden. Wait for deferred spawns
+        // before publishing any pose, including weapon attachments.
+        let mut ready = self
+            .parts()
+            .all(|part| part.bound && part.root.is_some_and(|e| renderer.globals.contains(e)));
         if ready && let Some(effects) = &mut self.effects {
             ready = effects.prepare(
                 &renderer.server,
@@ -272,7 +262,7 @@ impl Actor {
         };
         // Resource and actor IDs are local to this sampler. Only the draw
         // order is shared with the other actors in this viewport.
-        self.order.actors.fill(order * 2);
+        self.order.ranks.fill(order * 2);
         let mut accessories = Vec::new();
         let performer = bodies.first().context("missing menu performer")?;
         if let Some(wings) = &mut self.wings {
@@ -303,7 +293,7 @@ impl Actor {
             if let [performer, target] = bodies.as_slice() {
                 let depth = |body| transform.transform_point3(feet(body)).z;
                 let front = usize::from(depth(target) > depth(performer));
-                self.order.actors[front] += 1;
+                self.order.ranks[front] += 1;
             }
         }
         let light = (transform.w_axis.truncate() + Vec3::new(-500., 800., 1000.)).to_array();
@@ -312,13 +302,10 @@ impl Actor {
             diagnostics: &self.diagnostics,
             light,
             order: &self.order,
-            placement: Some(transform),
-            visible_draws: Some(&mut self.draws),
+            target: DrawTarget::Portrait(transform, &mut self.draws),
         };
-        if is_arte {
-            draw.begin(&bodies, &weapons, &accessories, &mut renderer.commands);
-        }
         draw.draw(
+            is_arte,
             &bodies,
             &weapons,
             &accessories,
@@ -427,11 +414,13 @@ mod tests {
                 .id()
         });
         for (entity, bone) in [(blade, 0), (hidden, 1), (suppressed, 0)] {
-            part.nodes.push(Node {
+            part.nodes.push((
                 entity,
-                bone: Some(bone),
-                suffix: Mat4::IDENTITY,
-            });
+                Joint {
+                    bone: Some(bone),
+                    suffix: Mat4::IDENTITY,
+                },
+            ));
             part.draws.push((entity, 0, Some(bone as u16)));
         }
         part.suppressed_draws.push(suppressed);
@@ -459,15 +448,12 @@ mod tests {
                         models: &mut models,
                         diagnostics: &Diagnostics::new(true),
                         light: [0.; 3],
-                        order: &ActorOrder {
-                            actors: vec![3],
-                            independent: vec![],
-                        },
-                        placement: Some(
+                        order: &ActorOrder::preview(vec![3]),
+                        target: DrawTarget::Portrait(
                             Mat4::from_translation(Vec3::X * 50.)
                                 * Mat4::from_scale(Vec3::splat(2.)),
+                            &mut visible,
                         ),
-                        visible_draws: Some(&mut visible),
                     };
                     let weapon = resonance_battle::WeaponFrame {
                         slot: Some(WeaponSlot(1)),
@@ -484,6 +470,7 @@ mod tests {
                         ..crate::battle::fixtures::weapon(ActorId::from_index(0).unwrap())
                     };
                     draw.draw(
+                        false,
                         &[],
                         std::slice::from_ref(&weapon),
                         &[],
@@ -496,7 +483,19 @@ mod tests {
                     )
                     .unwrap();
                     // The next pose drops the temporary arte weapon.
-                    draw.begin(&[], &[], &[], &mut commands);
+                    draw.draw(
+                        true,
+                        &[],
+                        &[],
+                        &[],
+                        None,
+                        None,
+                        |_| true,
+                        &mut commands,
+                        &mut globals,
+                        &mut surfaces,
+                    )
+                    .unwrap();
                     assert!(draw.models[&weapon.resource].instances[0].key.is_none());
                     visible
                 },

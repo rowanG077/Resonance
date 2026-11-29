@@ -90,16 +90,7 @@ impl Artwork {
                         } else {
                             [0.5, 0.5, 0.5, alpha]
                         };
-                        overlay.quad(
-                            [
-                                point[0] - 1.5,
-                                point[1] - 1.5,
-                                point[0] + 1.5,
-                                point[1] + 1.5,
-                            ],
-                            [0.5; 4],
-                            color,
-                        );
+                        overlay.quad(centered(point, [3.; 2]), [0.5; 4], color);
                     }
                 }
                 draw_direction(overlay, layout.point([x, y]), heading.yaw, alpha);
@@ -189,7 +180,7 @@ fn sprite(batch: &mut Batch, rect: [u32; 4], [x, y]: [f32; 2], alpha: f32) {
     batch.quad(
         [x, y, x + rect[2] as f32, y + rect[3] as f32],
         glyph_uv(rect),
-        [1., 1., 1., alpha],
+        white(alpha),
     );
 }
 
@@ -229,36 +220,27 @@ impl Layout {
     }
     fn map(&self, batch: &mut Batch, size: [u32; 2], alpha: f32) {
         // Split at world seams so a clamped map texture can wrap in either axis.
-        let world = [WORLD_WIDTH, WORLD_DEPTH];
-        let origin: [f32; 2] = std::array::from_fn(|i| self.origin[i].rem_euclid(world[i]));
-        let first: [f32; 2] = std::array::from_fn(|i| self.span[i].min(world[i] - origin[i]));
-        for row in 0..2 {
-            for column in 0..2 {
-                let cell = [column, row];
-                let offset: [f32; 2] =
-                    std::array::from_fn(|i| if cell[i] == 0 { 0. } else { first[i] });
-                let span: [f32; 2] = std::array::from_fn(|i| {
-                    if cell[i] == 0 {
-                        first[i]
-                    } else {
-                        self.span[i] - first[i]
-                    }
-                });
-                if span.contains(&0.) {
-                    continue;
-                }
-                let source: [f32; 2] =
-                    std::array::from_fn(|i| if cell[i] == 0 { origin[i] } else { 0. });
-                let mut rect = [0.; 4];
-                let mut uv = [0.; 4];
-                for i in 0..2 {
-                    let scale = (self.rect[i + 2] - self.rect[i]) / self.span[i];
-                    rect[i] = self.rect[i] + offset[i] * scale;
-                    rect[i + 2] = rect[i] + span[i] * scale;
-                    uv[i] = source[i] / world[i] * size[i] as f32;
-                    uv[i + 2] = (source[i] + span[i]) / world[i] * size[i] as f32;
-                }
-                batch.quad(rect, uv, [1., 1., 1., alpha * 0.5]);
+        let strips = |i: usize| {
+            let world = [WORLD_WIDTH, WORLD_DEPTH][i];
+            let length = self.span[i];
+            let scale = (self.rect[i + 2] - self.rect[i]) / length;
+            let source = self.origin[i].rem_euclid(world);
+            let first = length.min(world - source);
+            let texel = move |x: f32| x / world * size[i] as f32;
+            [(source, 0., first), (0., first, length - first)]
+                .into_iter()
+                .filter_map(move |(start, offset, n)| {
+                    let left = self.rect[i] + offset * scale;
+                    (n != 0.).then_some((left, left + n * scale, texel(start), texel(start + n)))
+                })
+        };
+        for (top, bottom, v0, v1) in strips(1) {
+            for (left, right, u0, u1) in strips(0) {
+                batch.quad(
+                    [left, top, right, bottom],
+                    [u0, v0, u1, v1],
+                    white(alpha * 0.5),
+                );
             }
         }
     }
@@ -280,16 +262,7 @@ fn draw_direction(batch: &mut Batch, center: [f32; 2], yaw: f32, opacity: f32) {
             .colors
             .push([r / 255., g / 255., b / 255., opacity * a / 256.]);
     }
-    batch.quad(
-        [
-            center[0] - 1.5,
-            center[1] - 1.5,
-            center[0] + 1.5,
-            center[1] + 1.5,
-        ],
-        [0.5; 4],
-        [1., 1., 0.5, opacity],
-    );
+    batch.quad(centered(center, [3.; 2]), [0.5; 4], [1., 1., 0.5, opacity]);
 }
 
 #[cfg(test)]

@@ -51,10 +51,12 @@ impl Heading {
     }
 }
 
+#[derive(serde::Serialize)]
 struct Row {
     text: String,
     overflow: bool,
     character: Option<CharacterKey>,
+    #[serde(skip)]
     heading: Heading,
 }
 
@@ -353,19 +355,12 @@ impl Artwork {
     }
     pub(crate) fn results_diagnostic(&self) -> Option<serde_json::Value> {
         let state = self.results.as_ref()?;
-        let rows: Vec<_> = state
-            .rows
-            .iter()
-            .map(|row| {
-                serde_json::json!({
-                    "text": row.text, "overflow": row.overflow,
-                    "character": row.character,
-                })
-            })
-            .collect();
-        Some(
-            serde_json::json!({"page": state.page, "pages": state.pages(), "ready": state.ready(), "rows": rows, "chef": state.model.cook_prompt.as_ref().map(|p| &p.name), "slide_age": state.slide_age, "age": state.age, "experience": state.experience(), "bonus": state.remaining_bonus, "grade": state.grade}),
-        )
+        Some(serde_json::json!({
+            "page": state.page, "pages": state.pages(), "ready": state.ready(),
+            "rows": state.rows, "chef": state.model.cook_prompt.as_ref().map(|p| &p.name),
+            "slide_age": state.slide_age, "age": state.age, "experience": state.experience(),
+            "bonus": state.remaining_bonus, "grade": state.grade,
+        }))
     }
     pub fn results_on_last_page(&self) -> bool {
         self.results.as_ref().is_none_or(Results::ready)
@@ -408,38 +403,36 @@ impl Artwork {
                 heading: Heading::Items,
             });
         }
+        use ResultNotice::*;
+        use resonance_game::battle::rewards::MaximumVital::{Hp, Tp};
+        let bonus = |who, pattern: &str, amount: u32| -> Result<_> {
+            let text = format!("{} +{amount}", recipient(pattern, who)?);
+            Ok((who, Heading::ExSkill, text))
+        };
+        let menu = &self.menu_data;
         for notice in &model.notices {
-            let (character, message) = match notice {
+            let (who, heading, text) = match notice {
                 // Active members get overhead level markers. A reserve's
                 // level can add a technique notice without announcing the level.
-                ResultNotice::Level { .. } | ResultNotice::TpRecovery { .. } => continue,
-                ResultNotice::MaximumVital {
+                Level { .. } | TpRecovery { .. } => continue,
+                MaximumVital {
                     character,
                     vital,
                     amount,
                 } => {
-                    use resonance_game::battle::rewards::MaximumVital;
                     let pattern = match vital {
-                        MaximumVital::Hp => &captions.max_hp,
-                        MaximumVital::Tp => &captions.max_tp,
+                        Hp => &captions.max_hp,
+                        Tp => &captions.max_tp,
                     };
-                    (
-                        character,
-                        format!("{} +{amount}", recipient(pattern, character)?),
-                    )
+                    bonus(character, pattern, u32::from(*amount))?
                 }
-                ResultNotice::HappinessExperience { character, amount } => (
-                    character,
-                    format!(
-                        "{} +{amount}",
-                        recipient(&captions.bonus_experience, character)?
-                    ),
-                ),
-                ResultNotice::HappinessGald { character, amount } => (
-                    character,
-                    format!("{} +{amount}", recipient(&captions.bonus_gald, character)?),
-                ),
-                ResultNotice::Technique {
+                HappinessExperience { character, amount } => {
+                    bonus(character, &captions.bonus_experience, *amount)?
+                }
+                HappinessGald { character, amount } => {
+                    bonus(character, &captions.bonus_gald, *amount)?
+                }
+                Technique {
                     character,
                     name,
                     technique,
@@ -449,22 +442,25 @@ impl Artwork {
                         .learned_technique
                         .split_once("%s")
                         .context("missing technique recipient placeholder")?;
-                    let technique = &self.menu_data.technique_text(technique)?.name;
+                    let technique = &menu.technique_text(technique)?.name;
                     (
                         character,
+                        Heading::Info,
                         format!("{before}{name}{}", after.replace("%s", technique)),
                     )
                 }
-                ResultNotice::Title { character, title } => (
-                    character,
-                    captions
+                Title { character, title } => {
+                    let text = captions
                         .earned_title
-                        .replace("%s", &self.menu_data.title_text(title)?.name),
-                ),
-                ResultNotice::CompoundEx { character } => {
-                    (character, recipient(&captions.compound_ex, character)?)
+                        .replace("%s", &menu.title_text(title)?.name);
+                    (character, Heading::Info, text)
                 }
-                ResultNotice::Cooking {
+                CompoundEx { character } => (
+                    character,
+                    Heading::Info,
+                    recipient(&captions.compound_ex, character)?,
+                ),
+                Cooking {
                     character,
                     recipe,
                     success,
@@ -474,21 +470,19 @@ impl Artwork {
                     } else {
                         &captions.cooking_failed
                     };
-                    let recipe = &self.menu_data.cooking_text()?.recipe(recipe)?.name;
-                    (character, pattern.replace("%s", recipe))
+                    let recipe = &menu.cooking_text()?.recipe(recipe)?.name;
+                    (
+                        character,
+                        Heading::Cook { success: *success },
+                        pattern.replace("%s", recipe),
+                    )
                 }
             };
             rows.push(Row {
-                text: message,
+                text,
                 overflow: false,
-                character: Some(character.clone()),
-                heading: match notice {
-                    ResultNotice::Cooking { success, .. } => Heading::Cook { success: *success },
-                    ResultNotice::MaximumVital { .. }
-                    | ResultNotice::HappinessExperience { .. }
-                    | ResultNotice::HappinessGald { .. } => Heading::ExSkill,
-                    _ => Heading::Info,
-                },
+                character: Some(who.clone()),
+                heading,
             });
         }
         for text in rows
@@ -571,55 +565,40 @@ impl Artwork {
             let Some(first) = rows.first() else { continue };
             let [x, y, _, _] = state.panel(page, offset);
             let advance = if items { 12. } else { 14. };
-            for (shift, colors) in [(2., [[0, 0, 0, 128]; 2]), (0., self.art.result_colors[2])] {
-                text::italic(
-                    &mut batches[2],
-                    &self.art.font,
-                    &first.heading.label(&self.art.captions),
-                    [x + 8. + shift, y - HEADING_OFFSET + shift],
-                    [16., 16.],
-                    advance,
-                    0.,
-                    colors,
-                )?;
-            }
+            batches[2].shadowed(
+                &self.art.font,
+                &first.heading.label(&self.art.captions),
+                [x + 8., y - HEADING_OFFSET],
+                ([16., 16.], advance, 0.),
+                (2., [0, 0, 0, 128]),
+                self.art.result_colors[2],
+            )?;
             for (index, row) in rows.iter().enumerate() {
+                let (bounds, aspect) = if items {
+                    let left = x + (8. + (index % 2) as f32 * 264.);
+                    let top = y + (10. + (index / 2) as f32 * 26.);
+                    ([left, top, 242., 24.], 18. / 24.)
+                } else {
+                    ([x + 40., y + 14., 472., 20.], 16. / 20.)
+                };
+                let color = if row.overflow {
+                    [128, 85, 70, 255]
+                } else {
+                    [128, 128, 128, 255]
+                };
                 text::fit_aspect(
                     &mut batches[1],
                     &self.font,
                     &row.text,
-                    [
-                        x + if items {
-                            8. + (index % 2) as f32 * 264.
-                        } else {
-                            40.
-                        },
-                        y + if items {
-                            10. + (index / 2) as f32 * 26.
-                        } else {
-                            14.
-                        },
-                        if items { 242. } else { 472. },
-                        if items { 24. } else { 20. },
-                    ],
-                    if row.overflow {
-                        [128, 85, 70, 255]
-                    } else {
-                        [128, 128, 128, 255]
-                    },
-                    if items { 18. / 24. } else { 16. / 20. },
+                    bounds,
+                    color,
+                    aspect,
                 )?;
             }
         }
         if state.model.cook_prompt.is_some() {
-            let rect = crate::input_icons::action_rect_state(
-                self.windows.input_atlas(),
-                &self.settings.keymap,
-                resonance_content::input::StandardAction::Alternate,
-                false,
-                self.windows.prompt_device(),
-            );
-            batches[3].quad([512., 420., 536., 444.], glyph_uv(rect), [1.; 4]);
+            let uv = self.prompt(StandardAction::Alternate, false);
+            batches[3].quad([512., 420., 536., 444.], uv, [1.; 4]);
             text::fit(
                 &mut batches[1],
                 &self.font,

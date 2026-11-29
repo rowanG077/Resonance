@@ -3,9 +3,10 @@ use resonance_battle::{
     Actor, ActorId, BattleFrame, Control, Cue, EffectRequest, GuardResult, Random, Side,
     VoicePriority,
 };
+use resonance_battle::{ActorFrame, ActorSet, CastPhase, ModelRequest, Pose, Sound};
 #[cfg(test)]
 use resonance_battle::{ContactSource, ResourceId};
-use resonance_game::battle::feedback::Feedback as Resources;
+use resonance_game::battle::feedback::{ActorFeedback, Feedback as Resources};
 
 #[derive(Default, Clone)]
 pub(super) struct Feedback {
@@ -26,38 +27,17 @@ struct Shake {
     offset: f32,
 }
 
-/// Immediate actor speech uses the same position and channel for all feedback.
-fn actor_voice(
-    frame: &BattleFrame,
-    actor: ActorId,
-    line: Option<resonance_battle::Sound>,
-    priority: VoicePriority,
-) -> Option<Cue> {
-    Some(Cue::Voice {
-        action: None,
-        actor,
-        sound: line?,
-        priority,
-        position: frame.actors[actor.index()].audio_position(),
-        centered: false,
-        timing: Default::default(),
-    })
+/// Speech is published at the requesting event. Artwork, sound effects and
+/// other feedback follow the last gameplay cue. Both use the same actor snapshot.
+struct Responses<'a> {
+    resources: &'a Resources,
+    actors: &'a [ActorFrame],
+    fallback: &'a ActorFeedback,
+    cues: Vec<Cue>,
+    voices: Vec<Cue>,
 }
 
 impl Feedback {
-    fn aid_response(&self, frame: &BattleFrame, actor: ActorId) -> Option<Cue> {
-        let recipient = &frame.actors[actor.index()];
-        if recipient.side != Side::Party {
-            return None;
-        }
-        actor_voice(
-            frame,
-            actor,
-            self.resources.actors.get(actor.index())?.aid_received,
-            VoicePriority::Reaction,
-        )
-    }
-
     pub fn new(resources: Resources, seed: u64) -> Self {
         Self {
             resources,
@@ -81,172 +61,48 @@ impl Feedback {
 
     /// Resolve semantic events before models, effects and audio consume the frame.
     pub fn resolve(&mut self, frame: &mut BattleFrame, mut record_voices: impl FnMut(&[Cue])) {
-        if frame
-            .cues
-            .iter()
-            .any(|cue| matches!(cue, Cue::CombatRetired))
-        {
+        if retired(frame) {
             return;
         }
         let original = std::mem::take(&mut frame.cues);
-        // A spell's authored flash owns its color and timing. A generic heal
-        // flash on the same actor would immediately cancel the deferred one.
-        let mut flashed = resonance_battle::ActorSet::default();
+        // An authored deferred flash must survive a generic healing flash.
+        let mut flashed = ActorSet::default();
+        let mut rescued = Vec::new();
         for cue in &original {
-            if let Cue::DeferredFlash { actor, .. } = cue {
-                flashed.insert(*actor);
+            match *cue {
+                Cue::DeferredFlash { actor, .. } => {
+                    flashed.insert(actor);
+                }
+                Cue::Rescued { actor, .. } => rescued.push(actor),
+                _ => {}
             }
         }
         frame.cues.reserve(original.len());
-        let mut cues = Vec::new();
-        let mut voices = Vec::new();
         if let Some(voice) = self.take_entry_voice(frame) {
             record_voices(std::slice::from_ref(&voice));
             frame.cues.push(voice);
         }
+        let mut responses = Responses {
+            actors: &frame.actors,
+            resources: &self.resources,
+            fallback: &ActorFeedback::default(),
+            cues: Vec::new(),
+            voices: Vec::new(),
+        };
         for event in original {
             frame.cues.push(event);
             let cue = frame.cues.last().unwrap();
             match *cue {
-                Cue::Backstepped { actor } | Cue::Taunted { actor } => {
-                    let Some(control) = self.resources.actors.get(actor.index()) else {
-                        continue;
-                    };
-                    let position = frame.actors[actor.index()].audio_position();
-                    if matches!(cue, Cue::Backstepped { .. }) {
-                        cues.extend(control.backstep.map(|sound| Cue::Sound {
-                            actor,
-                            sound,
-                            priority: 0,
-                            position,
-                        }));
-                    } else {
-                        voices.extend(actor_voice(
-                            frame,
-                            actor,
-                            control.taunt,
-                            VoicePriority::Action,
-                        ));
-                    }
-                }
-                Cue::ResultAdvancement {
-                    ref actors,
-                    level_up,
-                } => {
-                    if let Some(effect) = self.resources.result_advancement {
-                        cues.extend(actors.iter().map(|&actor| {
-                            let owner = &frame.actors[actor.index()];
-                            Cue::Effect(EffectRequest {
-                                origin: std::array::from_fn(|axis| {
-                                    owner.position[axis] + owner.body.center_offset[axis] * 1.75
-                                }),
-                                scale: 0.8,
-                                ..actor_effect(actor, owner, effect)
-                            })
-                        }));
-                    }
-                    let [left, right] = if level_up {
-                        &self.resources.captions.level_up
-                    } else {
-                        &self.resources.captions.new_ex_skill
-                    };
-                    for &actor in actors {
-                        let mut position = frame.actors[actor.index()].condition_label_origin();
-                        position[1] -= 8.;
-                        cues.push(Cue::CustomLabel {
-                            actor,
-                            position,
-                            left: left.clone(),
-                            right: right.clone(),
-                            duration: if level_up { 60 } else { 90 },
-                        });
-                    }
-                    if let Some((&actor, sound)) =
-                        actors.last().zip(self.resources.result_advancement_sound)
-                    {
-                        cues.push(Cue::Sound {
-                            actor,
-                            sound,
-                            priority: 1,
-                            position: frame.actors[actor.index()].audio_position(),
-                        });
-                    }
-                }
-                Cue::TechniqueLinked { actor, action } => {
-                    if let Some(&ring) = self.resources.admission_rings.get(&action) {
-                        let owner = &frame.actors[actor.index()];
-                        cues.push(Cue::DeferredEffect(EffectRequest {
-                            origin: owner.effect_center,
-                            ..attached_effect(actor, owner, ring)
-                        }));
-                    }
-                }
-                Cue::TechniqueAcquired { actor, spell, .. } => {
-                    let owner = &frame.actors[actor.index()];
-                    if let Some(appearance) = self.resources.acquisition {
-                        cues.push(Cue::EffectDuringPause(actor_effect(
-                            actor, owner, appearance,
-                        )));
-                    }
-                    let control = self.resources.actors.get(actor.index());
-                    if !owner.airborne()
-                        && let Some(motion) = control.and_then(|control| control.acquisition_motion)
-                    {
-                        frame
-                            .model_requests
-                            .push(resonance_battle::ModelRequest::Play {
-                                actor,
-                                motion,
-                                pose: resonance_battle::Pose {
-                                    blend: 8,
-                                    ..Default::default()
-                                },
-                            });
-                    }
-                    cues.push(Cue::EffectNotice {
-                        actor,
-                        text: if spell {
-                            self.resources.captions.acquired_spell.clone()
-                        } else {
-                            self.resources.captions.acquired_skill.clone()
-                        },
-                        duration: 90,
-                    });
-                    cues.extend(self.resources.acquisition_sound.map(|sound| Cue::Sound {
-                        actor,
-                        sound,
-                        priority: 1,
-                        position: owner.audio_position(),
-                    }));
-                    voices.extend(actor_voice(
-                        frame,
-                        actor,
-                        control.and_then(|actor| actor.acquisition_voice),
-                        VoicePriority::Announcement,
-                    ));
-                }
-                Cue::TargetChanged { .. } => {
-                    cues.extend(
-                        self.resources
-                            .target_changed
-                            .map(|sound| Cue::GlobalSound { sound, priority: 1 }),
-                    );
-                }
                 Cue::Casting {
                     actor,
                     action,
                     source,
                     phase,
                 } => {
-                    use resonance_battle::CastPhase;
                     let Some(cast) = self.resources.casting.get(&action) else {
                         continue;
                     };
-                    let lost_voice = self
-                        .resources
-                        .actors
-                        .get(actor.index())
-                        .and_then(|control| control.healing_target_lost);
+                    let lost_voice = responses.control(actor).healing_target_lost;
                     let Some(resolved) = cast.resolve(frame, actor, source, phase, lost_voice)
                     else {
                         continue;
@@ -263,8 +119,8 @@ impl Feedback {
                             if self.reported_lost_target.contains(actor) {
                                 continue;
                             }
-                            // The first loss decides the title credit. Playback
-                            // waits for an idle tick, when a chant can replace it.
+                            // The first loss decides the title credit. Playback waits
+                            // for an idle tick, when a chant can replace it.
                             retry = self.observed_lost_target.contains(actor);
                             self.observed_lost_target.insert(actor);
                             busy = self.occupied_voices.contains(actor);
@@ -277,8 +133,8 @@ impl Feedback {
                         }
                         _ => {}
                     }
-                    cues.extend(resolved.effect);
-                    cues.extend(resolved.sound);
+                    responses.cues.extend(resolved.effect);
+                    responses.cues.extend(resolved.sound);
                     if let Some(line) = resolved.voice {
                         if !retry {
                             record_voices(std::slice::from_ref(&line));
@@ -288,258 +144,319 @@ impl Feedback {
                         }
                     }
                     if resolved.announce && !cast.deferred_notice {
-                        cues.push(Cue::Notice {
+                        responses.cues.push(Cue::Notice {
                             actor,
                             action,
                             duration: cast.notice_duration(),
                         });
                     }
                 }
-                Cue::OverLimitEntered { actor, .. } => {
-                    let position = frame.actors[actor.index()].audio_position();
-                    cues.extend(self.resources.overlimit_sound.map(|sound| Cue::Sound {
-                        actor,
-                        sound,
-                        position,
-                        priority: 1,
-                    }));
-                    let line = self
-                        .resources
-                        .actors
-                        .get(actor.index())
-                        .and_then(|control| control.overlimit_voice);
-                    voices.extend(actor_voice(frame, actor, line, VoicePriority::Announcement));
+                Cue::EnemyDefeatedReaction { .. } | Cue::Hit { .. } => {
+                    responses.contact_voices(cue, &mut self.random)
                 }
+                Cue::Defeated { actor } => responses.defeat_feedback(actor, &mut self.random),
                 Cue::HammerRevenge { projectile } => {
                     if let Some(appearance) = self.resources.hammer
-                        && let Some(projectile) =
-                            frame.projectiles.iter().find(|p| p.id == projectile)
+                        && let Some(p) = frame.projectiles.iter().find(|p| p.id == projectile)
                     {
-                        cues.push(Cue::Effect(EffectRequest {
-                            owner: projectile.owner,
-                            target: projectile.target,
+                        responses.cues.push(Cue::Effect(EffectRequest {
+                            owner: p.owner,
+                            target: p.target,
                             appearance,
-                            origin: projectile.position,
-                            heading: projectile.heading,
+                            origin: p.position,
+                            heading: p.heading,
                             scale: 1.,
-                            follow: Some(resonance_battle::EffectFollow::Projectile(projectile.id)),
+                            follow: Some(resonance_battle::EffectFollow::Projectile(p.id)),
                             tint: Default::default(),
                         }));
                     }
                 }
-                Cue::TechniqueQueued { actor } => {
-                    let line = self
-                        .resources
-                        .actors
-                        .get(actor.index())
-                        .and_then(|control| control.technique_command);
-                    voices.extend(actor_voice(frame, actor, line, VoicePriority::Announcement));
-                }
-                Cue::AidReceived { actor } => voices.extend(self.aid_response(frame, actor)),
                 Cue::Recovered {
                     actor,
                     nominal: 1..,
                     ..
                 }
-                | Cue::SelfCured { actor } => {
-                    if let Some(color) = self.resources.recovery_tint
-                        && !flashed.contains(actor)
-                    {
-                        cues.push(Cue::ActorFlash { actor, color });
-                    }
+                | Cue::SelfCured { actor }
+                    if !flashed.contains(actor) =>
+                {
+                    responses.flash(actor, self.resources.recovery_tint);
                 }
-                Cue::ItemReleased {
-                    user,
-                    target,
-                    effect,
-                    discovered,
-                } => self.item_feedback(
-                    frame,
-                    user,
-                    target,
-                    effect,
-                    discovered,
-                    (&mut cues, &mut voices),
-                ),
-                Cue::Jumped { actor, position } | Cue::Landed { actor, position } => {
-                    let appearance = if matches!(cue, Cue::Jumped { .. }) {
-                        self.resources.takeoff
-                    } else {
-                        self.resources.landing
-                    };
-                    if let Some(appearance) = appearance {
-                        cues.push(Cue::Effect(EffectRequest {
-                            origin: position,
-                            ..actor_effect(actor, &frame.actors[actor.index()], appearance)
-                        }));
-                    }
-                }
-                Cue::UnisonReady => cues.extend(
-                    self.resources
-                        .unison_ready
-                        .map(|sound| Cue::GlobalSound { sound, priority: 1 }),
-                ),
-                Cue::KnockdownImpact { actor } => {
-                    cues.extend(
-                        self.resources
-                            .actors
-                            .get(actor.index())
-                            .and_then(|control| control.knockdown)
-                            .map(|sound| Cue::Sound {
-                                actor,
-                                sound,
-                                position: frame.actors[actor.index()].audio_position(),
-                                priority: 1,
-                            }),
-                    );
-                }
-                Cue::GuardReady { actor }
-                | Cue::Countered { actor }
-                | Cue::Charged { actor, .. } => {
-                    let owner = &frame.actors[actor.index()];
-                    let position = owner.condition_label_origin();
-                    let failed = matches!(
-                        cue,
-                        Cue::Charged {
-                            level: resonance_battle::ChargeLevel::None,
-                            ..
-                        }
-                    );
-                    if failed {
-                        let [left, right] = self.resources.captions.ability_failed.clone();
-                        cues.push(Cue::CustomLabel {
-                            actor,
-                            position,
-                            left,
-                            right,
-                            duration: 45,
-                        });
-                    } else {
-                        cues.push(Cue::ExSkillLabel { actor, position });
-                        let effect = if matches!(cue, Cue::Countered { .. }) {
-                            self.resources.counter
-                        } else {
-                            self.resources.skill_ready
-                        };
-                        if let Some(effect) = effect {
-                            cues.push(Cue::Effect(attached_effect(actor, owner, effect)));
-                        }
-                    }
-                    if let Cue::Charged { .. } = cue {
-                        let line = self
-                            .resources
-                            .actors
-                            .get(actor.index())
-                            .and_then(|control| {
-                                if failed {
-                                    control.charge_failed
-                                } else {
-                                    control.charge
-                                }
-                            });
-                        voices.extend(actor_voice(frame, actor, line, VoicePriority::Action));
-                    }
-                }
-                Cue::Paralyzed { actor } => cues.push(Cue::ActorPulse {
-                    actor,
-                    color: [192, 192, 160],
-                    deferred: false,
-                }),
-                Cue::Breakfall { actor } => {
-                    cues.push(Cue::ActorPulse {
-                        actor,
-                        color: [192; 3],
-                        deferred: false,
-                    });
-                    if let Some(Some(feedback)) = self.resources.breakfalls.get(actor.index()) {
-                        let owner = &frame.actors[actor.index()];
-                        cues.push(Cue::Effect(attached_effect(actor, owner, feedback.effect)));
-                        if let Some(sound) = feedback.sound {
-                            cues.push(Cue::Sound {
-                                actor,
-                                sound,
-                                position: owner.audio_position(),
-                                priority: 0,
-                            });
-                        }
-                        voices.extend(actor_voice(
-                            frame,
-                            actor,
-                            feedback.voice,
-                            VoicePriority::Reaction,
-                        ));
-                    }
-                }
-                Cue::Rescued { actor, .. } => {
-                    if let Some(rescue) = self.resources.rescues.get(actor.index()) {
-                        let target = &frame.actors[actor.index()];
-                        cues.push(Cue::EffectDuringPause(attached_effect(
-                            actor,
-                            target,
-                            rescue.appearance,
-                        )));
-                        if let Some(sound) = rescue.sound {
-                            cues.push(Cue::Sound {
-                                actor,
-                                sound,
-                                position: target.audio_position(),
-                                priority: 1,
-                            });
-                        }
-                        if let Some(layers) = rescue.expression {
-                            frame
-                                .model_requests
-                                .push(resonance_battle::ModelRequest::Expression { actor, layers });
-                        }
-                        if let Some(motion) = rescue.motion {
-                            frame
-                                .model_requests
-                                .push(resonance_battle::ModelRequest::Play {
-                                    actor,
-                                    motion,
-                                    pose: resonance_battle::Pose {
-                                        restart: false,
-                                        ..Default::default()
-                                    },
-                                });
-                        }
-                    }
-                }
-                Cue::EnemyDefeatedReaction { .. } | Cue::Hit { .. } => {
-                    self.contact_voices(cue, frame, &mut voices);
-                }
-                Cue::Defeated { actor } => {
-                    self.defeat_feedback(frame, actor, &mut cues, &mut voices)
-                }
-                _ => {}
+                _ => responses.event(cue, &mut frame.model_requests),
             }
-            // Speech joins the actor’s channel at the event that requested it.
-            // Other feedback retains its presentation pass after gameplay events.
-            if !voices.is_empty() {
-                record_voices(&voices);
-                frame.cues.append(&mut voices);
+            if !responses.voices.is_empty() {
+                record_voices(&responses.voices);
+                frame.cues.append(&mut responses.voices);
             }
         }
-        frame.cues.extend(cues);
-        self.contacts(frame);
+        frame.cues.extend(responses.cues);
+        self.contacts(frame, &rescued);
         // Rescue recovery is the final appearance change of its lethal contact.
         if let Some(color) = self.resources.recovery_tint {
-            for index in 0..frame.cues.len() {
-                if let Cue::Rescued { actor, .. } = frame.cues[index] {
-                    frame.cues.push(Cue::ActorFlash { actor, color });
-                }
-            }
+            frame.cues.extend(
+                rescued
+                    .into_iter()
+                    .map(|actor| Cue::ActorFlash { actor, color }),
+            );
         }
     }
+}
 
-    fn defeat_feedback(
-        &mut self,
-        frame: &BattleFrame,
-        actor: ActorId,
-        cues: &mut Vec<Cue>,
-        voices: &mut Vec<Cue>,
-    ) {
-        let target = &frame.actors[actor.index()];
+fn retired(frame: &BattleFrame) -> bool {
+    frame
+        .cues
+        .iter()
+        .any(|cue| matches!(cue, Cue::CombatRetired))
+}
+
+impl<'a> Responses<'a> {
+    fn control(&self, actor: ActorId) -> &'a ActorFeedback {
+        self.resources
+            .actors
+            .get(actor.index())
+            .unwrap_or(self.fallback)
+    }
+
+    fn sound(&mut self, actor: ActorId, sound: Option<Sound>, priority: u8) {
+        self.cues.extend(sound.map(|sound| Cue::Sound {
+            actor,
+            sound,
+            priority,
+            position: self.actors[actor.index()].audio_position(),
+        }));
+    }
+    fn voice(&mut self, actor: ActorId, sound: Option<Sound>, priority: VoicePriority) {
+        self.voices.extend(sound.map(|sound| Cue::Voice {
+            action: None,
+            actor,
+            sound,
+            priority,
+            position: self.actors[actor.index()].audio_position(),
+            centered: false,
+            timing: Default::default(),
+        }));
+    }
+    fn aid(&mut self, actor: ActorId) {
+        if self.actors[actor.index()].side == Side::Party {
+            self.voice(
+                actor,
+                self.control(actor).aid_received,
+                VoicePriority::Reaction,
+            );
+        }
+    }
+    fn flash(&mut self, actor: ActorId, color: Option<[u8; 3]>) {
+        self.cues
+            .extend(color.map(|color| Cue::ActorFlash { actor, color }));
+    }
+
+    fn event(&mut self, cue: &Cue, models: &mut Vec<ModelRequest>) {
+        use VoicePriority::{Action, Announcement, Reaction};
+        let r = self.resources;
+        let actor_at = |id: ActorId| &self.actors[id.index()];
+        match *cue {
+            Cue::Backstepped { actor } => self.sound(actor, self.control(actor).backstep, 0),
+            Cue::Taunted { actor } => self.voice(actor, self.control(actor).taunt, Action),
+            Cue::KnockdownImpact { actor } => self.sound(actor, self.control(actor).knockdown, 1),
+            Cue::TechniqueQueued { actor } => {
+                self.voice(actor, self.control(actor).technique_command, Announcement)
+            }
+            Cue::AidReceived { actor } => self.aid(actor),
+            Cue::OverLimitEntered { actor, .. } => {
+                self.sound(actor, r.overlimit_sound, 1);
+                self.voice(actor, self.control(actor).overlimit_voice, Announcement);
+            }
+            Cue::TargetChanged { .. } | Cue::UnisonReady => {
+                let sound = if matches!(cue, Cue::UnisonReady) {
+                    r.unison_ready
+                } else {
+                    r.target_changed
+                };
+                self.cues
+                    .extend(sound.map(|sound| Cue::GlobalSound { sound, priority: 1 }));
+            }
+            Cue::ResultAdvancement {
+                ref actors,
+                level_up,
+            } => {
+                if let Some(effect) = r.result_advancement {
+                    self.cues.extend(actors.iter().map(|&actor| {
+                        let owner = actor_at(actor);
+                        Cue::Effect(EffectRequest {
+                            origin: std::array::from_fn(|axis| {
+                                owner.position[axis] + owner.body.center_offset[axis] * 1.75
+                            }),
+                            scale: 0.8,
+                            ..actor_effect(actor, owner, effect)
+                        })
+                    }));
+                }
+                let [left, right] = if level_up {
+                    &r.captions.level_up
+                } else {
+                    &r.captions.new_ex_skill
+                };
+                for &actor in actors {
+                    let mut position = actor_at(actor).condition_label_origin();
+                    position[1] -= 8.;
+                    self.cues.push(Cue::CustomLabel {
+                        actor,
+                        position,
+                        left: left.clone(),
+                        right: right.clone(),
+                        duration: if level_up { 60 } else { 90 },
+                    });
+                }
+                if let Some(&last) = actors.last() {
+                    self.sound(last, r.result_advancement_sound, 1);
+                }
+            }
+            Cue::TechniqueLinked { actor, action } => {
+                if let Some(&ring) = r.admission_rings.get(&action) {
+                    let owner = actor_at(actor);
+                    self.cues.push(Cue::DeferredEffect(EffectRequest {
+                        origin: owner.effect_center,
+                        ..attached_effect(actor, owner, ring)
+                    }));
+                }
+            }
+            Cue::TechniqueAcquired { actor, spell, .. } => {
+                let owner = actor_at(actor);
+                if let Some(art) = r.acquisition {
+                    self.cues
+                        .push(Cue::EffectDuringPause(actor_effect(actor, owner, art)));
+                }
+                let control = self.control(actor);
+                if !owner.airborne()
+                    && let Some(motion) = control.acquisition_motion
+                {
+                    models.push(ModelRequest::Play {
+                        actor,
+                        motion,
+                        pose: Pose {
+                            blend: 8,
+                            ..Default::default()
+                        },
+                    });
+                }
+                let text = if spell {
+                    &r.captions.acquired_spell
+                } else {
+                    &r.captions.acquired_skill
+                };
+                self.cues.push(Cue::EffectNotice {
+                    actor,
+                    text: text.clone(),
+                    duration: 90,
+                });
+                self.sound(actor, r.acquisition_sound, 1);
+                self.voice(actor, control.acquisition_voice, Announcement);
+            }
+            Cue::ItemReleased {
+                user,
+                target,
+                effect,
+                discovered,
+            } => self.item_feedback(user, target, effect, discovered),
+            Cue::Jumped { actor, position } | Cue::Landed { actor, position } => {
+                let art = if matches!(cue, Cue::Jumped { .. }) {
+                    r.takeoff
+                } else {
+                    r.landing
+                };
+                if let Some(art) = art {
+                    self.cues.push(Cue::Effect(EffectRequest {
+                        origin: position,
+                        ..actor_effect(actor, actor_at(actor), art)
+                    }));
+                }
+            }
+            Cue::GuardReady { actor } | Cue::Countered { actor } | Cue::Charged { actor, .. } => {
+                let owner = actor_at(actor);
+                let position = owner.condition_label_origin();
+                let failed = matches!(
+                    cue,
+                    Cue::Charged {
+                        level: resonance_battle::ChargeLevel::None,
+                        ..
+                    }
+                );
+                if failed {
+                    let [left, right] = r.captions.ability_failed.clone();
+                    self.cues.push(Cue::CustomLabel {
+                        actor,
+                        position,
+                        left,
+                        right,
+                        duration: 45,
+                    });
+                } else {
+                    self.cues.push(Cue::ExSkillLabel { actor, position });
+                    let art = if matches!(cue, Cue::Countered { .. }) {
+                        r.counter
+                    } else {
+                        r.skill_ready
+                    };
+                    if let Some(art) = art {
+                        self.cues
+                            .push(Cue::Effect(attached_effect(actor, owner, art)));
+                    }
+                }
+                if let Cue::Charged { .. } = cue {
+                    let profile = self.control(actor);
+                    self.voice(
+                        actor,
+                        if failed {
+                            profile.charge_failed
+                        } else {
+                            profile.charge
+                        },
+                        Action,
+                    );
+                }
+            }
+            Cue::Paralyzed { actor } | Cue::Breakfall { actor } => {
+                let jump = matches!(cue, Cue::Breakfall { .. });
+                let color = if jump { [192; 3] } else { [192, 192, 160] };
+                self.cues.push(Cue::ActorPulse {
+                    actor,
+                    color,
+                    deferred: false,
+                });
+                if jump && let Some(Some(art)) = r.breakfalls.get(actor.index()) {
+                    self.cues.push(Cue::Effect(attached_effect(
+                        actor,
+                        actor_at(actor),
+                        art.effect,
+                    )));
+                    self.sound(actor, art.sound, 0);
+                    self.voice(actor, art.voice, Reaction);
+                }
+            }
+            Cue::Rescued { actor, .. } => {
+                if let Some(rescue) = r.rescues.get(actor.index()) {
+                    let effect = attached_effect(actor, actor_at(actor), rescue.appearance);
+                    self.cues.push(Cue::EffectDuringPause(effect));
+                    self.sound(actor, rescue.sound, 1);
+                    if let Some(layers) = rescue.expression {
+                        models.push(ModelRequest::Expression { actor, layers });
+                    }
+                    if let Some(motion) = rescue.motion {
+                        models.push(ModelRequest::Play {
+                            actor,
+                            motion,
+                            pose: Pose {
+                                restart: false,
+                                ..Default::default()
+                            },
+                        });
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    fn defeat_feedback(&mut self, actor: ActorId, random: &mut Random) {
+        let target = &self.actors[actor.index()];
         if let Some(sound) = self
             .resources
             .contact_audio
@@ -548,7 +465,7 @@ impl Feedback {
             .and_then(|audio| {
                 if target.side == Side::Party
                     && let Some(alternate) = audio.voices.alternate_defeat
-                    && self.random.next_u16() & 1 == 0
+                    && random.next_u16() & 1 == 0
                 {
                     Some(alternate)
                 } else {
@@ -556,7 +473,7 @@ impl Feedback {
                 }
             })
         {
-            voices.push(Cue::Voice {
+            self.voices.push(Cue::Voice {
                 action: None,
                 actor,
                 sound,
@@ -565,7 +482,7 @@ impl Feedback {
                 centered: false,
                 timing: if target.side == Side::Enemy {
                     resonance_battle::VoiceTiming::EnemyDefeat {
-                        final_enemy: !frame
+                        final_enemy: !self
                             .actors
                             .iter()
                             .any(|other| other.side == Side::Enemy && other.available()),
@@ -579,34 +496,26 @@ impl Feedback {
             if target.side == Side::Enemy {
                 // Confirmed defeats are contact feedback. Their first
                 // particles appear after the current particle visit.
-                cues.push(Cue::DeferredEffect(attached_effect(
+                self.cues.push(Cue::DeferredEffect(attached_effect(
                     actor,
                     target,
                     death.appearance,
                 )));
-                if let Some(sound) = death.sound {
-                    cues.push(Cue::Sound {
-                        actor,
-                        sound,
-                        position: target.audio_position(),
-                        priority: 1,
-                    });
-                }
+                self.sound(actor, death.sound, 1);
             } else {
-                let variant = usize::from(self.random.next_u16() & 1);
+                let variant = usize::from(random.next_u16() & 1);
                 for reaction in death
                     .allies
                     .iter()
                     .filter(|reaction| reaction.victim == actor)
                 {
-                    let recipient = &frame.actors[reaction.recipient.index()];
+                    let recipient = &self.actors[reaction.recipient.index()];
                     if recipient.available() {
-                        voices.extend(actor_voice(
-                            frame,
+                        self.voice(
                             reaction.recipient,
                             reaction.voices[variant],
                             VoicePriority::Announcement,
-                        ));
+                        );
                     }
                 }
             }
@@ -614,99 +523,78 @@ impl Feedback {
     }
 
     fn item_feedback(
-        &self,
-        frame: &BattleFrame,
+        &mut self,
         user: ActorId,
         target: ActorId,
         effect: resonance_battle::item::Effect,
         discovered: bool,
-        (cues, voices): (&mut Vec<Cue>, &mut Vec<Cue>),
     ) {
-        if let Some(items) = &self.resources.items {
-            use resonance_battle::item::Effect;
-            let owner = &frame.actors[user.index()];
-            if owner.side == Side::Party {
-                let feedback = &items.actors[user.index()];
-                let mut sparkle = attached_effect(user, owner, items.use_effect);
-                sparkle.origin = owner.local_point(std::array::from_fn(|axis| {
-                    owner.body.center_offset[axis] + feedback.use_offset[axis]
-                }));
-                sparkle.follow = None;
-                cues.push(Cue::Effect(sparkle));
-                if let Some(sound) = items.sound {
-                    cues.push(Cue::Sound {
-                        actor: user,
-                        sound,
-                        position: owner.audio_position(),
-                        priority: 1,
-                    });
+        let Some(items) = &self.resources.items else {
+            return;
+        };
+        use resonance_battle::item::Effect;
+        let owner = &self.actors[user.index()];
+        if owner.side == Side::Party {
+            let feedback = &items.actors[user.index()];
+            let mut sparkle = attached_effect(user, owner, items.use_effect);
+            sparkle.origin = owner.local_point(std::array::from_fn(|axis| {
+                owner.body.center_offset[axis] + feedback.use_offset[axis]
+            }));
+            sparkle.follow = None;
+            self.cues.push(Cue::Effect(sparkle));
+            self.sound(user, items.sound, 1);
+            let single = matches!(
+                effect,
+                Effect::Recover { .. } | Effect::FullRecovery | Effect::Revive | Effect::Cure(_)
+            );
+            // Profiles with no separate giving line retain ordinary item use.
+            match feedback.for_ally {
+                Some(giver) if single => {
+                    let sound = if user == target {
+                        feedback.used
+                    } else {
+                        Some(giver)
+                    };
+                    self.voice(user, sound, VoicePriority::Reaction);
                 }
-                let single = matches!(
-                    effect,
-                    Effect::Recover { .. }
-                        | Effect::FullRecovery
-                        | Effect::Revive
-                        | Effect::Cure(_)
-                );
-                // Profiles with no separate giving line retain ordinary item use.
-                let line = match feedback.for_ally {
-                    Some(giver) if single => {
-                        let sound = if user == target {
-                            feedback.used
-                        } else {
-                            Some(giver)
-                        };
-                        sound.map(|sound| (sound, VoicePriority::Reaction))
-                    }
-                    Some(_) if matches!(effect, Effect::PartyRecover { .. }) => None,
-                    _ => feedback
-                        .discovery
-                        .filter(|_| discovered)
-                        .or(feedback.used)
-                        .map(|sound| (sound, VoicePriority::Action)),
-                };
-                if let Some((sound, priority)) = line {
-                    voices.extend(actor_voice(frame, user, Some(sound), priority));
-                }
-                if single && user != target {
-                    voices.extend(self.aid_response(frame, target));
-                }
+                Some(_) if matches!(effect, Effect::PartyRecover { .. }) => {}
+                _ => self.voice(
+                    user,
+                    feedback.discovery.filter(|_| discovered).or(feedback.used),
+                    VoicePriority::Action,
+                ),
             }
-            let color = match effect {
-                Effect::Cure(_) => self.resources.recovery_tint,
-                Effect::Buff(_) => items.buff_tint,
-                Effect::Scan => items.scan_tint,
-                _ => None,
-            };
-            if let Some(color) = color {
-                cues.push(Cue::ActorFlash {
-                    actor: target,
-                    color,
-                });
-            }
-            if matches!(effect, Effect::Revive) {
-                let recipient = &frame.actors[target.index()];
-                let mut request = attached_effect(target, recipient, items.revival_effect);
-                cues.push(if owner.side == Side::Enemy {
-                    request.origin = recipient.position;
-                    request.follow = Some(resonance_battle::EffectFollow::Actor(target));
-                    Cue::InitializedEffect(request)
-                } else {
-                    Cue::Effect(request)
-                });
+            if single && user != target {
+                self.aid(target);
             }
         }
+        let color = match effect {
+            Effect::Cure(_) => self.resources.recovery_tint,
+            Effect::Buff(_) => items.buff_tint,
+            Effect::Scan => items.scan_tint,
+            _ => None,
+        };
+        self.flash(target, color);
+        if matches!(effect, Effect::Revive) {
+            let recipient = &self.actors[target.index()];
+            let mut request = attached_effect(target, recipient, items.revival_effect);
+            self.cues.push(if owner.side == Side::Enemy {
+                request.origin = recipient.position;
+                request.follow = Some(resonance_battle::EffectFollow::Actor(target));
+                Cue::InitializedEffect(request)
+            } else {
+                Cue::Effect(request)
+            });
+        }
     }
+}
 
+impl Feedback {
     /// Sample activation attachments only after the current actor pose has been published.
     pub fn resolve_model_effects(&self, frame: &mut BattleFrame) -> anyhow::Result<()> {
         use anyhow::Context as ContextExt;
         use resonance_content::animation::transform_point;
-        if frame
-            .cues
-            .iter()
-            .any(|cue| matches!(cue, Cue::CombatRetired))
-        {
+        if retired(frame) {
             return Ok(());
         }
         let mut effects = Vec::new();
@@ -742,7 +630,7 @@ impl Feedback {
     }
 
     /// Resolve contact presentation once, before effects and audio consume this frame.
-    fn contacts(&mut self, frame: &mut BattleFrame) {
+    fn contacts(&self, frame: &mut BattleFrame, rescued: &[ActorId]) {
         let mut cues = Vec::new();
         for cue in &frame.cues {
             let Cue::Hit {
@@ -779,7 +667,7 @@ impl Feedback {
                     emit(actor, art.overlimit);
                 } else {
                     match result.guard {
-                        GuardResult::Broken => {
+                        GuardResult::Broken | GuardResult::Blocked { .. } => {
                             emit(
                                 actor,
                                 if repeated {
@@ -788,18 +676,12 @@ impl Feedback {
                                     art.guard
                                 },
                             );
-                            let mut effect = attached_effect(actor, &target.state, art.guard_break);
-                            effect.heading = 0.;
-                            cues.push(Cue::DeferredEffect(effect));
+                            if matches!(result.guard, GuardResult::Broken) {
+                                let mut effect = attached_effect(actor, target, art.guard_break);
+                                effect.heading = 0.;
+                                cues.push(Cue::DeferredEffect(effect));
+                            }
                         }
-                        GuardResult::Blocked { .. } => emit(
-                            actor,
-                            if repeated {
-                                art.repeated_guard
-                            } else {
-                                art.guard
-                            },
-                        ),
                         GuardResult::None => {
                             if element.is_some()
                                 && let Some(appearance) = tint.effect
@@ -817,12 +699,7 @@ impl Feedback {
                         }
                     }
                 }
-                if result.is_unblocked_damage()
-                    && !overlimit
-                    && !frame.cues.iter().any(
-                        |cue| matches!(cue, Cue::Rescued { actor: rescued, .. } if *rescued == actor),
-                    )
-                {
+                if result.is_unblocked_damage() && !overlimit && !rescued.contains(&actor) {
                     cues.push(Cue::ActorPulse {
                         actor,
                         color: tint.color,
@@ -856,22 +733,21 @@ impl Feedback {
         }
         frame.cues.extend(cues);
     }
+}
 
-    fn contact_voices(&mut self, cue: &Cue, frame: &BattleFrame, voices: &mut Vec<Cue>) {
+impl Responses<'_> {
+    fn contact_voices(&mut self, cue: &Cue, random: &mut Random) {
         use resonance_battle::{DefenderVoice, ElementalVoice};
 
         let Some(audio) = self.resources.contact_audio.as_ref() else {
             return;
         };
-        let mut emit = |actor: ActorId, line: Option<resonance_battle::Sound>, priority| {
-            voices.extend(actor_voice(frame, actor, line, priority));
-        };
         if let Cue::EnemyDefeatedReaction { actor } = *cue {
             let profile = &audio.actors[actor.index()].voices;
             let line = if let Some([first, second]) = profile.alternate_enemy_defeated
-                && self.random.next_u16() & 1 != 0
+                && random.next_u16() & 1 != 0
             {
-                Some(if self.random.next_u16() & 1 != 0 {
+                Some(if random.next_u16() & 1 != 0 {
                     first
                 } else {
                     second
@@ -879,7 +755,7 @@ impl Feedback {
             } else {
                 profile.enemy_defeated
             };
-            emit(actor, line, VoicePriority::AfterSpeech);
+            self.voice(actor, line, VoicePriority::AfterSpeech);
             return;
         }
         let Cue::Hit {
@@ -899,17 +775,19 @@ impl Feedback {
                 ElementalVoice::AttackNullified => profile.attack_nullified,
                 ElementalVoice::WeaknessExploited => profile.weakness_exploited,
             };
-            emit(owner, line, VoicePriority::AfterSpeech);
+            self.voice(owner, line, VoicePriority::AfterSpeech);
         }
         let Some(role) = defender_voice else {
             return;
         };
         let profile = &audio.actors[actor.index()].voices;
         let line = match role {
-            DefenderVoice::Guard => return emit(actor, profile.guard, VoicePriority::Reaction),
+            DefenderVoice::Guard => {
+                return self.voice(actor, profile.guard, VoicePriority::Reaction);
+            }
             DefenderVoice::RepeatGuard => {
                 if profile.guard.is_some() {
-                    voices.push(Cue::StopVoice {
+                    self.voices.push(Cue::StopVoice {
                         actor,
                         max_priority: VoicePriority::Action,
                     });
@@ -920,11 +798,11 @@ impl Feedback {
             DefenderVoice::Critical => profile.critical,
             DefenderVoice::FifthHit => profile.fifth_hit,
             DefenderVoice::HalfHp => {
-                return emit(actor, profile.half_hp, VoicePriority::Announcement);
+                return self.voice(actor, profile.half_hp, VoicePriority::Announcement);
             }
             DefenderVoice::InterruptedCast => {
                 if let Some(alternate) = profile.alternate_interrupted_cast
-                    && self.random.next_u16() & 1 != 0
+                    && random.next_u16() & 1 != 0
                 {
                     Some(alternate)
                 } else {
@@ -932,13 +810,14 @@ impl Feedback {
                 }
             }
             DefenderVoice::Hurt if stunned && profile.stunned.is_some() => profile.stunned,
-            DefenderVoice::Hurt => profile.hurt[usize::from(self.random.next_u16() & 1)]
+            DefenderVoice::Hurt => profile.hurt[usize::from(random.next_u16() & 1)]
                 .or(profile.hurt[0])
                 .or(profile.hurt[1]),
         };
-        emit(actor, line, VoicePriority::Action);
+        self.voice(actor, line, VoicePriority::Action);
     }
-
+}
+impl Feedback {
     /// Called once with the completed simulation snapshot, never while drawing.
     pub fn advance(&mut self, frame: &mut BattleFrame, paused: bool, actor_ticks: &[u16]) {
         self.appearance.advance(
@@ -1578,7 +1457,7 @@ mod tests {
                 *contact_sound = explicit;
             }
             frame.cues = vec![hit];
-            feedback.contacts(&mut frame);
+            feedback.contacts(&mut frame, &[]);
             assert!(
                 matches!(&frame.cues[..], [Cue::Hit { .. }, Cue::Sound { sound, .. }] if *sound == Sound::Cue(expected))
             );

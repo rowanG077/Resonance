@@ -1,19 +1,38 @@
 //! One admission gate over shared CPU inputs and concurrent GPU preparations.
 use super::*;
-use crate::field_audio::PreparedSound;
+use super::{
+    field::{self, Warm as Field},
+    graphics,
+};
+use crate::{
+    battle_view::startup::Warm as Battle,
+    diagnostics::{fatal, policy},
+    field_audio::{Cache as AudioCache, PreparedSound},
+    field_ui::resident::Warm as Ui,
+    overworld::warm::{self as overworld, Warm as Terrain},
+};
+use resonance_content::{
+    diagnostics::Diagnostics,
+    font::UiTexture,
+    library::Snapshot,
+    session::{GameText, SessionData},
+    skit::SkitCatalog,
+};
+type CommonInputs = (Arc<Common>, AudioCache);
+
 use resonance_content::{library::Library, preparation};
 use resonance_game::menu::script::Catalog;
 
 pub(crate) struct Common {
     pub files: Arc<Files>,
     menu_scripts: Arc<Catalog>,
-    pub data: Arc<resonance_content::session::SessionData>,
-    pub text: Arc<resonance_content::session::GameText>,
-    pub skits: Arc<resonance_content::skit::SkitCatalog>,
+    pub data: Arc<SessionData>,
+    pub text: Arc<GameText>,
+    pub skits: Arc<SkitCatalog>,
     pub battle: Option<Arc<resonance_game::battle::encounter::Common>>,
     pub battle_ui: resonance_content::battle_ui::Art,
     pub field: Option<resonance_content::field::document::Common>,
-    pub cutins: Vec<resonance_content::font::UiTexture>,
+    pub cutins: Vec<UiTexture>,
     pub world: Option<crate::overworld::Package>,
     _sounds: Vec<PreparedSound>,
     _music: Vec<Arc<crate::audio::Recording>>,
@@ -46,9 +65,9 @@ impl Common {
     }
     pub(crate) fn capture(
         library: Library,
-        diagnostics: resonance_content::diagnostics::Diagnostics,
+        diagnostics: Diagnostics,
         stop: Arc<AtomicBool>,
-    ) -> Result<(Arc<Self>, crate::field_audio::Cache)> {
+    ) -> Result<(Arc<Self>, AudioCache)> {
         let mut snapshot = library.snapshot();
         let cancelled = || stop.load(Ordering::Relaxed);
         let has_world = diagnostics
@@ -58,59 +77,46 @@ impl Common {
             .unwrap_or(false);
         let capture = snapshot.concurrent();
         std::thread::scope(|scope| -> Result<_> {
-            let mut snapshot = capture.view();
-            let world_diagnostics = diagnostics.clone();
-            let world = scope.spawn(move || -> Result<_> {
-                profile_span!("startup world capture");
-                if !has_world {
-                    return Ok(None);
-                }
-                world_diagnostics.preload("startup world", &cancelled, || {
-                    crate::overworld::Inputs::capture(
-                        &mut snapshot,
-                        &mut crate::field_audio::Cache::default(),
-                        &cancelled,
-                        &world_diagnostics,
-                    )
-                })
+            // Each worker owns a view of the same capture. Join all of the
+            // model workers before propagating their errors in priority order.
+            macro_rules! preload {
+                ($name:literal, $enabled:expr, |$view:ident,$policy:ident| $job:expr) => {{
+                    let mut view = capture.view();
+                    let diagnostics = diagnostics.clone();
+                    scope.spawn(move || {
+                        profile_span!(concat!("startup ", $name, " capture"));
+                        if !$enabled {
+                            return Ok(None);
+                        }
+                        let ($view, $policy) = (&mut view, &diagnostics);
+                        diagnostics.preload(concat!("startup ", $name), &cancelled, || $job)
+                    })
+                }};
+            }
+            let world = preload!("world", has_world, |view, policy| {
+                crate::overworld::Inputs::capture(
+                    view,
+                    &mut AudioCache::default(),
+                    &cancelled,
+                    policy,
+                )
             });
             let mut snapshot = capture.view();
             preparation::records(&mut snapshot, &cancelled)?;
             preparation::catalogue_models(&mut snapshot, &diagnostics, &cancelled)?;
             preparation::ui(&mut snapshot, &diagnostics, &cancelled)?;
-            let mut battle_view = capture.view();
-            let mut field_view = capture.view();
-            let battle_diagnostics = diagnostics.clone();
-            let battle = scope.spawn(move || -> Result<_> {
-                profile_span!("startup battle capture");
-                battle_diagnostics.preload("startup battle", &cancelled, || {
-                    resonance_game::battle::encounter::Common::capture(
-                        &mut battle_view,
-                        &battle_diagnostics,
-                        &cancelled,
-                    )
+            let battle = preload!("battle", true, |view, policy| {
+                resonance_game::battle::encounter::Common::capture(view, policy, &cancelled)
                     .map(Arc::new)
-                })
             });
-            let field_diagnostics = diagnostics.clone();
-            let field = scope.spawn(move || {
-                profile_span!("startup field capture");
-                field_diagnostics.preload("startup field", &cancelled, || {
-                    resonance_content::field::document::Common::capture(
-                        &mut field_view,
-                        &field_diagnostics,
-                        &cancelled,
-                    )
-                })
+            let field = preload!("field", true, |view, policy| {
+                resonance_content::field::document::Common::capture(view, policy, &cancelled)
             });
             let ui = Self::capture_ui(capture.view(), &diagnostics, &cancelled);
-            let battle = battle
-                .join()
-                .map_err(|_| anyhow::anyhow!("startup battle preparation panicked"));
-            let field = field
-                .join()
-                .map_err(|_| anyhow::anyhow!("startup field preparation panicked"));
-            let (battle, field, (skits, cutins)) = (battle??, field??, ui?);
+            let battle = joined(battle, "startup battle");
+            let field = joined(field, "startup field");
+            let (battle, field) = (battle?, field?);
+            let (skits, cutins) = ui?;
             // Shared HUD artwork is required independently of speculative
             // battle rules/models. A failed preload stays a cold encounter.
             let battle_ui = match &battle {
@@ -122,7 +128,7 @@ impl Common {
                 )?,
             };
             profile_span!(startup_profile = "startup audio warm");
-            let mut audio = crate::field_audio::Cache::default();
+            let mut audio = AudioCache::default();
             let (sounds, music) = if let Some(battle) = &battle {
                 let selected = battle.audio_selection()?;
                 let sounds = audio.warm_sounds(
@@ -137,9 +143,7 @@ impl Common {
             };
             profile_span!(end startup_profile);
             profile_span!(startup_profile = "startup session and skit programs");
-            let world = world
-                .join()
-                .map_err(|_| anyhow::anyhow!("startup world preparation panicked"))??;
+            let world = joined(world, "startup world")?;
             // World capture normally selects the script tree. A library with
             // only fields, or a skipped speculative world, still needs menus.
             if world.is_none()
@@ -170,18 +174,16 @@ impl Common {
             };
             // Share the assembled session resources with fields too.
             let (data, text) = match &world {
-                Some(world) => (
-                    world
-                        .world
-                        .resources
+                Some(world) => {
+                    let resources = &world.world.resources;
+                    let data = resources
                         .session_data
-                        .as_ref()
-                        .context("startup world data missing")?
-                        .clone(),
-                    world.world.resources.text.clone(),
-                ),
+                        .clone()
+                        .context("startup world data missing")?;
+                    (data, resources.text.clone())
+                }
                 None => {
-                    let data = Arc::new(resonance_content::session::SessionData::load(&files)?);
+                    let data = Arc::new(SessionData::load(&files)?);
                     let text = Arc::new(data.game_text(files.diagnostics())?);
                     (data, text)
                 }
@@ -205,13 +207,10 @@ impl Common {
         })
     }
     fn capture_ui(
-        mut snapshot: resonance_content::library::Snapshot,
-        diagnostics: &resonance_content::diagnostics::Diagnostics,
+        mut snapshot: Snapshot,
+        diagnostics: &Diagnostics,
         cancelled: &(impl Fn() -> bool + Sync),
-    ) -> Result<(
-        Arc<resonance_content::skit::SkitCatalog>,
-        Vec<resonance_content::font::UiTexture>,
-    )> {
+    ) -> Result<(Arc<SkitCatalog>, Vec<UiTexture>)> {
         profile_span!("startup skit and cutin capture");
         let skits = Arc::new(resonance_content::skit::document::capture_metadata(
             &mut snapshot,
@@ -225,10 +224,10 @@ impl Common {
 // Warmup failures follow the same policy as optional encounter artwork. Keep
 // cancellation outside recovery so it cannot publish a partially warmed set.
 fn capture_cutins(
-    snapshot: &mut resonance_content::library::Snapshot,
-    diagnostics: &resonance_content::diagnostics::Diagnostics,
+    snapshot: &mut Snapshot,
+    diagnostics: &Diagnostics,
     cancelled: &impl Fn() -> bool,
-) -> Result<Vec<resonance_content::font::UiTexture>> {
+) -> Result<Vec<UiTexture>> {
     use resonance_content::battle_scene::document::Definition;
     let Some(scenes) = diagnostics.preload("common battle cut-ins", cancelled, || {
         snapshot.catalogue::<Definition>().cloned()
@@ -267,17 +266,17 @@ fn capture_cutins(
 #[derive(Resource)]
 enum Startup {
     Opening(Task<Opening>),
-    Cpu(Task<(Arc<Common>, crate::field_audio::Cache)>),
+    Cpu(Task<CommonInputs>),
     Gpu(Box<GpuStartup>),
     Ready,
     Failed,
 }
 
 struct GpuStartup {
-    ui: Option<crate::field_ui::resident::Warm>,
-    field: Option<super::field::Warm>,
-    battle: Option<crate::battle_view::startup::Warm>,
-    worlds: Option<crate::overworld::warm::Warm>,
+    ui: Option<Ui>,
+    field: Option<Field>,
+    battle: Option<Battle>,
+    worlds: Option<Terrain>,
 }
 
 impl Startup {
@@ -302,7 +301,7 @@ struct Opening {
     library: Library,
     title: crate::title_field::Prepared,
     movie: crate::movie::Playback,
-    common: Task<(Arc<Common>, crate::field_audio::Cache)>,
+    common: Task<CommonInputs>,
 }
 
 pub(crate) fn begin(
@@ -311,7 +310,7 @@ pub(crate) fn begin(
     options: &crate::RunOptions,
     interactive: bool,
 ) -> Result<()> {
-    let diagnostics = crate::diagnostics::policy(app.world());
+    let diagnostics = policy(app.world());
     let settings = &app
         .world()
         .resource::<crate::config::Preferences>()
@@ -366,42 +365,34 @@ impl Opening {
         let mut preferences = world.resource_mut::<crate::config::Preferences>();
         crate::language::restore_choices(&mut preferences.settings, &self.library);
         preferences.use_library_defaults(&self.library)?;
-        let crate::title_field::Prepared {
-            scene,
-            events,
-            art,
-            audio,
-            boot,
-            files,
-            menu_scripts,
-        } = self.title;
-        let music = Some(audio).filter(|audio| !audio.is_empty());
-        let boot = crate::boot::Playback::from_assets(boot)?;
+        let title = self.title;
+        let music = Some(title.audio).filter(|audio| !audio.is_empty());
+        let boot = crate::boot::Playback::from_assets(title.boot)?;
         world.insert_resource(crate::saves::title::Selector::open(
-            menu_scripts.clone(),
+            title.menu_scripts.clone(),
             world.resource::<crate::Menu>().0,
             default(),
         )?);
         world.insert_resource(crate::session_screen::Title {
-            events: Some(events.fresh()?),
+            events: Some(title.events.fresh()?),
             audio: music.clone(),
-            files: Some(files.clone()),
-            menu_scripts,
+            files: Some(title.files.clone()),
+            menu_scripts: title.menu_scripts,
         });
         let mut resident = world.resource_mut::<Resident>();
         resident.library = Some(self.library);
-        *resident.files.write().unwrap() = Some(files);
-        world.insert_resource(crate::Events(events));
+        *resident.files.write().unwrap() = Some(title.files);
+        world.insert_resource(crate::Events(title.events));
         world.insert_resource(crate::TitleActive);
         let loading_save = world.contains_resource::<crate::new_game::Request>();
         world.insert_resource(crate::PendingAudio(if loading_save { None } else { music }));
         world.insert_resource(self.movie);
         world.insert_resource(boot);
         world.insert_resource(crate::Art {
-            manifest: art,
+            manifest: title.art,
             images: Vec::new(),
         });
-        world.insert_resource(scene);
+        world.insert_resource(title.scene);
         Ok(Startup::Cpu(self.common))
     }
 }
@@ -410,16 +401,12 @@ pub(crate) fn receive(world: &mut World) {
     let Startup::Opening(task) = world.resource::<Startup>() else {
         return;
     };
-    let opening = match task.poll() {
-        Ok(None) => return,
-        Ok(Some(result)) => result,
-        Err(error) => Err(error),
-    };
+    let Some(opening) = task.result() else { return };
     match opening.and_then(|data| data.publish(world)) {
         Ok(startup) => world.insert_resource(startup),
         Err(error) => {
             world.insert_resource(Startup::Failed);
-            crate::diagnostics::fatal(world, "opening game assets", error);
+            fatal(world, "opening game assets", error);
         }
     }
 }
@@ -444,144 +431,111 @@ pub(crate) fn pipelines_building(world: &World) -> bool {
     matches!(world.get_resource::<Startup>(), Some(Startup::Gpu(gpu)) if gpu.battle.as_ref().is_some_and(|battle| battle.pipelines_building()))
 }
 
-fn poll_optional<T>(
-    world: &mut World,
-    stage: &mut Option<T>,
-    scope: &str,
-    poll: impl FnOnce(&mut T, &mut World) -> Result<bool>,
-    abort: impl FnOnce(&mut World, &mut T),
-) -> Result<()> {
-    let Some(warm) = stage.as_mut() else {
-        return Ok(());
-    };
-    match poll(warm, world) {
-        Ok(false) => return Ok(()),
-        Ok(true) => {}
-        Err(error) => {
-            abort(world, warm);
-            crate::diagnostics::policy(world).report(scope, error)?;
-        }
+const BATTLE: &str = "startup battle graphics";
+const FIELD: &str = "startup field graphics";
+const WORLD: &str = "startup world";
+
+impl GpuStartup {
+    fn begin(world: &mut World, (common, audio): CommonInputs) -> Result<Self> {
+        let resident = world.resource::<Resident>();
+        resident.cache.lock().unwrap().audio.adopt_prepared(audio);
+        resident.common.install(common.clone());
+        graphics::begin(world, &common)?;
+        let ui = Some(Ui::new(world, &common)?);
+        let policy = policy(world);
+        let battle = policy.attempt(BATTLE, Battle::new(world))?.flatten();
+        let field = Field::new(world, &common).inspect_err(|_| field::abort(world));
+        let field = policy.attempt(FIELD, field)?.flatten();
+        let worlds = policy.attempt(WORLD, Terrain::new(world))?.flatten();
+        Ok(Self {
+            ui,
+            field,
+            battle,
+            worlds,
+        })
     }
-    *stage = None;
-    Ok(())
+
+    fn poll(&mut self, world: &mut World) -> Result<bool> {
+        // Poll every stage, even when a sibling is pending. A rejected
+        // optional upload must clean up before the diagnostic policy runs.
+        fn optional<T>(
+            stage: &mut Option<T>,
+            scope: &str,
+            world: &mut World,
+            poll: impl FnOnce(&mut T, &mut World) -> Result<bool>,
+            abort: impl FnOnce(&mut T, &mut World),
+        ) -> Result<bool> {
+            let Some(warm) = stage.as_mut() else {
+                return Ok(true);
+            };
+            match poll(warm, world) {
+                Ok(false) => return Ok(false),
+                Ok(true) => {}
+                Err(error) => {
+                    abort(warm, world);
+                    policy(world).report(scope, error)?;
+                }
+            }
+            *stage = None;
+            Ok(true)
+        }
+        let mut ready = graphics::update(world)?;
+        ready &= optional(&mut self.field, FIELD, world, Field::update, |_, w| {
+            field::abort(w)
+        })?;
+        if let Some(ui) = &mut self.ui
+            && ui.update(world)?
+        {
+            self.ui = None;
+        }
+        ready &= optional(
+            &mut self.battle,
+            BATTLE,
+            world,
+            |battle, world| {
+                let done = graphics::prepare_battle(world, battle)?;
+                if done {
+                    battle.retire(world);
+                }
+                Ok(done)
+            },
+            Battle::abort,
+        )?;
+        ready &= optional(&mut self.worlds, WORLD, world, Terrain::update, |_, w| {
+            overworld::abort(w)
+        })?;
+        Ok(ready && self.ui.is_none())
+    }
 }
 
-fn update(world: &mut World) {
-    let state = world.remove_resource::<Startup>().unwrap();
-    let result = (|| -> Result<Startup> {
-        match state {
-            Startup::Cpu(task) => match task.poll()? {
-                None => Ok(Startup::Cpu(task)),
-                Some(result) => {
-                    let (common, audio) = result?;
-                    world
-                        .resource::<Resident>()
-                        .cache
-                        .lock()
-                        .unwrap()
-                        .audio
-                        .adopt_prepared(audio);
-                    world.resource::<Resident>().common.install(common.clone());
-                    super::graphics::begin(world, &common)?;
-                    let ui = Some(crate::field_ui::resident::Warm::new(world, &common)?);
-                    let battle = crate::diagnostics::policy(world)
-                        .attempt(
-                            "startup battle graphics",
-                            crate::battle_view::startup::Warm::new(world),
-                        )?
-                        .flatten();
-                    let field = match super::field::Warm::new(world, &common) {
-                        Ok(warm) => warm,
-                        Err(error) => {
-                            super::field::abort(world);
-                            crate::diagnostics::policy(world)
-                                .report("startup field graphics", error)?;
-                            None
-                        }
-                    };
-                    let worlds = match crate::overworld::warm::Warm::new(world) {
-                        Ok(warm) => warm,
-                        Err(error) => {
-                            crate::diagnostics::policy(world).report("startup world", error)?;
-                            None
-                        }
-                    };
-                    Ok(Startup::Gpu(Box::new(GpuStartup {
-                        ui,
-                        field,
-                        battle,
-                        worlds,
-                    })))
-                }
+impl Startup {
+    fn advance(self, world: &mut World) -> Result<Self> {
+        match self {
+            Self::Cpu(task) => match task.result() {
+                None => Ok(Self::Cpu(task)),
+                Some(result) => Ok(Self::Gpu(Box::new(GpuStartup::begin(world, result?)?))),
             },
-            Startup::Gpu(mut gpu) => {
-                let GpuStartup {
-                    ui,
-                    field,
-                    battle,
-                    worlds,
-                } = gpu.as_mut();
-                let graphics_ready = super::graphics::update(world)?;
-                poll_optional(
-                    world,
-                    field,
-                    "startup field graphics",
-                    super::field::Warm::update,
-                    |world, _| super::field::abort(world),
-                )?;
-                if ui
-                    .as_mut()
-                    .map(|ui| ui.update(world))
-                    .transpose()?
-                    .unwrap_or(true)
-                {
-                    *ui = None;
+            Self::Gpu(mut gpu) => {
+                if !gpu.poll(world)? {
+                    return Ok(Self::Gpu(gpu));
                 }
-                poll_optional(
-                    world,
-                    battle,
-                    "startup battle graphics",
-                    |battle, world| {
-                        let ready = super::graphics::prepare_battle(world, battle)?;
-                        if ready {
-                            battle.retire(world);
-                        }
-                        Ok(ready)
-                    },
-                    |world, battle| battle.abort(world),
-                )?;
-                poll_optional(
-                    world,
-                    worlds,
-                    "startup world",
-                    crate::overworld::warm::Warm::update,
-                    |world, _| crate::overworld::warm::abort(world),
-                )?;
-                if ui.is_none()
-                    && field.is_none()
-                    && graphics_ready
-                    && battle.is_none()
-                    && worlds.is_none()
-                {
-                    info!(
-                        "Common UI, field effects, world and GPU residency ready; gameplay admission released"
-                    );
-                    Ok(Startup::Ready)
-                } else {
-                    Ok(Startup::Gpu(gpu))
-                }
+                info!(
+                    "Common UI, field effects, world and GPU residency ready; gameplay admission released"
+                );
+                Ok(Self::Ready)
             }
             state => Ok(state),
         }
-    })();
-    let state = match result {
-        Ok(state) => state,
-        Err(error) => {
-            crate::diagnostics::fatal(world, "startup residency", error);
-            Startup::Failed
-        }
-    };
-    world.insert_resource(state);
+    }
+}
+
+fn update(world: &mut World) {
+    let current = world.remove_resource::<Startup>().unwrap();
+    let next = current.advance(world).unwrap_or_else(|error| {
+        fatal(world, "startup residency", error);
+        Startup::Failed
+    });
+    world.insert_resource(next);
 }
 
 #[cfg(test)]

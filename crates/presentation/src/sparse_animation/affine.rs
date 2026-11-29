@@ -387,6 +387,13 @@ pub(crate) fn unscaled_rotation(mut matrix: bevy::math::Mat3A) -> Quat {
     orthogonal_basis(matrix).unwrap_or_else(|| collapsed_rotation(matrix, Quat::IDENTITY))
 }
 
+pub(crate) fn interpolate(from: Transform, to: Transform, weight: f32) -> Transform {
+    Transform {
+        translation: from.translation.lerp(to.translation, weight),
+        rotation: from.rotation.slerp(to.rotation, weight),
+        scale: from.scale.lerp(to.scale, weight),
+    }
+}
 impl Pose {
     pub fn with_scale(self, scale: Vec3) -> Self {
         match self {
@@ -413,11 +420,7 @@ impl Pose {
 
     pub fn mix(self, to: Self, weight: f32) -> Self {
         match (self, to) {
-            (Self::Trs(from), Self::Trs(to)) => Self::Trs(Transform {
-                translation: from.translation.lerp(to.translation, weight),
-                rotation: from.rotation.slerp(to.rotation, weight),
-                scale: from.scale.lerp(to.scale, weight),
-            }),
+            (Self::Trs(from), Self::Trs(to)) => Self::Trs(interpolate(from, to, weight)),
             // Matrix keys carry no matching TRS channels for cross-fades.
             _ => to,
         }

@@ -163,38 +163,23 @@ fn draw(world: &mut World) {
     {
         return;
     }
-    let roots: Vec<_> = world
-        .query_filtered::<Entity, With<Instance>>()
-        .iter(world)
-        .collect();
-    let mut nodes = roots;
-    let mut index = 0;
-    while index < nodes.len() {
-        if let Some(children) = world.get::<Children>(nodes[index]) {
-            nodes.extend(children.iter());
-        }
-        index += 1;
-    }
     let samples = world
         .query_filtered::<&Msaa, With<crate::FieldCamera>>()
         .single(world)
         .unwrap()
         .samples();
-    for entity in nodes {
-        if let Some((mesh, material)) = world
-            .get::<Mesh3d>(entity)
-            .zip(world.get::<MeshMaterial3d<WorldSurface>>(entity))
-        {
-            report.prepare(
-                crate::gpu_prepare::View::Field,
-                mesh.0.id(),
-                world
-                    .resource::<Assets<WorldSurface>>()
-                    .get(&material.0)
-                    .expect("prepared world material"),
-                false,
-                Some(samples),
-            );
+    // Bound draws already contain every mesh mapped from the model layout.
+    let mut roots = world.query::<&Instance>();
+    let materials = world.resource::<Assets<WorldSurface>>();
+    for instance in roots.iter(world) {
+        for &(entity, _) in &instance.draws {
+            if let Some((mesh, material)) = world
+                .get::<Mesh3d>(entity)
+                .zip(world.get::<MeshMaterial3d<WorldSurface>>(entity))
+            {
+                let surface = materials.get(&material.0).expect("prepared world material");
+                report.field(mesh.0.id(), surface, samples);
+            }
         }
     }
     report.armed = true;

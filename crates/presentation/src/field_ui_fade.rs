@@ -8,7 +8,7 @@ mod gpu_tests;
 // Ordinary overlays occupy 2..3, action hints 3..3.03, dialogue starts at 10.
 pub(super) const DEPTH: f32 = 4.;
 
-fn fade(world: &resonance_events::GameWorld) -> [f32; 2] {
+fn fade(world: &GameWorld) -> [f32; 2] {
     world.fade.as_ref().map_or([0., 1.], |fade| {
         [
             if fade.white { 1. } else { 0. },
@@ -17,17 +17,12 @@ fn fade(world: &resonance_events::GameWorld) -> [f32; 2] {
     })
 }
 
-fn batch(
-    world: &resonance_events::GameWorld,
-    resolution: crate::Resolution,
-    next: Option<(&resonance_events::GameWorld, f32)>,
-) -> Batch {
+fn batch(world: &GameWorld, resolution: Resolution, next: Option<(&GameWorld, f32)>) -> Batch {
     let [mut shade, mut alpha] = fade(world);
-    let mut draw = Batch::default();
     if let Some((next, fraction)) = next {
         let [target, opacity] = fade(next);
         if alpha == 0. && opacity == 0. {
-            return draw;
+            return Batch::default();
         }
         // A transparent endpoint inherits the opposite color, retaining the
         // quad through fade completion without tinting the scene.
@@ -38,21 +33,20 @@ fn batch(
         }
         alpha += (opacity - alpha) * fraction;
     } else if alpha == 0. {
-        return draw;
+        return Batch::default();
     }
-    draw.quad(
+    Batch::single(
         resolution.ui_rect(),
         [0., 0., 1., 1.],
         [shade, shade, shade, alpha],
-    );
-    draw
+    )
 }
 
 impl Artwork {
     pub(super) fn render_fade(
         &mut self,
-        world: &resonance_events::GameWorld,
-        prediction: Option<&crate::field_view::Prediction>,
+        world: &GameWorld,
+        prediction: Option<&Prediction>,
         commands: &mut Commands,
     ) -> Result<()> {
         let next = prediction.and_then(|p| Some((&p.field()?.events.world, p.alpha)));

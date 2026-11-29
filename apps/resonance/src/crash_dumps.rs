@@ -58,7 +58,7 @@ mod native {
     };
 
     pub struct Guard {
-        _handler: crash_handler::CrashHandler,
+        handler: Option<crash_handler::CrashHandler>,
         child: Child,
         _socket: tempfile::TempDir,
     }
@@ -117,18 +117,13 @@ mod native {
             use std::os::windows::process::CommandExt;
             command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
         }
-        let child = command.spawn().context("starting crash monitor")?;
-        // On every setup error, reap the helper before removing its socket.
-        struct Starting(Option<Child>);
-        impl Drop for Starting {
-            fn drop(&mut self) {
-                if let Some(child) = &mut self.0 {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                }
-            }
-        }
-        let mut starting = Starting(Some(child));
+        // Own the child from spawn onward, so startup failures and normal
+        // shutdown both reap the monitor before removing its socket.
+        let mut guard = Guard {
+            child: command.spawn().context("starting crash monitor")?,
+            handler: None,
+            _socket: socket_directory,
+        };
         let deadline = Instant::now() + Duration::from_secs(5);
         let client = loop {
             #[cfg(not(windows))]
@@ -140,7 +135,7 @@ mod native {
             match connection {
                 Ok(client) => break client,
                 Err(error) => {
-                    if starting.0.as_mut().unwrap().try_wait()?.is_some() {
+                    if guard.child.try_wait()?.is_some() {
                         bail!("crash monitor exited during startup: {error}");
                     }
                     if Instant::now() >= deadline {
@@ -184,8 +179,8 @@ mod native {
         };
         let handler = crash_handler::CrashHandler::attach(event)?;
         #[cfg(target_os = "linux")]
-        handler.set_ptracer(Some(starting.0.as_ref().unwrap().id()));
-        resonance_presentation::write_crash_context_to(socket_directory.path().join("context"))
+        handler.set_ptracer(Some(guard.child.id()));
+        resonance_presentation::write_crash_context_to(guard._socket.path().join("context"))
             .context("publishing game context for crash monitor")?;
         // Rust panics have their own text reports and may be caught. Keep the
         // monitor available for the native fault that actually ends the session.
@@ -193,11 +188,8 @@ mod native {
             "Native crash monitor ready; dumps: {}.dmp",
             prefix.display()
         );
-        Ok(Guard {
-            _handler: handler,
-            child: starting.0.take().unwrap(),
-            _socket: socket_directory,
-        })
+        guard.handler = Some(handler);
+        Ok(guard)
     }
 
     // Fixed-size, allocation-free metadata sent before the full crash context.
@@ -255,6 +247,7 @@ mod native {
         [0; 3]
     }
 
+    /// Decode the fixed-width metadata once in the monitor.
     #[derive(Default, Clone, Copy)]
     struct Fault {
         process: u32,
@@ -266,6 +259,7 @@ mod native {
         sp: u64,
         frame: u64,
     }
+
     impl std::fmt::Display for Fault {
         fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
             write!(
@@ -329,6 +323,10 @@ mod native {
         shutdown: Arc<AtomicBool>,
     }
     impl Monitor {
+        fn fault(&self) -> std::sync::MutexGuard<'_, Fault> {
+            self.fault.lock().unwrap_or_else(|error| error.into_inner())
+        }
+
         fn finalize_dump(&self, dump: &mut minidumper::MinidumpBinary) -> Result<()> {
             #[cfg(test)]
             if std::env::var("RESONANCE_TEST_CRASH_MODE").as_deref() == Ok("finalize-fails-native")
@@ -340,13 +338,7 @@ mod native {
                 self.status("Restored missing executable PDB identity from PE debug data");
             }
             #[cfg(target_os = "linux")]
-            super::linux::normalize(
-                dump,
-                self.fault
-                    .lock()
-                    .unwrap_or_else(|error| error.into_inner())
-                    .address,
-            )?;
+            super::linux::normalize(dump, self.fault().address)?;
             dump.file.sync_all().context("flushing native dump")
         }
 
@@ -378,14 +370,19 @@ mod native {
         }
 
         fn status(&self, message: &str) {
-            let path = self.prefix.with_extension("native.txt");
-            if let Ok(mut file) = std::fs::OpenOptions::new().append(true).open(&path) {
-                let _ = writeln!(file, "{message}");
-                let _ = file.sync_all();
-            }
-            eprintln!("{message}");
+            status(&self.prefix, message);
         }
     }
+
+    fn status(prefix: &Path, message: &str) {
+        let path = prefix.with_extension("native.txt");
+        if let Ok(mut file) = fs::OpenOptions::new().append(true).open(path) {
+            let _ = writeln!(file, "{message}");
+            let _ = file.sync_all();
+        }
+        eprintln!("{message}");
+    }
+
     impl ServerHandler for Monitor {
         fn create_minidump_file(&self) -> std::io::Result<(File, PathBuf)> {
             self.writing.store(true, Ordering::Release);
@@ -401,7 +398,7 @@ mod native {
                     &self.header,
                     &format!(
                         "Native crash dump requested\nFault: {}\nDump: {}\nDump status: incomplete until a successful completion record is appended.",
-                        self.fault.lock().unwrap_or_else(|error| error.into_inner()),
+                        *self.fault(),
                         path.display()
                     ),
                     &fs::read_to_string(&self.context)
@@ -421,7 +418,7 @@ mod native {
                 // Attempt the independent CPU/module report before reading the stack.
                 #[cfg(target_os = "linux")]
                 {
-                    let fault = *self.fault.lock().unwrap_or_else(|error| error.into_inner());
+                    let fault = *self.fault();
                     match super::linux::write_fault_location(&self.prefix, fault.process, fault.pc)
                     {
                         Ok(location) => self.status(&location),
@@ -454,19 +451,17 @@ mod native {
             if kind != 0 || bytes.len() != 64 {
                 return;
             }
-            let mut values = [0u64; 8];
-            for (value, chunk) in values.iter_mut().zip(bytes.as_chunks::<8>().0.iter()) {
-                *value = u64::from_le_bytes(*chunk);
-            }
-            *self.fault.lock().unwrap_or_else(|error| error.into_inner()) = Fault {
-                process: values[0] as u32,
-                thread: values[1],
-                signal: values[2],
-                code: values[3],
-                address: values[4],
-                pc: values[5],
-                sp: values[6],
-                frame: values[7],
+            let words = bytes.as_chunks::<8>().0;
+            let value = |i: usize| u64::from_le_bytes(words[i]);
+            *self.fault() = Fault {
+                process: value(0) as u32,
+                thread: value(1),
+                signal: value(2),
+                code: value(3),
+                address: value(4),
+                pc: value(5),
+                sp: value(6),
+                frame: value(7),
             };
             self.writing.store(true, Ordering::Release);
         }
@@ -583,14 +578,7 @@ mod native {
         let result = server.run(handler);
         if let Err(error) = result {
             // File creation failures can exit before on_minidump_created.
-            if let Ok(mut report) = std::fs::OpenOptions::new()
-                .append(true)
-                .open(prefix.with_extension("native.txt"))
-            {
-                let _ = writeln!(report, "Crash monitor failed: {error:#}");
-                let _ = report.sync_all();
-            }
-            eprintln!("Crash monitor failed: {error:#}");
+            status(prefix, &format!("Crash monitor failed: {error:#}"));
             return Err(error.into());
         }
         Ok(())
@@ -661,55 +649,35 @@ mod native {
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 pub use native::install;
 
-pub fn self_test_command() -> Option<anyhow::Result<()>> {
-    let mut args = std::env::args_os().skip(1);
-    if args.next().as_deref() != Some(std::ffi::OsStr::new("--crash-self-test")) {
-        return None;
+/// Internal process entry points must run before clap, logging or monitor setup.
+/// Paths remain native strings, including non-UTF-8 report directories.
+pub fn command() -> anyhow::Result<bool> {
+    use anyhow::Context;
+    use std::path::{Path, PathBuf};
+    let mut args = std::env::args_os().skip(1).map(PathBuf::from);
+    match args.next().as_deref().and_then(Path::to_str) {
+        Some("--crash-self-test") => {
+            let directory = args.next().context("missing self-test directory")?;
+            let mode = args.next().context("missing self-test mode")?;
+            anyhow::ensure!(args.next().is_none(), "unexpected self-test argument");
+            #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+            return native::self_test(&directory, mode.to_str().context("invalid self-test mode")?)
+                .map(|()| true);
+            #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+            anyhow::bail!("native crash self-test unsupported on this platform");
+        }
+        Some("--crash-monitor") => {
+            let socket = args.next().context("missing monitor socket")?;
+            let prefix = args.next().context("missing monitor report path")?;
+            let header = args.next().context("missing monitor header")?;
+            anyhow::ensure!(args.next().is_none(), "unexpected monitor argument");
+            #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+            return native::monitor(&socket, &prefix, &header).map(|()| true);
+            #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+            anyhow::bail!("native crash dumps are unsupported on this platform");
+        }
+        _ => Ok(false),
     }
-    Some((|| {
-        let directory = args
-            .next()
-            .ok_or_else(|| anyhow::anyhow!("missing self-test directory"))?;
-        let mode = args
-            .next()
-            .ok_or_else(|| anyhow::anyhow!("missing self-test mode"))?;
-        anyhow::ensure!(args.next().is_none(), "unexpected self-test argument");
-        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
-        return native::self_test(
-            std::path::Path::new(&directory),
-            mode.to_str()
-                .ok_or_else(|| anyhow::anyhow!("invalid self-test mode"))?,
-        );
-        #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
-        anyhow::bail!("native crash self-test unsupported on this platform");
-    })())
-}
-
-pub fn monitor_command() -> Option<anyhow::Result<()>> {
-    let mut args = std::env::args_os().skip(1);
-    if args.next().as_deref() != Some(std::ffi::OsStr::new("--crash-monitor")) {
-        return None;
-    }
-    Some((|| {
-        let socket = args
-            .next()
-            .ok_or_else(|| anyhow::anyhow!("missing monitor socket"))?;
-        let prefix = args
-            .next()
-            .ok_or_else(|| anyhow::anyhow!("missing monitor report path"))?;
-        let header = args
-            .next()
-            .ok_or_else(|| anyhow::anyhow!("missing monitor header"))?;
-        anyhow::ensure!(args.next().is_none(), "unexpected monitor argument");
-        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
-        return native::monitor(
-            std::path::Path::new(&socket),
-            std::path::Path::new(&prefix),
-            std::path::Path::new(&header),
-        );
-        #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
-        anyhow::bail!("native crash dumps are unsupported on this platform");
-    })())
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]

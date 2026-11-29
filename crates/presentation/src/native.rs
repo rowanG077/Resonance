@@ -146,97 +146,51 @@ pub(crate) enum Phase {
     Captures,
 }
 
-/// Everything that selects a bind group and, with the mesh, a pipeline.
-#[derive(Clone, PartialEq, Eq, Hash)]
-pub(crate) enum Material {
-    /// Field, battle and world surfaces: color, sampler source, multiply, toon.
-    Surface {
-        key: SurfaceKey,
-        textures: [Option<AssetId<Image>>; 4],
-    },
-    /// Dialogue, menu and HUD artwork: source, sampler source, frame and color masks.
-    Ui {
-        key: crate::field_ui::SurfaceKey,
-        textures: [AssetId<Image>; 4],
-    },
-    /// The scene image converted for presentation, under the premultiplied
-    /// pause overlay when there is one (flagged in the draw's fourth parameter).
-    Output {
-        source: AssetId<Image>,
-        overlay: Option<AssetId<Image>>,
-    },
-    /// Title, boot and movie artwork: premultiplied text plus an additive
-    /// pulse, with the opacity and pulse in the draw's parameters.
-    Text {
-        source: AssetId<Image>,
-    },
-    /// The frozen field image under a menu, with its cover color in the
-    /// draw's parameters.
-    Backdrop {
-        source: AssetId<Image>,
-    },
-    /// An offscreen camera's premultiplied image and optional dissolve source.
-    Composite {
-        source: AssetId<Image>,
-        previous: Option<AssetId<Image>>,
-    },
-    /// The title's glow billboards: texture times vertex color, fourfold RGB
-    /// gain, added to the scene.
-    Glow {
-        source: AssetId<Image>,
-    },
-    /// Ymir's water: the reflection camera's image sampled in screen space,
-    /// tinted by the draw's parameters.
-    Water {
-        reflection: AssetId<Image>,
-    },
-    Refraction {
-        atlas: [AssetId<Image>; 3],
-    },
-    SceneSample {
-        mask: Option<AssetId<Image>>,
-        depth_test: bool,
-    },
+/// The prepared pipeline key and its image slots in shader order. Empty slots
+/// select the fallback image, or the source again for an unused overlay.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct Material {
+    key: Prepare,
+    textures: [Option<AssetId<Image>>; 4],
 }
 impl Material {
-    pub(crate) fn phase(&self) -> Phase {
-        match self {
-            Self::SceneSample { mask: Some(_), .. } => Phase::Particles,
-            Self::SceneSample { mask: None, .. } => Phase::Captures,
-            _ => Phase::Scene,
+    fn image(key: Prepare, source: AssetId<Image>) -> Self {
+        Self {
+            key,
+            textures: [Some(source), None, None, None],
         }
     }
-    /// The part of this material that selects its pipeline.
-    pub(crate) fn prepare(&self) -> Prepare {
-        match self {
-            Self::Surface { key, .. } => Prepare::Surface(*key),
-            Self::Ui { key, .. } => Prepare::Ui(*key),
-            Self::Output { .. } => Prepare::Output,
-            Self::Text { .. } => Prepare::Text,
-            Self::Backdrop { .. } => Prepare::Backdrop,
-            Self::Composite { .. } => Prepare::Composite,
-            Self::Glow { .. } => Prepare::Glow,
-            Self::Water { .. } => Prepare::Water,
-            Self::Refraction { .. } => Prepare::Refraction { ripple: false },
-            Self::SceneSample { mask, depth_test } => Prepare::SceneSample {
-                masked: mask.is_some(),
-                depth_test: *depth_test,
-            },
+    fn phase(&self) -> Phase {
+        match self.key {
+            Prepare::SceneSample { masked: true, .. } => Phase::Particles,
+            Prepare::SceneSample { masked: false, .. } => Phase::Captures,
+            _ => Phase::Scene,
         }
     }
 }
 
 /// What selects a draw's pipeline apart from its mesh and pass: preparations
-/// build that pipeline before the draw is first visible.
+/// and visible draws use the same key.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub(crate) enum Prepare {
+    /// Field, battle and world surfaces: color, sampler source, multiply, toon.
     Surface(SurfaceKey),
+    /// Dialogue, menu and HUD artwork: source, sampler source, frame and color masks.
     Ui(crate::field_ui::SurfaceKey),
+    /// The scene image converted for presentation, under the premultiplied
+    /// pause overlay when there is one (flagged in the draw's fourth parameter).
     Output,
+    /// Title, boot and movie artwork: premultiplied text plus an additive
+    /// pulse, with the opacity and pulse in the draw's parameters.
     Text,
+    /// Frozen field image under a menu, cover color in the draw's parameters.
     Backdrop,
+    /// An offscreen camera's premultiplied image and optional dissolve source.
     Composite,
+    /// Title glow billboards: texture times vertex color, fourfold RGB gain,
+    /// added to the scene.
     Glow,
+    /// Ymir's water samples the reflection in screen space, tinted by the draw.
     Water,
     /// Copy the kept scene image under the overlay pass.
     Blit,
@@ -340,57 +294,6 @@ pub(crate) struct Pass {
     pub offscreen: bool,
 }
 
-/// Per-target pass assembly, retaining offscreen storage between frames.
-#[derive(Default)]
-struct Passes {
-    offscreen: Vec<Pass>,
-    scene: Option<Pass>,
-    output: Option<Pass>,
-}
-impl Passes {
-    fn clear(&mut self) {
-        self.offscreen.clear();
-        self.scene = None;
-        self.output = None;
-    }
-
-    fn append(&mut self, next: Pass, three_d: bool) -> Option<&'static str> {
-        let current = if next.offscreen {
-            self.offscreen
-                .iter_mut()
-                .find(|pass| pass.target == next.target)
-        } else if next.depth {
-            self.scene.as_mut()
-        } else {
-            self.output.as_mut()
-        };
-        if let Some(pass) = current {
-            pass.views.end = next.views.end;
-            pass.retain_output |= next.retain_output;
-            pass.particles |= next.particles;
-            pass.captures |= next.captures;
-            let mut issue = None;
-            if three_d {
-                pass.scene_end = next.scene_end;
-                // SMAA runs once, after the last 3D view.
-                if pass.smaa.is_some() {
-                    issue = Some("a later 3D camera draws over an SMAA image, smoothed once");
-                }
-                pass.smaa = next.smaa;
-            }
-            return issue;
-        }
-        if next.offscreen {
-            self.offscreen.push(next);
-        } else if next.depth {
-            self.scene = Some(next);
-        } else {
-            self.output = Some(next);
-        }
-        None
-    }
-}
-
 /// One rendered frame's display list. Buffers keep their capacity between frames.
 #[derive(Default)]
 pub(crate) struct Frame {
@@ -416,6 +319,34 @@ pub(crate) struct Frame {
     pub scene_capture: Option<crate::menu_backdrop::SceneCapture>,
 }
 impl Frame {
+    /// Coalesce camera views directly on the frame. An offscreen camera keeps
+    /// its own image while all scene views and all output views share theirs.
+    fn append(&mut self, next: Pass, three_d: bool, issue: &mut &'static str) -> usize {
+        let target = self.passes.iter().position(|pass| {
+            pass.offscreen == next.offscreen
+                && pass.depth == next.depth
+                && (!next.offscreen || pass.target == next.target)
+        });
+        let Some(index) = target else {
+            self.passes.push(next);
+            return self.passes.len() - 1;
+        };
+        let pass = &mut self.passes[index];
+        pass.views.end = next.views.end;
+        pass.retain_output |= next.retain_output;
+        pass.particles |= next.particles;
+        pass.captures |= next.captures;
+        if three_d {
+            pass.scene_end = next.scene_end;
+            // SMAA runs once, after the last 3D view.
+            if pass.smaa.is_some() {
+                *issue = "a later 3D camera draws over an SMAA image, smoothed once";
+            }
+            pass.smaa = next.smaa;
+        }
+        index
+    }
+
     fn clear(&mut self) {
         self.panels.clear();
         self.capture = None;
@@ -441,24 +372,21 @@ pub(crate) struct Source(Mutex<Frame>);
 struct Candidate {
     entity: Entity,
     order: isize,
+    target: Option<Target>,
     scene: bool,
-    /// The image an `Offscreen` camera draws; such a camera is neither a
-    /// scene nor an output camera.
-    offscreen: Option<AssetId<Image>>,
+    /// Offscreen cameras draw their own images before scene and output.
+    offscreen: bool,
 }
 
 #[derive(Resource, Default)]
 struct State {
     /// Active cameras on the scene image or framebuffer, in draw order.
     candidates: Vec<Candidate>,
-    passes: Passes,
     /// What the last compiled frame could not draw, if anything, for how many
     /// frames in a row, and what the log last said about it.
     issue: &'static str,
     issue_frames: u32,
     reported: &'static str,
-    /// The entity behind the issue, for the log.
-    culprit: Option<Entity>,
     materials: HashMap<Material, u32>,
     palettes: HashMap<(AssetId<SkinnedMeshInverseBindposes>, u64), u32>,
     /// Each skinned draw's joint-list hash, valid while its skin is unchanged.
@@ -537,8 +465,7 @@ pub(super) fn install(app: &mut App) {
         .init_resource::<Stats>();
     app.add_systems(
         Last,
-        (select_cameras, compile)
-            .chain()
+        compile
             .run_if(display_ready)
             .in_set(Compile)
             .after(crate::materials::SurfacePublication)
@@ -555,78 +482,72 @@ fn display_ready(world: &World) -> bool {
         && world.contains_resource::<Assets<SkinnedMeshInverseBindposes>>()
 }
 
-/// Read logical camera activity after all scene updates, without changing it.
-#[allow(clippy::too_many_arguments)]
+// A camera can name the primary window either way. Resolve it the same
+// way when selecting the camera and when compiling its output.
+fn target_id(target: &RenderTarget, primary: Option<Entity>) -> Option<Target> {
+    use bevy::window::WindowRef;
+    match target {
+        RenderTarget::Image(image) => Some(Target::Image(image.handle.id())),
+        RenderTarget::Window(WindowRef::Primary) => primary.map(Target::Window),
+        RenderTarget::Window(WindowRef::Entity(entity)) => Some(Target::Window(*entity)),
+        _ => None,
+    }
+}
+
+/// Resolve each active camera once. Primary windows can still be waiting
+/// for their first entity, in which case we publish visibility but no pass.
 fn select_cameras(
-    mut state: ResMut<State>,
-    targets: Option<Res<crate::display::Targets>>,
-    framebuffer: Option<Res<crate::Framebuffer>>,
-    caps: Option<Res<crate::anti_aliasing::AntiAliasingCapabilities>>,
-    cameras: Query<(Entity, &Camera, &RenderTarget)>,
-    primary: Query<Entity, With<bevy::window::PrimaryWindow>>,
-    offscreen: Query<(), With<Offscreen>>,
+    state: &mut State,
+    content: &Content,
+    source: AssetId<Image>,
+    output: &RenderTarget,
 ) {
     state.candidates.clear();
-    let (Some(targets), Some(framebuffer), Some(_)) = (targets, framebuffer, caps) else {
+    if content.caps.is_none() {
         return;
+    }
+    let primary = content.primary.single().ok();
+    let framebuffer = target_id(output, primary);
+    let primary_window = |target: &RenderTarget| {
+        matches!(
+            target,
+            RenderTarget::Window(bevy::window::WindowRef::Primary)
+        )
     };
-    let image = |target: &RenderTarget| match target {
-        RenderTarget::Image(image) => Some(image.handle.id()),
-        _ => None,
-    };
-    // A camera may name the primary window either way; both draw into the
-    // same swap chain.
-    let primary = primary.single().ok();
-    let window = |target: &bevy::window::WindowRef| match target {
-        bevy::window::WindowRef::Primary => primary,
-        bevy::window::WindowRef::Entity(entity) => Some(*entity),
-    };
-    let same = |a: &RenderTarget, b: &RenderTarget| match (a, b) {
-        (RenderTarget::Image(a), RenderTarget::Image(b)) => a.handle.id() == b.handle.id(),
-        (RenderTarget::Window(a), RenderTarget::Window(b)) => {
-            use bevy::window::WindowRef;
-            matches!((a, b), (WindowRef::Primary, WindowRef::Primary))
-                || window(a).is_some_and(|a| window(b) == Some(a))
-        }
-        _ => false,
-    };
-    let source = targets.source.id();
-    for (entity, camera, target) in &cameras {
+    for (entity, camera, target, offscreen) in &content.cameras {
         if !camera.is_active {
             continue;
         }
-        if offscreen.contains(entity) {
-            if let Some(image) = image(target) {
-                state.candidates.push(Candidate {
-                    entity,
-                    order: camera.order,
-                    scene: false,
-                    offscreen: Some(image),
-                });
-            }
-        } else if image(target) == Some(source) {
-            state.candidates.push(Candidate {
-                entity,
-                order: camera.order,
-                scene: true,
-                offscreen: None,
-            });
-        } else if same(target, &framebuffer.0) {
-            state.candidates.push(Candidate {
-                entity,
-                order: camera.order,
-                scene: false,
-                offscreen: None,
-            });
-        }
+        let id = target_id(target, primary);
+        let scene = match (offscreen, id) {
+            (true, Some(Target::Image(_))) => false,
+            (true, _) => continue,
+            (_, Some(Target::Image(image))) if image == source => true,
+            (_, Some(_)) if id == framebuffer => false,
+            _ if primary_window(target) && primary_window(output) => false,
+            _ => continue,
+        };
+        state.candidates.push(Candidate {
+            entity,
+            order: camera.order,
+            target: id,
+            scene,
+            offscreen,
+        });
     }
     // Offscreen images are sampled by later cameras, so they are drawn first,
     // and each pass's views stay contiguous.
     state
         .candidates
-        .sort_by_key(|candidate| (candidate.offscreen.is_none(), candidate.order));
+        .sort_by_key(|camera| (!camera.offscreen, camera.order));
 }
 
+type CameraTarget = (
+    Entity,
+    &'static Camera,
+    &'static RenderTarget,
+    Has<Offscreen>,
+);
 type SceneCamera = (
     &'static Camera,
     &'static GlobalTransform,
@@ -698,6 +619,9 @@ struct Pending {
 
 #[derive(bevy::ecs::system::SystemParam)]
 struct Content<'w, 's> {
+    caps: Option<Res<'w, crate::anti_aliasing::AntiAliasingCapabilities>>,
+    primary: Query<'w, 's, Entity, With<bevy::window::PrimaryWindow>>,
+    cameras: Query<'w, 's, CameraTarget>,
     draws3d: Query<'w, 's, Draw3d>,
     draws2d: Query<'w, 's, Draw2d>,
     /// Narrow views of the same entities, to find the few visible ones without
@@ -726,13 +650,11 @@ struct Content<'w, 's> {
 }
 
 fn intern(materials: &mut HashMap<Material, u32>, frame: &mut Frame, material: Material) -> u32 {
-    if let Some(index) = materials.get(&material) {
-        return *index;
-    }
-    let index = frame.materials.len() as u32;
-    frame.materials.push(material.clone());
-    materials.insert(material, index);
-    index
+    *materials.entry(material).or_insert_with(|| {
+        let index = frame.materials.len() as u32;
+        frame.materials.push(material);
+        index
+    })
 }
 
 /// Collect and order visible scene draws; mesh-center depths are resolved later.
@@ -783,85 +705,66 @@ fn collect_3d(
             unsupported = "a visible mesh has morph targets";
             continue;
         }
-        let mut water_params = None;
-        let resolved = if let Some(sample) = sample {
-            Some((
-                Material::SceneSample {
-                    mask: sample.mask.as_ref().map(Handle::id),
-                    depth_test: sample.depth_test,
-                },
-                u32::from(sample.vertex_color),
-            ))
-        } else if let Some(world) = world {
-            content.world.get(&world.0).and_then(|surface| {
-                Some((
-                    Material::Surface {
-                        key: surface.key,
-                        textures: [
-                            surface.color.as_ref().map(Handle::id),
-                            surface.color.as_ref().map(Handle::id),
-                            surface.multiply.as_ref().map(Handle::id),
-                            frame
-                                .shadow
-                                .filter(|_| surface.receives_shadow())
-                                .map(|s| s.0),
-                        ],
-                    },
-                    surface.row?,
-                ))
-            })
-        } else if let Some(title) = title {
-            content
-                .records
-                .as_mut()
-                .and_then(|records| records.native(title.0.id()))
-                .map(|surface| {
-                    (
-                        Material::Surface {
-                            key: if composite {
-                                surface.key.for_composite()
-                            } else {
-                                surface.key
-                            },
-                            textures: surface.textures,
-                        },
-                        surface.row,
-                    )
-                })
-        } else if let Some(glow) = glow {
-            content.glows.get(&glow.0).map(|glow| {
-                (
-                    Material::Glow {
-                        source: glow.texture.id(),
-                    },
-                    0,
-                )
-            })
-        } else if let Some(water) = water {
-            content.waters.get(&water.0).map(|water| {
-                let (reflection, tint, dimensions) = water.native();
-                water_params = Some((tint.to_array(), dimensions));
-                (Material::Water { reflection }, 0)
-            })
-        } else {
-            None
-        };
-        let Some((material, row)) = resolved else {
-            unsupported = "a visible mesh has no native surface record";
-            continue;
-        };
-        let (ids, params) = match (sample, water_params) {
-            (Some(sample), _) => {
+        let mut ids = [0, 0, tag.map_or(0, |tag| tag.value), 0];
+        let mut params = [0.; 4];
+        let mut resolve = || {
+            if let Some(sample) = sample {
                 // The validated mask rectangle fits in two words of the existing draw.
                 const { assert!(resonance_formats::texture::MAX_DIMENSION <= u16::MAX as u32) };
                 let [x, y, w, h] = sample.mask_region.unwrap_or_default();
-                (
-                    [row, 0, x | (w << 16), y | (h << 16)],
-                    sample.tint.to_array(),
-                )
+                ids = [sample.vertex_color.into(), 0, x | (w << 16), y | (h << 16)];
+                params = sample.tint.to_array();
+                let mask = sample.mask.as_ref().map(Handle::id);
+                let key = Prepare::SceneSample {
+                    masked: mask.is_some(),
+                    depth_test: sample.depth_test,
+                };
+                return Some(Material {
+                    key,
+                    textures: [mask, None, None, None],
+                });
             }
-            (_, Some((tint, size))) => ([row, 0, size.x.to_bits(), size.y.to_bits()], tint),
-            _ => ([row, 0, tag.map_or(0, |tag| tag.value), 0], [0.; 4]),
+            if let Some(world) = world {
+                let surface = content.world.get(&world.0)?;
+                ids[0] = surface.row?;
+                let color = surface.color.as_ref().map(Handle::id);
+                let multiply = surface.multiply.as_ref().map(Handle::id);
+                let shadow = frame
+                    .shadow
+                    .filter(|_| surface.receives_shadow())
+                    .map(|s| s.0);
+                return Some(Material {
+                    key: Prepare::Surface(surface.key),
+                    textures: [color, color, multiply, shadow],
+                });
+            }
+            if let Some(title) = title {
+                let surface = content.records.as_mut()?.native(title.0.id())?;
+                ids[0] = surface.row;
+                let key = if composite {
+                    surface.key.for_composite()
+                } else {
+                    surface.key
+                };
+                return Some(Material {
+                    key: Prepare::Surface(key),
+                    textures: surface.textures,
+                });
+            }
+            if let Some(glow) = glow {
+                return Some(Material::image(
+                    Prepare::Glow,
+                    content.glows.get(&glow.0)?.texture.id(),
+                ));
+            }
+            let (reflection, tint, size) = content.waters.get(&water?.0)?.native();
+            params = tint.to_array();
+            ids = [0, 0, size.x.to_bits(), size.y.to_bits()];
+            Some(Material::image(Prepare::Water, reflection))
+        };
+        let Some(material) = resolve() else {
+            unsupported = "a visible mesh has no native surface record";
+            continue;
         };
         let material = intern(&mut state.materials, frame, material);
         state.pending.push(Pending {
@@ -878,13 +781,24 @@ fn collect_3d(
             coverage: 0,
         });
     }
+    order(state, frame, Some(origin));
+    unsupported
+}
+
+fn order(state: &mut State, frame: &Frame, origin: Option<f32>) {
+    state.order.clear();
+    state.order.extend(0..state.pending.len() as u32);
+    let Some(origin) = origin else {
+        let depth = |i: &u32| state.pending[*i as usize].depth;
+        state.order.sort_by(|a, b| depth(a).total_cmp(&depth(b)));
+        return;
+    };
     // As `draw_order::apply` and Bevy's phase sort: unordered draws
     // first, then authored orders; an ordered draw then sorts at the
     // view depth of the origin plus its rank, an unordered one at the
     // depth of its mesh center. Both sorts are stable; the render
     // world does the second once it has the mesh centers.
-    state.order.clear();
-    state.order.extend(0..state.pending.len() as u32);
+
     let pending = &state.pending;
     state.order.sort_by_key(|index| {
         let draw = &pending[*index as usize];
@@ -898,7 +812,6 @@ fn collect_3d(
             pending.depth = origin + rank as f32;
         }
     }
-    unsupported
 }
 
 /// Collect overlay draws, retaining their authored z order.
@@ -927,22 +840,22 @@ fn collect_2d(
             if surface.native_coverage(&mut frame.coverage) {
                 coverage = (frame.coverage.len() / render::COVERAGE_BYTES) as u32;
             }
-            Some(Material::Ui { key, textures })
+            Some(Material {
+                key: Prepare::Ui(key),
+                textures: textures.map(Some),
+            })
         } else if let (Some(output), false) = (
             output.and_then(|output| content.outputs.get(&output.0)),
             scene,
         ) {
             params = output.brightness.to_array();
             params[3] = f32::from(u8::from(output.overlay.is_some()));
-            Some(Material::Output {
-                source: output.source.id(),
-                overlay: output.overlay.as_ref().map(Handle::id),
-            })
+            let mut material = Material::image(Prepare::Output, output.source.id());
+            material.textures[1] = output.overlay.as_ref().map(Handle::id);
+            Some(material)
         } else if let Some(text) = text.and_then(|text| content.texts.get(&text.0)) {
             params = text.opacity_pulse.to_array();
-            Some(Material::Text {
-                source: text.source.id(),
-            })
+            Some(Material::image(Prepare::Text, text.source.id()))
         } else if let Some(backdrop) =
             backdrop.and_then(|backdrop| content.backdrops.get(&backdrop.0))
         {
@@ -951,15 +864,14 @@ fn collect_2d(
                 continue;
             };
             params = cover.to_array();
-            Some(Material::Backdrop { source })
+            Some(Material::image(Prepare::Backdrop, source))
         } else if let Some(composite) =
             composite.and_then(|composite| content.composites.get(&composite.0))
         {
             params = composite.params();
-            Some(Material::Composite {
-                source: composite.image.id(),
-                previous: composite.previous.as_ref().map(Handle::id),
-            })
+            let mut material = Material::image(Prepare::Composite, composite.image.id());
+            material.textures[1] = composite.previous.as_ref().map(Handle::id);
+            Some(material)
         } else {
             None
         };
@@ -983,14 +895,7 @@ fn collect_2d(
             coverage,
         });
     }
-    let pending = &state.pending;
-    state.order.clear();
-    state.order.extend(0..pending.len() as u32);
-    state.order.sort_by(|a, b| {
-        pending[*a as usize]
-            .depth
-            .total_cmp(&pending[*b as usize].depth)
-    });
+    order(state, frame, None);
     culprit
 }
 
@@ -1078,7 +983,6 @@ fn compile(
     source: Res<Source>,
     targets: Option<Res<crate::display::Targets>>,
     framebuffer: Option<Res<crate::Framebuffer>>,
-    windows: Query<Entity, With<bevy::window::PrimaryWindow>>,
     clear: Res<ClearColor>,
     cameras: Query<SceneCamera>,
     dissolves: Query<crate::field_dissolve::NativeQuery>,
@@ -1086,6 +990,10 @@ fn compile(
     mut content: Content,
     mut compiled: ResMut<Compiled>,
 ) {
+    let state = &mut *state;
+    if let (Some(targets), Some(framebuffer)) = (&targets, &framebuffer) {
+        select_cameras(state, &content, targets.source.id(), &framebuffer.0);
+    }
     let _timer = crate::performance::smoothing_profile::Timer::start(6);
     let mut frame = source.0.lock().unwrap();
     frame.clear();
@@ -1096,14 +1004,12 @@ fn compile(
         frames: stats.frames + 1,
         ..*stats
     };
-    let state = &mut *state;
     state.materials.clear();
     state.palettes.clear();
-    state.passes.clear();
-    let (Some(targets), Some(framebuffer)) = (targets, framebuffer) else {
+    if targets.is_none() || framebuffer.is_none() {
         compiled.views.clear();
         return;
-    };
+    }
     // Keep each active camera's draw capacity, but never publish a retired view.
     compiled.views.retain(|entity, draws| {
         draws.clear();
@@ -1113,16 +1019,6 @@ fn compile(
             .any(|candidate| candidate.entity == *entity)
             && cameras.contains(*entity)
     });
-    let output_target = match &framebuffer.0 {
-        RenderTarget::Image(image) => Some(Target::Image(image.handle.id())),
-        RenderTarget::Window(bevy::window::WindowRef::Primary) => {
-            windows.single().ok().map(Target::Window)
-        }
-        RenderTarget::Window(bevy::window::WindowRef::Entity(entity)) => {
-            Some(Target::Window(*entity))
-        }
-        _ => None,
-    };
     (frame.title_states, frame.world_states) = content
         .records
         .as_ref()
@@ -1131,22 +1027,15 @@ fn compile(
     let mut culprit = None;
     // Hidden draws (pooled effects, resident variants) far outnumber visible
     // ones; find the visible ones once, in query order, for every camera.
-    let visible3d = &mut state.visible3d;
-    visible3d.clear();
-    visible3d.extend(
-        content
-            .visible3d
-            .iter()
-            .filter_map(|(entity, visible)| visible.get().then_some(entity)),
-    );
-    let visible2d = &mut state.visible2d;
-    visible2d.clear();
-    visible2d.extend(
-        content
-            .visible2d
-            .iter()
-            .filter_map(|(entity, visible)| visible.get().then_some(entity)),
-    );
+    fn visible<'a>(
+        list: &mut Vec<Entity>,
+        items: impl Iterator<Item = (Entity, &'a InheritedVisibility)>,
+    ) {
+        list.clear();
+        list.extend(items.filter_map(|(entity, visible)| visible.get().then_some(entity)));
+    }
+    visible(&mut state.visible3d, content.visible3d.iter());
+    visible(&mut state.visible2d, content.visible2d.iter());
     // A later camera that clears the shared image replaces everything before it.
     let first = state
         .candidates
@@ -1180,7 +1069,10 @@ fn compile(
         let world_from_view = transform.to_matrix();
         let view_from_world = world_from_view.inverse();
         let clip_from_world = camera.clip_from_view() * view_from_world;
-        if shadow && let Some(image) = candidate.offscreen {
+        if shadow
+            && candidate.offscreen
+            && let Some(Target::Image(image)) = candidate.target
+        {
             frame.shadow = Some((image, clip_from_world));
         }
         state.pending.clear();
@@ -1196,7 +1088,7 @@ fn compile(
                 &mut content,
                 (&layers, frustum),
                 view_from_world.row(2).w,
-                candidate.offscreen.is_some() && !shadow && color.alpha() == 0.,
+                candidate.offscreen && !shadow && color.alpha() == 0.,
                 visible,
             );
             if !issue.is_empty() {
@@ -1224,13 +1116,7 @@ fn compile(
             draws,
             sort: three_d && state.pending.iter().any(|pending| pending.depth.is_nan()),
         });
-        let target = if let Some(image) = candidate.offscreen {
-            Target::Image(image)
-        } else if candidate.scene {
-            Target::Image(targets.source.id())
-        } else if let Some(target) = output_target {
-            target
-        } else {
+        let Some(target) = candidate.target else {
             continue;
         };
         let dissolve = dissolves
@@ -1238,76 +1124,77 @@ fn compile(
             .ok()
             .filter(|_| candidate.scene)
             .map(|item| crate::field_dissolve::NativeDissolve::new(candidate.entity, item));
+        let has_phase = |phase| {
+            state
+                .pending
+                .iter()
+                .any(|draw| frame.materials[draw.material as usize].phase() == phase)
+        };
         let pass = Pass {
             target,
             retain_output: candidate.scene
                 && matches!(camera.output_mode, bevy::camera::CameraOutputMode::Skip),
             samples: msaa.samples(),
             clear: color.to_linear().to_f32_array().map(f64::from),
-            depth: candidate.scene || candidate.offscreen.is_some(),
+            depth: candidate.scene || candidate.offscreen,
             views: view..view + 1,
             scene_end: view + 1,
             dissolve,
-            particles: state
-                .pending
-                .iter()
-                .any(|draw| frame.materials[draw.material as usize].phase() == Phase::Particles),
-            captures: state
-                .pending
-                .iter()
-                .any(|draw| frame.materials[draw.material as usize].phase() == Phase::Captures),
+            particles: has_phase(Phase::Particles),
+            captures: has_phase(Phase::Captures),
             refraction: None,
             smaa: smaa.filter(|_| three_d).map(|smaa| smaa.0),
-            offscreen: candidate.offscreen.is_some(),
+            offscreen: candidate.offscreen,
         };
         let particles = pass.particles;
-        if let Some(issue) = state.passes.append(pass, three_d) {
-            unsupported = issue;
+        let index = frame.append(pass, three_d, &mut unsupported);
+        if !candidate.scene || !three_d {
+            continue;
         }
-        if candidate.scene && three_d && particles {
+        if particles {
             sampled = Some(view);
         }
-        if candidate.scene
-            && three_d
-            && let Ok(item) = refractions.get(candidate.entity)
+        let camera = candidate.entity;
+        if let Ok(item) = refractions.get(camera)
             && let Some(mut refraction) = crate::field_refraction::NativeRefraction::new(item)
-            && let Some(pass) = &mut state.passes.scene
         {
-            refraction.material = intern(
-                &mut state.materials,
-                &mut frame,
-                Material::Refraction {
-                    atlas: refraction.atlas,
-                },
-            );
-            pass.refraction = Some(refraction);
+            let [atlas, air, heat] = refraction.atlas.map(Some);
+            let material = Material {
+                key: Prepare::Refraction { ripple: false },
+                textures: [atlas, air, heat, None],
+            };
+            refraction.material = intern(&mut state.materials, &mut frame, material);
+            frame.passes[index].refraction = Some(refraction);
             refracted = Some(view);
         }
-        if candidate.scene
-            && three_d
-            && let Ok(capture) = content.captures.get(candidate.entity)
+        if let Ok(capture) = content.captures.get(camera)
             && !capture.ready()
         {
             frame.capture = Some(capture.clone());
         }
-        if candidate.scene
-            && three_d
-            && let Ok(capture) = content.scene_captures.get(candidate.entity)
+        if let Ok(capture) = content.scene_captures.get(camera)
             && !capture.0.ready()
         {
             frame.scene_capture = Some(capture.clone());
         }
     }
-    if let (Some(view), Some(pass)) = (sampled, &state.passes.scene)
-        && view + 1 != pass.scene_end
-    {
-        unsupported = "a later camera draws over scene-sampling particles";
-    }
     // Bevy refracts at the end of the field camera's own passes.
-    if let (Some(view), Some(pass)) = (refracted, &state.passes.scene)
-        && view + 1 != pass.scene_end
+    // Stable ordering retains the first use of each offscreen image.
+    frame
+        .passes
+        .sort_by_key(|pass| (!pass.offscreen, !pass.depth));
+    if let Some(pass) = frame
+        .passes
+        .iter()
+        .find(|pass| pass.depth && !pass.offscreen)
     {
-        unsupported = "a later camera draws over the refracted scene";
+        stats.native_scene = true;
+        if sampled.is_some_and(|view| view + 1 != pass.scene_end) {
+            unsupported = "a later camera draws over scene-sampling particles";
+        }
+        if refracted.is_some_and(|view| view + 1 != pass.scene_end) {
+            unsupported = "a later camera draws over the refracted scene";
+        }
     }
     state.issue_frames = if unsupported == state.issue {
         state.issue_frames.saturating_add(1)
@@ -1315,7 +1202,6 @@ fn compile(
         0
     };
     state.issue = unsupported;
-    state.culprit = culprit;
     if state.skins.len() > 16_384 {
         // Entries of despawned draws accumulate slowly; start over.
         state.skins.clear();
@@ -1338,7 +1224,7 @@ fn compile(
                 })
                 .unwrap_or_else(|_| format!("{entity}"))
         };
-        match state.culprit {
+        match culprit {
             _ if state.issue.is_empty() => info!("Native frame renderer draws everything again"),
             Some(entity) => {
                 let parent = content
@@ -1357,13 +1243,8 @@ fn compile(
             None => warn!("Native frame renderer skips content: {}", state.issue),
         }
     }
-    frame.passes.clear();
-    frame.passes.append(&mut state.passes.offscreen);
-    if let Some(pass) = state.passes.scene.take() {
-        frame.passes.push(pass);
-        stats.native_scene = true;
-    }
-    if let Some(pass) = state.passes.output.take() {
+    if let Some(pass) = frame.passes.last().filter(|pass| !pass.depth) {
+        stats.native_output = true;
         if matches!(pass.target, Target::Window(_)) {
             frame.panels.extend(
                 content
@@ -1373,8 +1254,6 @@ fn compile(
                     .copied(),
             );
         }
-        frame.passes.push(pass);
-        stats.native_output = true;
     }
     if frame.passes.is_empty() {
         frame.clear();

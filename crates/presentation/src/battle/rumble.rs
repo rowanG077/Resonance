@@ -61,7 +61,7 @@ pub(super) fn present(
                 && scene.failure.is_none()
                 && scene.completed.is_none())
             .then_some((
-                scene.feedback.motors(scene.feedback_paused()),
+                scene.sim.feedback.motors(scene.feedback_paused()),
                 scene.settings.rumble,
             ))
         })

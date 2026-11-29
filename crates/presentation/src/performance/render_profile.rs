@@ -3,8 +3,11 @@
 use bevy::{
     prelude::*,
     render::{
-        Render, RenderApp, RenderSystems,
-        renderer::{RenderGraph, RenderGraphSystems},
+        Render, RenderApp, RenderSystems as Stage,
+        mesh::RenderMesh,
+        render_asset::ExtractedAssets,
+        renderer::{RenderGraph, RenderGraphSystems as Graph},
+        texture::GpuImage,
     },
 };
 use std::{
@@ -51,18 +54,34 @@ impl Shared {
         self.0.lock().unwrap().clone()
     }
 }
+#[derive(Clone, Copy)]
+struct Stamp(Instant, Option<u64>);
+impl Stamp {
+    fn now() -> Self {
+        Self(Instant::now(), super::thread_cpu::now())
+    }
+    fn elapsed(self, end: Self) -> f64 {
+        end.0.duration_since(self.0).as_secs_f64() * 1000.
+    }
+    fn cpu(self, end: Self) -> f64 {
+        super::thread_cpu::elapsed_ms(self.1, end.1)
+    }
+}
+
 #[derive(Resource)]
 struct Times {
-    start: Instant,
-    graph: Instant,
-    encoded: Instant,
-    submitted: Instant,
-    assets: Instant,
-    views_start: Instant,
-    views_end: Instant,
-    sorted: Instant,
+    boundaries: [Stamp; 6],
+    views: [Instant; 2],
     extracted: [usize; 2],
-    cpu: [Option<u64>; 6],
+}
+
+// Only the render thread's boundaries carry CPU time. View preparation
+// remains free to run on the workers.
+fn stamp<const I: usize>(_: bevy::ecs::system::NonSendMarker, mut t: ResMut<Times>) {
+    t.boundaries[I] = Stamp::now();
+}
+fn views<const I: usize>(mut t: ResMut<Times>) {
+    t.views[I] = Instant::now();
 }
 
 pub(super) fn install(app: &mut App, pass_diagnostics: bool) {
@@ -76,97 +95,52 @@ pub(super) fn install(app: &mut App, pass_diagnostics: bool) {
     if pass_diagnostics {
         app.add_plugins(bevy::render::diagnostic::RenderDiagnosticsPlugin);
     }
-    let render = app.sub_app_mut(RenderApp);
     let now = Instant::now();
-    render
+    app.sub_app_mut(RenderApp)
         .insert_resource(shared)
         .insert_resource(Times {
-            start: now,
-            graph: now,
-            encoded: now,
-            submitted: now,
-            assets: now,
-            views_start: now,
-            views_end: now,
-            sorted: now,
+            boundaries: [Stamp(now, None); 6],
+            views: [now; 2],
             extracted: [0; 2],
-            cpu: [None; 6],
         })
         .add_systems(
             Render,
             (
-                start.before(RenderSystems::ExtractCommands),
-                assets
-                    .after(RenderSystems::PrepareAssets)
-                    .before(RenderSystems::PrepareMeshes),
-                views_start
-                    .after(RenderSystems::Specialize)
-                    .before(RenderSystems::PrepareViews),
-                views_end
-                    .after(RenderSystems::PrepareViews)
-                    .before(RenderSystems::Queue),
-                sorted
-                    .after(RenderSystems::PhaseSort)
-                    .before(RenderSystems::Prepare),
-                finish.after(RenderSystems::PostCleanup),
+                start.before(Stage::ExtractCommands),
+                stamp::<1>
+                    .after(Stage::PrepareAssets)
+                    .before(Stage::PrepareMeshes),
+                views::<0>
+                    .after(Stage::Specialize)
+                    .before(Stage::PrepareViews),
+                views::<1>.after(Stage::PrepareViews).before(Stage::Queue),
+                stamp::<2>.after(Stage::PhaseSort).before(Stage::Prepare),
+                finish.after(Stage::PostCleanup),
             ),
         )
         .add_systems(
             RenderGraph,
             (
-                graph.before(RenderGraphSystems::Begin),
-                encoded
-                    .after(RenderGraphSystems::Render)
-                    .before(RenderGraphSystems::Submit),
-                submitted
-                    .after(RenderGraphSystems::Submit)
-                    .before(RenderGraphSystems::Finish),
+                stamp::<3>.before(Graph::Begin),
+                stamp::<4>.after(Graph::Render).before(Graph::Submit),
+                stamp::<5>.after(Graph::Submit).before(Graph::Finish),
             ),
         );
 }
+
 fn start(
     _: bevy::ecs::system::NonSendMarker,
     mut t: ResMut<Times>,
-    meshes: Option<
-        Res<bevy::render::render_asset::ExtractedAssets<bevy::render::mesh::RenderMesh>>,
-    >,
-    images: Option<
-        Res<bevy::render::render_asset::ExtractedAssets<bevy::render::texture::GpuImage>>,
-    >,
+    meshes: Option<Res<ExtractedAssets<RenderMesh>>>,
+    images: Option<Res<ExtractedAssets<GpuImage>>>,
 ) {
-    t.start = Instant::now();
-    t.cpu[0] = super::thread_cpu::now();
+    t.boundaries[0] = Stamp::now();
     t.extracted = [
-        meshes.as_ref().map_or(0, |a| a.extracted.len()),
-        images.as_ref().map_or(0, |a| a.extracted.len()),
+        meshes.map_or(0, |a| a.extracted.len()),
+        images.map_or(0, |a| a.extracted.len()),
     ];
 }
-fn graph(_: bevy::ecs::system::NonSendMarker, mut t: ResMut<Times>) {
-    t.graph = Instant::now();
-    t.cpu[3] = super::thread_cpu::now();
-}
-fn assets(_: bevy::ecs::system::NonSendMarker, mut t: ResMut<Times>) {
-    t.assets = Instant::now();
-    t.cpu[1] = super::thread_cpu::now();
-}
-fn views_start(mut t: ResMut<Times>) {
-    t.views_start = Instant::now();
-}
-fn views_end(mut t: ResMut<Times>) {
-    t.views_end = Instant::now();
-}
-fn sorted(_: bevy::ecs::system::NonSendMarker, mut t: ResMut<Times>) {
-    t.sorted = Instant::now();
-    t.cpu[2] = super::thread_cpu::now();
-}
-fn encoded(_: bevy::ecs::system::NonSendMarker, mut t: ResMut<Times>) {
-    t.encoded = Instant::now();
-    t.cpu[4] = super::thread_cpu::now();
-}
-fn submitted(_: bevy::ecs::system::NonSendMarker, mut t: ResMut<Times>) {
-    t.submitted = Instant::now();
-    t.cpu[5] = super::thread_cpu::now();
-}
+
 fn finish(
     _: bevy::ecs::system::NonSendMarker,
     t: Res<Times>,
@@ -177,21 +151,24 @@ fn finish(
 ) {
     let mut s = shared.0.lock().unwrap();
     s.frame += 1;
-    s.total_ms = t.start.elapsed().as_secs_f64() * 1000.;
-    s.thread_cpu_ms = super::thread_cpu::elapsed_ms(t.cpu[0], super::thread_cpu::now());
-    s.assets_thread_cpu_ms = super::thread_cpu::elapsed_ms(t.cpu[0], t.cpu[1]);
-    s.resources_thread_cpu_ms = super::thread_cpu::elapsed_ms(t.cpu[2], t.cpu[3]);
-    s.encode_thread_cpu_ms = super::thread_cpu::elapsed_ms(t.cpu[3], t.cpu[4]);
-    s.submit_thread_cpu_ms = super::thread_cpu::elapsed_ms(t.cpu[4], t.cpu[5]);
-    s.prepare_ms = t.graph.duration_since(t.start).as_secs_f64() * 1000.;
-    s.assets_ms = t.assets.duration_since(t.start).as_secs_f64() * 1000.;
-    s.geometry_ms = t.views_start.duration_since(t.assets).as_secs_f64() * 1000.;
-    s.views_ms = t.views_end.duration_since(t.views_start).as_secs_f64() * 1000.;
-    s.queue_sort_ms = t.sorted.duration_since(t.views_end).as_secs_f64() * 1000.;
-    s.resources_ms = t.graph.duration_since(t.sorted).as_secs_f64() * 1000.;
-    s.encode_ms = t.encoded.duration_since(t.graph).as_secs_f64() * 1000.;
-    s.submit_ms = t.submitted.duration_since(t.encoded).as_secs_f64() * 1000.;
-    s.present_cleanup_ms = t.submitted.elapsed().as_secs_f64() * 1000.;
+    let [start, assets, sorted, graph, encoded, submitted] = t.boundaries;
+    let [view_start, view_end] = t.views.map(|time| Stamp(time, None));
+    let end = Stamp::now();
+    s.total_ms = start.elapsed(end);
+    s.thread_cpu_ms = start.cpu(end);
+    s.assets_thread_cpu_ms = start.cpu(assets);
+    s.resources_thread_cpu_ms = sorted.cpu(graph);
+    s.encode_thread_cpu_ms = graph.cpu(encoded);
+    s.submit_thread_cpu_ms = encoded.cpu(submitted);
+    s.prepare_ms = start.elapsed(graph);
+    s.assets_ms = start.elapsed(assets);
+    s.geometry_ms = assets.elapsed(view_start);
+    s.views_ms = view_start.elapsed(view_end);
+    s.queue_sort_ms = view_end.elapsed(sorted);
+    s.resources_ms = sorted.elapsed(graph);
+    s.encode_ms = graph.elapsed(encoded);
+    s.submit_ms = encoded.elapsed(submitted);
+    s.present_cleanup_ms = submitted.elapsed(end);
     s.title_records_updated = records.as_ref().map_or(0, |r| r.updated);
     s.title_record_bytes = records.as_ref().map_or(0, |r| r.bytes);
     s.title_record_uploads = records.as_ref().map_or(0, |r| r.uploads);

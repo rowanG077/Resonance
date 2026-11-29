@@ -1,5 +1,6 @@
 //! Backend selection, scheduling and draw configuration for Resonance's authored shaders.
 mod backend;
+pub(super) mod fullscreen;
 mod transforms;
 pub(crate) use transforms::{SerialTransformPlugin, Stats as TransformStats};
 mod uploads;

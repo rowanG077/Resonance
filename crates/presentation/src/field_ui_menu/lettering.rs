@@ -1,83 +1,12 @@
 //! Text formatting and bitmap glyph operations shared by menu paint programs.
-use super::shapes::{at, dimension};
 use super::*;
-use resonance_game::menu::script::paint::Operation;
-
-impl Canvas<'_, '_> {
-    pub(super) fn lettering(&mut self, op: Operation) -> Result<i32> {
-        use Operation::*;
-        let text = |id| self.strings.text(id).map_err(anyhow::Error::msg);
-        let rich = |id: i32| {
-            self.rich
-                .get(!id as usize)
-                .context("unknown rich text handle")
-        };
-        let line = |id, row: i32| {
-            rich(id)?
-                .lines
-                .get(usize::try_from(row)?)
-                .context("invalid rich text row")
-        };
-        match op {
-            HalfCells([id]) => return Ok(paint_art::half_cells(text(id)?)),
-            Measure([id, w]) => {
-                return Ok(self.draw.text_width(text(id)?, dimension(w)?)?.to_bits() as i32);
-            }
-            Wrapped([id, w, max]) => {
-                let lines = self
-                    .draw
-                    .wrap_notice(text(id)?, dimension(w)?, dimension(max)?)?;
-                return self.string(lines.join("\n"));
-            }
-            RichLines([id]) => return Ok(i32::try_from(rich(id)?.lines.len())?),
-            RichWidth([id, row, w]) => {
-                return Ok(self
-                    .draw
-                    .menu_line_width(line(id, row)?, dimension(w)?)?
-                    .to_bits() as i32);
-            }
-            HeadingMark([x, y, w]) => {
-                return Ok(self.draw.heading_mark(at(x, y)?, dimension(w)?)?.to_bits() as i32);
-            }
-            RichLine([id, row, x, y, w]) => {
-                self.draw
-                    .menu_line(line(id, row)?, at(x, y)?, dimension(w)?)?;
-            }
-            Prompt([tag, x, y, size, default_keys]) => {
-                let action = paint_art::button(tag)?;
-                let position = at(x, y)?;
-                let size = dimension(size)?;
-                let map = if default_keys != 0 {
-                    &DEFAULT_UI.keymap
-                } else if let Some(settings) = self.draw.preferences {
-                    &settings.keymap
-                } else {
-                    &self.party()?.settings.preferences.keymap
-                };
-                if let Some(input) =
-                    crate::input_icons::action_input(map, action, self.draw.prompt_device)
-                {
-                    self.draw.physical_icon(input, position, size)?;
-                }
-            }
-            Button([id, x, y]) => self.draw.button(usize::try_from(id)?, at(x, y)?)?,
-            _ => return self.shape(op),
-        }
-        Ok(0)
-    }
-}
 
 impl Drawing<'_> {
     pub(super) fn heading_mark(&mut self, [x, y]: [f32; 2], width: f32) -> Result<f32> {
         if let Some(index) = self.window().heading {
             self.spec.texture(index)?;
-            self.quad_role(
-                DrawRole::Frame(0),
-                MaterialKey::Texture(index),
-                [x, y, x + 32., y + 32.],
-                [0., 0., 32., 32.],
-                [1.; 4],
-            );
+            let rect = bounds([x, y, 32., 32.]);
+            self.quad_role(Frame(0), Texture(index), rect, [0., 0., 32., 32.], [1.; 4]);
             Ok(32.)
         } else {
             self.quad(

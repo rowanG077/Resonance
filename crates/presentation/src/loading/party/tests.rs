@@ -118,10 +118,7 @@ fn admission_preserves_the_in_flight_job_and_reports_only_required_failures() ->
         anyhow::bail!("injected costume failure")
     })?;
     let mut state = Selected {
-        pending: Some(Pending::Cpu {
-            key: key.clone(),
-            task,
-        }),
+        pending: Some((key.clone(), Pending::Cpu(task))),
         ..Default::default()
     };
     state
@@ -131,7 +128,7 @@ fn admission_preserves_the_in_flight_job_and_reports_only_required_failures() ->
     for _ in 0..3 {
         assert!(!state.ready(&required)?);
         assert!(
-            matches!(&state.pending, Some(Pending::Cpu { key: pending, task }) if *pending == key && !task.cancelled.load(Ordering::Relaxed))
+            matches!(&state.pending, Some((pending, Pending::Cpu(task))) if *pending == key && !task.cancelled.load(Ordering::Relaxed))
         );
     }
     assert!(state.ready(&BTreeSet::new())?);

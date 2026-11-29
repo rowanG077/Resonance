@@ -1,6 +1,8 @@
 //! GPU-composited portrait canvases and bitmap text for the separate skit scene.
 use super::*;
 use anyhow::ensure;
+use bevy::platform::collections::HashMap;
+use bevy::render::render_resource::TextureId;
 use bevy::render::{
     Render, RenderApp,
     extract_component::{ExtractComponent, ExtractComponentPlugin},
@@ -11,7 +13,8 @@ use bevy::render::{
 };
 use resonance_content::skit::document::portraits::{PixelRun as Run, pixel_runs};
 use resonance_content::skit::{MAX_PORTRAITS, PortraitAsset, PortraitTile, SkitCatalog};
-use std::sync::Arc;
+use resonance_events::skit::{Portrait, Scene};
+use resonance_game::skit::Playback;
 #[path = "field_ui_skit/preview.rs"]
 mod preview;
 pub use preview::preview_skit;
@@ -44,39 +47,29 @@ fn composite(
     queue: Res<RenderQueue>,
     // The block map last copied into each canvas, and the texture it went to:
     // a canvas recreated by the renderer is painted again.
-    mut copied: Local<
-        bevy::platform::collections::HashMap<
-            AssetId<Image>,
-            (u64, bevy::render::render_resource::TextureId),
-        >,
-    >,
+    mut copied: Local<HashMap<AssetId<Image>, (u64, TextureId)>>,
 ) {
     copied.retain(|target, _| compositions.iter().any(|c| c.target == *target));
     let mut encoder = None;
     for composition in &compositions {
-        let current = images
-            .get(composition.target)
-            .map(|image| (composition.generation, image.texture.id()));
-        if current.is_some() && copied.get(&composition.target) == current.as_ref() {
+        let Some(target) = images.get(composition.target) else {
+            continue;
+        };
+        let current = (composition.generation, target.texture.id());
+        if copied.get(&composition.target) == Some(&current) {
             continue;
         }
         // Wait until the canvas and every source are the textures this block
         // map was planned for; an image may be uploaded a frame later.
-        let matches = |image: &GpuImage, size: Option<[u32; 2]>| {
-            let descriptor = &image.texture_descriptor;
-            descriptor.format == composition.format
-                && size.is_none_or(|size| [descriptor.size.width, descriptor.size.height] == size)
-        };
-        let Some(target) = images
-            .get(composition.target)
-            .filter(|image| matches(image, Some(composition.size)))
-        else {
+        let matches = |image: &GpuImage| image.texture_descriptor.format == composition.format;
+        let size = target.texture_descriptor.size;
+        if !matches(target) || [size.width, size.height] != composition.size {
             continue;
-        };
+        }
         let Some(sources) = composition
             .sources
             .iter()
-            .map(|source| images.get(*source).filter(|image| matches(image, None)))
+            .map(|source| images.get(*source).filter(|image| matches(image)))
             .collect::<Option<Vec<_>>>()
         else {
             continue;
@@ -99,10 +92,7 @@ fn composite(
                 },
             );
         }
-        copied.insert(
-            composition.target,
-            (composition.generation, target.texture.id()),
-        );
+        copied.insert(composition.target, current);
     }
     if let Some(encoder) = encoder {
         queue.submit([encoder.finish()]);
@@ -114,24 +104,34 @@ struct Canvas {
     image: Handle<Image>,
     surface: Handle<Surface>,
     layout: Option<([u32; 2], TextureFormat)>,
+    shown: Option<Selection>,
 }
 
 #[derive(Clone)]
 pub(super) struct Artwork {
     images: BTreeMap<u32, Arc<[Handle<Image>]>>,
-    shown: Option<Vec<Selection>>,
+    shown: Option<usize>,
     canvases: Vec<Canvas>,
     generation: u64,
     font: Handle<Surface>,
     pub layers: Vec<Layer>,
-    pub warm: Vec<Layer>,
 }
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone)]
 struct Selection {
     slot: u8,
     resource: u32,
     sources: Arc<[Handle<Image>]>,
     tiles: Vec<PortraitTile>,
+}
+impl Canvas {
+    fn shows(&self, slot: u8, portrait: &Portrait, sources: &[Handle<Image>]) -> bool {
+        self.shown.as_ref().is_some_and(|s| {
+            s.slot == slot
+                && s.resource == portrait.resource
+                && s.sources.as_ref() == sources
+                && s.tiles == portrait.tiles
+        })
+    }
 }
 impl Artwork {
     pub fn new(
@@ -153,6 +153,7 @@ impl Artwork {
                 image,
                 surface,
                 layout: None,
+                shown: None,
             });
         }
         Self {
@@ -162,17 +163,16 @@ impl Artwork {
             generation: 0,
             font: font.clone(),
             layers: Vec::new(),
-            warm: Vec::new(),
         }
     }
 
     /// Keep images for each active resource resident as its expressions cycle.
-    fn selection(
+    fn selection<'a>(
         &mut self,
-        playback: &resonance_game::skit::Playback,
+        playback: &'a Playback,
         images: &Assets<Image>,
         server: &AssetServer,
-    ) -> Result<Option<Vec<Selection>>> {
+    ) -> Result<Option<(&'a Scene, &'a SkitCatalog)>> {
         let scene = playback
             .events
             .world
@@ -181,8 +181,7 @@ impl Artwork {
             .context("skit has no portrait scene")?;
         let catalog = portrait_catalog(playback)?;
         let mut ready = true;
-        let mut selected = Vec::with_capacity(scene.portraits.len());
-        for (&slot, portrait) in &scene.portraits {
+        for portrait in scene.portraits.values() {
             let asset = catalog
                 .portraits
                 .get(&portrait.resource)
@@ -197,36 +196,42 @@ impl Artwork {
             for handle in sources.iter() {
                 ready &= crate::field_view::image_ready(server, images, handle)?;
             }
-            selected.push(Selection {
-                slot,
-                resource: portrait.resource,
-                sources: sources.clone(),
-                tiles: portrait.tiles.clone(),
-            });
         }
-        Ok(ready.then_some(selected))
+        Ok(ready.then_some((scene, catalog)))
+    }
+
+    fn reset(&mut self) {
+        self.images.clear();
+        self.shown = None;
+        for canvas in &mut self.canvases {
+            canvas.shown = None;
+        }
     }
 
     pub fn ready_for_update(
         &mut self,
-        playback: Option<&resonance_game::skit::Playback>,
+        playback: Option<&Playback>,
         images: &Assets<Image>,
         server: &AssetServer,
     ) -> Result<bool> {
         let Some(playback) = playback else {
-            self.images.clear();
-            self.shown = None;
+            self.reset();
             return Ok(true);
         };
-        let Some(next) = self.selection(playback, images, server)? else {
+        let Some((scene, _)) = self.selection(playback, images, server)? else {
             return Ok(false);
         };
         // Live playback streams only active poses. The preview keeps the
         // selected skit's captured images resident for backwards stepping.
         self.images
-            .retain(|id, _| next.iter().any(|p| p.resource == *id));
+            .retain(|id, _| scene.portraits.values().any(|p| p.resource == *id));
         // A newly loaded one-tick frame must be drawn before its script can advance.
-        Ok(self.shown.as_ref() == Some(&next))
+        Ok(self.shown == Some(scene.portraits.len())
+            && self
+                .canvases
+                .iter()
+                .zip(&scene.portraits)
+                .all(|(c, (&slot, p))| c.shows(slot, p, &self.images[&p.resource])))
     }
     pub fn prepare(&mut self, commands: &mut Commands) {
         if !self.layers.is_empty() {
@@ -236,17 +241,17 @@ impl Artwork {
         let mut allocate = |material, depth| Layer::new(material, depth, commands);
         self.layers.push(allocate(self.font.clone(), 4.));
         self.layers.push(allocate(self.font.clone(), 9.));
-        for (index, canvas) in self.canvases.iter().enumerate() {
+        for (index, canvas) in self.canvases.iter_mut().enumerate() {
+            canvas.shown = None;
             self.layers
                 .push(allocate(canvas.surface.clone(), 5. + index as f32 * 0.1));
-            self.warm.push(allocate(canvas.surface.clone(), 4.));
         }
     }
     #[allow(clippy::too_many_arguments)] // Scene, layout and the drawing resources it updates.
     pub fn render(
         &mut self,
-        playback: Option<&resonance_game::skit::Playback>,
-        future: Option<(&resonance_game::skit::Playback, f32)>,
+        playback: Option<&Playback>,
+        future: Option<(&Playback, f32)>,
         font: &BitmapFont,
         resolution: crate::Resolution,
         commands: &mut Commands,
@@ -255,79 +260,53 @@ impl Artwork {
         server: &AssetServer,
     ) -> Result<bool> {
         let Some(playback) = playback else {
-            self.images.clear();
-            self.shown = None;
+            self.reset();
             for layer in &mut self.layers {
                 commands.entity(layer.entity).remove::<Composition>();
                 layer.show(false, commands);
             }
             return Ok(true);
         };
-        let Some(selected) = self.selection(playback, images, server)? else {
+        let Some((scene, catalog)) = self.selection(playback, images, server)? else {
             return Ok(false);
         };
         ensure!(
             self.layers.len() == MAX_PORTRAITS + 2,
             "skit rendering was not prepared"
         );
-        let scene = playback
-            .events
-            .world
-            .skit
-            .as_ref()
-            .context("skit has no portrait scene")?;
-        let catalog = portrait_catalog(playback)?;
         ensure!(
             scene.portraits.len() <= MAX_PORTRAITS,
             "too many skit portraits to render"
         );
         let tick = playback.events.tick();
         let future = future.filter(|(p, _)| p.key == playback.key);
-        let next_scene = future.and_then(|(p, a)| {
-            p.events
-                .world
-                .skit
-                .as_ref()
-                .map(|s| (s, p.events.tick(), a))
-        });
-        let fade = |start: u32, rate: u32, cap: u32| {
-            let value = ((tick.saturating_sub(start) + 1) * rate).min(cap) as f32;
-            next_scene.map_or(value, |(_, t, a)| {
-                value + (((t.saturating_sub(start) + 1) * rate).min(cap) as f32 - value) * a
-            }) / 255.
+        let next_scene =
+            future.and_then(|(p, a)| Some((p.events.world.skit.as_ref()?, p.events.tick(), a)));
+        let fade = |start, rate: u32, cap| {
+            let sample = |tick: u32| ((tick.saturating_sub(start) + 1) * rate).min(cap) as f32;
+            let value = sample(tick);
+            next_scene.map_or(value, |(_, t, a)| value + (sample(t) - value) * a) / 255.
         };
         let rect @ [left, _, right, _] = resolution.ui_rect();
-        let mut background = Batch::default();
-        background.quad(rect, [0.5; 4], [0., 0., 0., 0.5]);
+        let background = Batch::single(rect, [0.5; 4], [0., 0., 0., 0.5]);
         self.layers[0].publish_ref(&background, [font.width, font.height], commands);
         let mut text = Batch::default();
         if let Some(start) = scene.panel_started {
             let opacity = fade(start, 4, 144);
             text.quad([left, 384., right, 468.], [0.5; 4], [0., 0., 0., opacity]);
         }
-        centered(
-            &mut text,
-            font,
-            &playback.title,
-            34.,
-            25.,
-            fade(0, 4, 255),
-            false,
-        )?;
-        let lines: Vec<_> = scene.subtitle.split('\n').collect();
-        let top = if lines.len() == 1 { 402. } else { 392. };
+        let title = &playback.title;
+        centered(&mut text, font, title, 34., 25., fade(0, 4, 255), false)?;
+        let top = if scene.subtitle.contains('\n') {
+            392.
+        } else {
+            402.
+        };
         let alpha = fade(scene.subtitle_started, 8, 255);
-        for (i, line) in lines.iter().enumerate() {
+        for (i, line) in scene.subtitle.split('\n').enumerate() {
             let first = text.positions.len();
-            centered(
-                &mut text,
-                font,
-                line,
-                top + i as f32 * 21.,
-                21.,
-                alpha,
-                true,
-            )?;
+            let y = top + i as f32 * 21.;
+            centered(&mut text, font, line, y, 21., alpha, true)?;
             let positions = &mut text.positions[first..];
             // A line break occupies one blank glyph before the following text.
             if i > 0 {
@@ -339,19 +318,21 @@ impl Artwork {
             fit_subtitle_line(positions, left - 320., right - 320.);
         }
         self.layers[1].publish_ref(&text, [font.width, font.height], commands);
-        for (index, layer) in self.layers[2..].iter_mut().enumerate() {
-            let Some(portrait) = scene.portraits.values().nth(index) else {
+        let mut portraits = scene.portraits.iter();
+        for (layer, canvas) in self.layers[2..].iter_mut().zip(&mut self.canvases) {
+            let Some((&slot, portrait)) = portraits.next() else {
+                canvas.shown = None;
                 commands.entity(layer.entity).remove::<Composition>();
                 layer.show(false, commands);
                 continue;
             };
-            let selection = &selected[index];
-            if self.shown.as_ref().and_then(|shown| shown.get(index)) != Some(selection) {
-                let canvas = &mut self.canvases[index];
-                let asset = &catalog.portraits[&portrait.resource];
-                let format = source_format(asset, &selection.sources, images)?;
-                let size = std::array::from_fn(|axis| asset.size[axis] * asset.scale[axis]);
-                let runs = tile_runs(asset, &selection.tiles, format)?;
+            let resource = portrait.resource;
+            let sources = &self.images[&resource];
+            if !canvas.shows(slot, portrait, sources) {
+                let asset = &catalog.portraits[&resource];
+                let format = source_format(asset, sources, images)?;
+                let size = from_fn(|axis| asset.size[axis] * asset.scale[axis]);
+                let runs = tile_runs(asset, &portrait.tiles, format)?;
                 if canvas.layout != Some((size, format)) {
                     // Give the new layout its own image so the material cannot
                     // keep the previous texture bound.
@@ -360,10 +341,7 @@ impl Artwork {
                     let mut surface = materials
                         .get_mut(&canvas.surface)
                         .context("portrait material is absent")?;
-                    surface.source = canvas.image.clone();
-                    surface.sampling = canvas.image.clone();
-                    surface.frame_mask = canvas.image.clone();
-                    surface.color_mask = canvas.image.clone();
+                    surface.rebind(&canvas.image, &canvas.image);
                 }
                 self.generation += 1;
                 commands.entity(layer.entity).insert(Composition {
@@ -371,33 +349,31 @@ impl Artwork {
                     generation: self.generation,
                     size,
                     format,
-                    sources: selection.sources.iter().map(Handle::id).collect(),
+                    sources: sources.iter().map(Handle::id).collect(),
                     runs: runs.into(),
+                });
+                canvas.shown = Some(Selection {
+                    slot,
+                    resource,
+                    sources: sources.clone(),
+                    tiles: portrait.tiles.clone(),
                 });
             }
             let next = next_scene.and_then(|(s, _, a)| {
                 s.portraits
-                    .get(&selection.slot)
+                    .get(&slot)
                     .filter(|p| p.resource == portrait.resource)
                     .map(|p| (p, a))
             });
-            let smooth = |v: f32, target: &dyn Fn(&resonance_events::skit::Portrait) -> f32| {
-                next.map_or(v, |(p, a)| v + (target(p) - v) * a)
+            let smooth = |sample: &dyn Fn(&Portrait) -> f32| {
+                let v = sample(portrait);
+                next.map_or(v, |(p, a)| v + (sample(p) - v) * a)
             };
-            let [x, y] = std::array::from_fn(|i| {
-                smooth(portrait.drawn_position[i], &|p| p.drawn_position[i])
-            });
-            let [w, h] = std::array::from_fn(|i| {
-                smooth(portrait.size[i] * portrait.scale, &|p| p.size[i] * p.scale)
-            });
-            let mut batch = Batch::default();
-            let mut color = std::array::from_fn(|i| smooth(portrait.color[i], &|p| p.color[i]));
-            color[3] = smooth(portrait.opacity, &|p| p.opacity);
-            batch.quad(
-                [x - w / 2., y - h / 2., x + w / 2., y + h / 2.],
-                [0., 0., 1., 1.],
-                color,
-            );
+            let position @ [x, y] = from_fn(|i| smooth(&|p| p.drawn_position[i]));
+            let size = from_fn(|i| smooth(&|p| p.size[i] * p.scale));
+            let mut color = from_fn(|i| smooth(&|p| p.color[i]));
+            color[3] = smooth(&|p| p.opacity);
+            let mut batch = Batch::single(super::centered(position, size), [0., 0., 1., 1.], color);
             let angle = next.map_or(portrait.angle, |(p, a)| {
                 portrait.angle + ((p.angle - portrait.angle + 180.).rem_euclid(360.) - 180.) * a
             });
@@ -410,12 +386,12 @@ impl Artwork {
             }
             layer.publish_ref(&batch, [1, 1], commands);
         }
-        self.shown = Some(selected);
+        self.shown = Some(scene.portraits.len());
         Ok(true)
     }
 }
 
-fn portrait_catalog(playback: &resonance_game::skit::Playback) -> Result<&SkitCatalog> {
+fn portrait_catalog(playback: &Playback) -> Result<&SkitCatalog> {
     playback
         .events
         .resources()
@@ -467,7 +443,7 @@ fn source_format(
             .texture_descriptor;
         ensure!(
             [descriptor.size.width, descriptor.size.height]
-                == std::array::from_fn(|axis| source.size[axis] * asset.scale[axis])
+                == from_fn(|axis| source.size[axis] * asset.scale[axis])
                 && *format.get_or_insert(descriptor.format) == descriptor.format,
             "portrait image {} differs from its portrait's resolution or texture format",
             source.image
@@ -494,12 +470,7 @@ fn tile_runs(
 // The centering pass and the glyph quads use different advances. Keep the
 // original placement when it fits, and squeeze only lines wider than the view.
 fn fit_subtitle_line(positions: &mut [[f32; 3]], left: f32, right: f32) {
-    let mut min = f32::INFINITY;
-    let mut max = f32::NEG_INFINITY;
-    for &[x, ..] in positions.iter() {
-        min = min.min(x);
-        max = max.max(x);
-    }
+    let (min, max) = horizontal_extent(positions);
     if min >= left && max <= right {
         return;
     }
@@ -520,53 +491,9 @@ pub(super) fn centered(
     alpha: f32,
     subtitle: bool,
 ) -> Result<()> {
-    let glyphs = text
-        .chars()
-        .map(|c| {
-            Ok((
-                c,
-                font.glyphs
-                    .get(&c)
-                    .with_context(|| format!("uncooked skit glyph {c:?}"))?,
-            ))
-        })
-        .collect::<Result<Vec<_>>>()?;
-    // Single-byte text measurement looks ahead one character, including the
-    // trailing blank. Drawing still advances by the current glyph's width.
-    let width: f32 = glyphs
-        .iter()
-        .enumerate()
-        .map(|(i, (c, glyph))| {
-            let narrow = resonance_content::font::is_single_byte(*c);
-            let glyph = if narrow {
-                glyphs
-                    .get(i + 1)
-                    .map(|(_, g)| *g)
-                    .unwrap_or(&font.glyphs[&' '])
-            } else {
-                *glyph
-            };
-            if subtitle {
-                (glyph.advance as f32 * if narrow { 13. / 21. } else { height / 25. }).trunc()
-                    + f32::from(narrow)
-            } else {
-                (glyph.advance as f32 * if narrow { 13. / 17. } else { height / 25. }).trunc() - 1.
-            }
-        })
-        .sum();
-    let mut x = 320. - (width / 2.).trunc();
-    for (c, glyph) in glyphs {
-        let narrow = resonance_content::font::is_single_byte(c);
-        let [u, v, w, h] = glyph.rect.map(|v| v as f32);
-        let glyph_width = if narrow { 13. } else { height };
-        batch.quad(
-            [x, y, x + glyph_width, y + height],
-            [u, v, u + w, v + h],
-            [1., 1., 1., alpha],
-        );
-        x += (glyph.advance as f32 * if narrow { 13. / 17. } else { height / 25. }).trunc() - 1.;
-    }
-    Ok(())
+    let printer = bitmap_text::Caption::Skit(font, subtitle);
+    let x = 320. - (printer.width(text, height)? / 2.).trunc();
+    printer.draw(batch, text, [x, y], height, alpha)
 }
 
 #[cfg(test)]

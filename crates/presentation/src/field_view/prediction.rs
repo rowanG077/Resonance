@@ -351,17 +351,19 @@ impl Prediction {
             .then_some(next)
     }
 
+    pub fn future(&self) -> Option<(&resonance_events::GameWorld, f32)> {
+        Some((&self.field()?.events.world, self.alpha))
+    }
     pub fn camera_transform(&self, current: &CameraRig) -> Transform {
         let from = super::camera_transform(current);
         let Some(next) = self.camera(current) else {
             return from;
         };
-        let to = super::camera_transform(next);
-        Transform {
-            translation: from.translation.lerp(to.translation, self.alpha),
-            rotation: from.rotation.slerp(to.rotation, self.alpha),
-            ..from
-        }
+        crate::sparse_animation::affine::interpolate(
+            from,
+            super::camera_transform(next),
+            self.alpha,
+        )
     }
 
     pub fn camera_fov(&self, current: &CameraRig) -> f32 {
@@ -449,6 +451,18 @@ pub(super) fn title(
     }
 }
 
+pub(crate) fn view(
+    world: &resonance_events::GameWorld,
+    prediction: Option<&Prediction>,
+) -> Transform {
+    let Some(camera) = &world.field_camera else {
+        return Transform::IDENTITY;
+    };
+    prediction.map_or_else(
+        || super::camera_transform(camera),
+        |p| p.camera_transform(camera),
+    )
+}
 /// Follow short periodic scrolls. Callers must identify scroll channels first:
 /// a small delta can also be an atlas-row change and must remain discrete.
 pub(crate) fn uv_offsets(from: Vec4, to: Vec4, alpha: f32) -> Vec4 {

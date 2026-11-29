@@ -78,10 +78,8 @@ pub(super) fn update(world: &mut World) {
     };
     let current;
     let result = if let Some(pending) = world.get_resource::<Pending>() {
-        let result = match pending.poll() {
-            Ok(None) => return,
-            Ok(Some(ready)) => ready,
-            Err(error) => Err(error),
+        let Some(result) = pending.result() else {
+            return;
         };
         current = library.clone();
         world.remove_resource::<Pending>();
@@ -304,13 +302,7 @@ fn prepare(world: &World, previous: Library, text: String, audio: String) -> Res
         let bank = session.audio_assets();
         match &session.scene {
             new_game::Scene::Field(scene) => {
-                let package = &scene.package;
-                field = Some((
-                    package.files.clone(),
-                    package.assets.key.clone(),
-                    package.assets.overlays.clone(),
-                    bank.clone(),
-                ));
+                field = Some((scene.package.clone(), bank.clone()));
             }
             new_game::Scene::World(scene, _) => {
                 let mut assets = scene.session.events.persistent_assets()?;
@@ -375,11 +367,16 @@ fn prepare(world: &World, previous: Library, text: String, audio: String) -> Res
         })?;
         let title_menus = loading::startup::Common::menu_scripts(Some(&common), &title.0)?;
         let mut overlays = Vec::new();
-        let scene = if let Some((files, key, banks, previous)) = field {
-            let (files, bank) = recapture(capture.view(), &files, &cancelled, |snapshot| {
-                overlays =
-                    crate::field_ui::OverlayChange::capture(&banks, &files, snapshot, formats)?;
-                let definition = snapshot.capture_resource(&key)?;
+        let scene = if let Some((package, previous)) = field {
+            let files = &package.files;
+            let (files, bank) = recapture(capture.view(), files, &cancelled, |snapshot| {
+                overlays = crate::field_ui::OverlayChange::capture(
+                    &package.assets.overlays,
+                    files,
+                    snapshot,
+                    formats,
+                )?;
+                let definition = snapshot.capture_resource(&package.assets.key)?;
                 let mut bank = cache.audio.capture_named(
                     &definition.audio,
                     snapshot,
@@ -435,18 +432,11 @@ fn prepare(world: &World, previous: Library, text: String, audio: String) -> Res
 }
 
 fn apply(world: &mut World, prepared: Prepared) -> Result<()> {
-    let Prepared {
-        library,
-        replacements,
-        common,
-        audio,
-        ui,
-        overlays,
-        title: (title, title_audio),
-        title_menus,
-        title_art,
-        scene,
-    } = prepared;
+    let library = prepared.library;
+    let scene = prepared.scene;
+    let (title, title_audio) = prepared.title;
+    let title_menus = prepared.title_menus;
+    let common = prepared.common;
     ensure!(
         matches!(scene, Scene::Title) != world.contains_resource::<new_game::Session>(),
         "scene changed during language switch"
@@ -529,7 +519,7 @@ fn apply(world: &mut World, prepared: Prepared) -> Result<()> {
     if let Some(selector) = selector {
         world.insert_resource(selector);
     }
-    if let Some(art) = title_art {
+    if let Some(art) = prepared.title_art {
         let visibility = if world.contains_resource::<new_game::Session>() {
             Visibility::Hidden
         } else {
@@ -560,13 +550,13 @@ fn apply(world: &mut World, prepared: Prepared) -> Result<()> {
     world.resource_mut::<loading::Resident>().change_language(
         library.clone(),
         common,
-        audio,
+        prepared.audio,
         files,
     );
     // Redirected overlay images load from the newly installed field snapshot.
-    crate::field_effects::change_language(world, &overlays);
-    ui.install(world, &library, &overlays);
-    for (handle, mut replacement) in replacements {
+    crate::field_effects::change_language(world, &prepared.overlays);
+    prepared.ui.install(world, &library, &prepared.overlays);
+    for (handle, mut replacement) in prepared.replacements {
         if let Some(mut image) = world.resource_mut::<Assets<Image>>().get_mut(&handle) {
             // Preserve each live material's sampling and residency settings.
             replacement.sampler = image.sampler.clone();

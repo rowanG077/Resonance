@@ -3,14 +3,16 @@ use super::*;
 use crate::materials::TitleOutput;
 use crate::native::{DistanceFog, MeshMaterial2d};
 use crate::{Events, Menu, PendingAudio, PendingInput, audio, new_game, saves};
+use crate::{game_over, loading};
 use resonance_events::session_screen::Target;
+use std::sync::atomic::Ordering;
 
 #[derive(Resource)]
 pub(crate) struct Title {
     pub events: Option<resonance_events::EventRuntime>,
     pub audio: Option<audio::PlaybackAssets>,
-    pub files: Option<std::sync::Arc<resonance_content::prepared::Files>>,
-    pub menu_scripts: std::sync::Arc<resonance_game::menu::script::Catalog>,
+    pub files: Option<Arc<Files>>,
+    pub menu_scripts: Arc<resonance_game::menu::script::Catalog>,
 }
 
 #[derive(Resource)]
@@ -43,7 +45,7 @@ pub(crate) fn update(world: &mut World) {
         return;
     }
     let result = match target {
-        Target::Title => return_to_title(world, false),
+        Target::Title => enter_title(world, TitleEntry::Return),
         Target::GameOver => show_game_over(world),
         Target::Credits => super::credits::start(world),
     };
@@ -60,26 +62,24 @@ fn reset_input(world: &mut World) {
         .consume();
 }
 
-fn retire_session(world: &mut World) {
+pub(crate) fn cancel_session(world: &mut World) {
     crate::overworld::warm::Candidate::abort(world);
     if let Some(mut session) = world.remove_resource::<new_game::Session>() {
         session.events_mut().cancel();
     }
-    world.remove_resource::<crate::loading::Pending>();
-    world.remove_resource::<crate::loading::FieldPending>();
-    world.remove_resource::<crate::loading::WorldPending>();
+}
+fn retire_session(world: &mut World) {
+    cancel_session(world);
+    world.remove_resource::<loading::Pending>();
+    world.remove_resource::<loading::FieldPending>();
+    world.remove_resource::<loading::WorldPending>();
     world.remove_resource::<new_game::Request>();
     world.remove_resource::<new_game::TransitionFailure>();
     saves::title::retire(world);
     crate::field_audio::retire(world);
-    TitleOutput::update(
-        &mut world.resource_mut::<Assets<TitleOutput>>(),
-        |brightness| *brightness = Vec4::X,
-    );
-    let resident = world.resource::<crate::loading::Resident>();
-    resident
-        .active
-        .store(false, std::sync::atomic::Ordering::Release);
+    TitleOutput::update(&mut world.resource_mut(), |b| *b = Vec4::X);
+    let resident = world.resource::<loading::Resident>();
+    resident.active.store(false, Ordering::Release);
     *resident.files.write().unwrap() = None;
     if let Some(mut controls) = world.get_resource_mut::<crate::testing::Controls>() {
         *controls = default();
@@ -99,11 +99,21 @@ pub(crate) fn retire(world: &mut World) {
     }
 }
 
-fn return_to_title(world: &mut World, load: bool) -> Result<()> {
+#[derive(PartialEq)]
+pub(crate) enum TitleEntry {
+    Return,
+    Load,
+    Recover,
+}
+
+pub(crate) fn enter_title(world: &mut World, entry: TitleEntry) -> Result<()> {
+    // Build the new event lifetime before cancelling the failed field.
+    let recovery = entry == TitleEntry::Recover;
     let title = world.resource::<Title>();
     let session = resonance_game::TitleSession {
         has_saves: saves::has_saves(world),
-        reveal_requested: true,
+        reveal_requested: !recovery,
+        sound_test: recovery && world.resource::<Menu>().0.sound_test,
         ..default()
     };
     let ui = crate::battle::MenuMemory::retained(world);
@@ -112,31 +122,47 @@ fn return_to_title(world: &mut World, load: bool) -> Result<()> {
         .events
         .as_ref()
         .map(resonance_events::EventRuntime::fresh)
-        .transpose()?;
+        .transpose();
     let audio = title.audio.clone();
     let files = title.files.clone();
-    retire_session(world);
-    *world
-        .resource::<crate::loading::Resident>()
-        .files
-        .write()
-        .unwrap() = files;
-    retire(world);
+    let events = if recovery {
+        let events = crate::diagnostics::policy(world)
+            .attempt("title return script", events)?
+            .flatten();
+        game_over::retire_defeat(world, audio);
+        events
+    } else {
+        let events = events?;
+        retire_session(world);
+        retire(world);
+        world.insert_resource(PendingAudio(audio));
+        events
+    };
+    let resident = world.resource::<loading::Resident>();
+    *resident.files.write().unwrap() = files;
+    resident.active.store(false, Ordering::Release);
     world.insert_resource(selector);
     world.insert_resource(Menu(session));
-    world.insert_resource(PendingAudio(audio));
     if let Some(events) = events {
         world.insert_resource(Events(events));
     }
     crate::scene::resume_title(world);
-    let entities: Vec<_> = world
-        .query_filtered::<Entity, Or<(With<crate::TitleQuad>, With<crate::scene::PartRoot>)>>()
-        .iter(world)
-        .collect();
-    for entity in entities {
-        world.entity_mut(entity).insert(Visibility::Inherited);
+    use crate::{TitleQuad, glow::GlowMesh, scene::PartRoot};
+    if recovery {
+        type Roots = Or<(With<TitleQuad>, With<PartRoot>, With<GlowMesh>)>;
+        for mut visibility in world
+            .query_filtered::<&mut Visibility, Roots>()
+            .iter_mut(world)
+        {
+            *visibility = Visibility::Inherited;
+        }
+    } else {
+        let mut titles = world.query_filtered::<Entity, Or<(With<TitleQuad>, With<PartRoot>)>>();
+        for entity in titles.iter(world).collect::<Vec<_>>() {
+            world.entity_mut(entity).insert(Visibility::Inherited);
+        }
     }
-    if world.contains_resource::<crate::title_field::Scene>() {
+    if recovery || world.contains_resource::<crate::title_field::Scene>() {
         let projection =
             crate::title_field::projection(world.resource::<crate::display::Display>().0.aspect());
         for (mut camera, mut fog) in world
@@ -147,7 +173,7 @@ fn return_to_title(world: &mut World, load: bool) -> Result<()> {
             *fog = DistanceFog::default();
         }
     }
-    if load {
+    if entry == TitleEntry::Load {
         world.insert_resource(saves::title::TitleMenu::open(
             world,
             resonance_game::TitleAction::Load,
@@ -160,7 +186,7 @@ fn game_over_text(
     font: &BitmapFont,
     art: &resonance_content::game_over::Art,
     selected: usize,
-) -> Result<crate::field_ui::UiGeometry> {
+) -> Result<UiGeometry> {
     let mut batch = Batch::default();
     for (i, text) in art.choices.iter().enumerate() {
         skit::centered(
@@ -178,14 +204,13 @@ fn game_over_text(
 }
 
 fn show_game_over(world: &mut World) -> Result<()> {
-    let files = world
-        .resource::<crate::loading::Resident>()
+    let resident = world.resource::<loading::Resident>();
+    let files = resident
         .files
         .read()
         .unwrap()
-        .as_ref()
+        .as_deref()
         .context("game-over needs prepared scene resources")?
-        .as_ref()
         .clone();
     let data = resonance_game::game_over::Assets::from_prepared(files)?;
     let background = if let Some(art) = world
@@ -196,9 +221,7 @@ fn show_game_over(world: &mut World) -> Result<()> {
     } else {
         let formats = world
             .get_resource::<bevy::image::CompressedImageFormatSupport>()
-            .map_or(bevy::image::CompressedImageFormats::NONE, |formats| {
-                formats.0
-            });
+            .map_or(CompressedImageFormats::NONE, |formats| formats.0);
         let image = GameOverArt::background(&data, formats)?;
         world.resource_mut::<Assets<Image>>().add(image)
     };
@@ -206,41 +229,19 @@ fn show_game_over(world: &mut World) -> Result<()> {
     let art = data.art;
     let image = font_image(world, &font.texture)?;
     let geometry = game_over_text(&font, &art, 0)?;
-    let material = world.resource_mut::<Assets<Surface>>().add(Surface {
-        source: image.clone(),
-        sampling: image.clone(),
-        frame_mask: image.clone(),
-        color_mask: image,
-        coverage: Coverage::default(),
-        interpolation: UiInterpolation::Center,
-        opaque: false,
-        additive: false,
-        texture_effect: Default::default(),
-    });
-    let quad = world.resource_mut::<Assets<Mesh>>().add(Rectangle::new(
-        resonance_content::WIDTH as f32,
-        resonance_content::HEIGHT as f32,
-    ));
-    let background = world
-        .resource_mut::<Assets<crate::materials::TitleText>>()
-        .add(crate::materials::TitleText {
-            source: background,
-            opacity_pulse: Vec4::X,
-        });
+    let mut surfaces = world.resource_mut::<Assets<Surface>>();
+    let [back, letters] =
+        [background, image].map(|image| MeshMaterial2d(surfaces.add(Surface::plain(image))));
     retire_session(world);
     let background = world
         .spawn((
-            Mesh2d(quad),
-            MeshMaterial2d(background),
+            Batch::screen(1.).geometry([1; 2]),
+            back,
             Transform::from_xyz(0., 0., 18.),
         ))
         .id();
     let text = world
-        .spawn((
-            geometry,
-            MeshMaterial2d(material),
-            Transform::from_xyz(0., 0., 19.),
-        ))
+        .spawn((geometry, letters, Transform::from_xyz(0., 0., 19.)))
         .id();
     world.insert_resource(GameOver {
         selected: 0,
@@ -274,8 +275,11 @@ fn advance(world: &mut World) {
         }
     }
     if input.accept {
-        let load = world.resource::<GameOver>().selected == 0;
-        if let Err(error) = return_to_title(world, load) {
+        let entry = match world.resource::<GameOver>().selected {
+            0 => TitleEntry::Load,
+            _ => TitleEntry::Return,
+        };
+        if let Err(error) = enter_title(world, entry) {
             crate::diagnostics::fatal(world, "Title return failed", error);
         }
     }

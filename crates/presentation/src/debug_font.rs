@@ -1,5 +1,66 @@
 //! Small dependency-free lettering for development overlays.
-pub(crate) fn glyph(c: char) -> [u8; 5] {
+use bevy::{
+    asset::RenderAssetUsages,
+    image::Image,
+    render::render_resource::{Extent3d, TextureDimension, TextureFormat},
+};
+
+/// CPU canvas for panels that must work before any game assets are loaded.
+pub(crate) struct Bitmap<const W: usize, const H: usize>(Vec<[u8; 4]>);
+
+impl<const W: usize, const H: usize> Bitmap<W, H> {
+    pub fn new(background: [u8; 4]) -> Self {
+        Self(vec![background; W * H])
+    }
+
+    pub fn put(&mut self, x: usize, y: usize, color: [u8; 4]) {
+        if x < W && y < H {
+            self.0[y * W + x] = color;
+        }
+    }
+
+    pub fn text(
+        &mut self,
+        [x, y]: [usize; 2],
+        text: &str,
+        color: [u8; 4],
+        scale: usize,
+        pitch: usize,
+    ) {
+        for (index, c) in text.chars().enumerate() {
+            for (column, bits) in glyph(c).into_iter().enumerate() {
+                let left = x + index * pitch + column * scale;
+                for row in 0..7 {
+                    if bits & (1 << row) == 0 {
+                        continue;
+                    }
+                    for dy in 0..scale {
+                        for dx in 0..scale {
+                            self.put(left + dx, y + row * scale + dy, color);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn image(self, usage: RenderAssetUsages) -> Image {
+        let size = Extent3d {
+            width: W as u32,
+            height: H as u32,
+            depth_or_array_layers: 1,
+        };
+        Image::new(
+            size,
+            TextureDimension::D2,
+            self.0.into_flattened(),
+            TextureFormat::Rgba8UnormSrgb,
+            usage,
+        )
+    }
+}
+
+fn glyph(c: char) -> [u8; 5] {
     match c {
         'A' => [126, 17, 17, 17, 126],
         'B' => [127, 73, 73, 73, 54],

@@ -255,9 +255,7 @@ pub(crate) struct GameFrames {
     feedback: Arc<Feedback<AtomicU32>>,
     stereo: bool,
     frame: u64,
-    channel: usize,
-    samples: [f32; 2],
-    active: bool,
+    right: Option<f32>,
     diagnostics: Diagnostics,
 }
 
@@ -283,9 +281,7 @@ impl GameFrames {
             feedback: audio.feedback.clone(),
             stereo: true,
             frame: 0,
-            channel: 0,
-            samples: [0.; 2],
-            active: false,
+            right: None,
             diagnostics: audio.assets.diagnostics.clone(),
         };
         if let Err(error) = frames.initialize(audio) {
@@ -307,7 +303,6 @@ impl GameFrames {
         let Some(requests) = self.diagnostics.attempt("title audio session", requests)? else {
             return Ok(());
         };
-        self.requests = Some(requests);
         if let Some(music) = &audio.assets.music {
             self.music = self.diagnostics.attempt(
                 "title music initialization",
@@ -319,12 +314,12 @@ impl GameFrames {
                 .diagnostics
                 .attempt("title cue initialization", Studio::new(bank.reverbs))?;
         }
-        self.active = true;
+        self.requests = Some(requests);
         Ok(())
     }
 
     pub fn stop(&mut self) {
-        self.active = false;
+        self.right = None;
         self.requests.take();
         self.music.take();
         self.studio.take();
@@ -382,26 +377,21 @@ impl GameFrames {
 impl Iterator for GameFrames {
     type Item = f32;
     fn next(&mut self) -> Option<f32> {
-        if !self.active {
-            return None;
-        }
-        if self.channel == 0 {
-            self.samples = match self.next_frame() {
-                Ok(samples) => samples,
-                Err(error) => {
-                    store_error(&self.feedback.error, &error);
-                    self.stop();
-                    return None;
-                }
-            };
-        }
-        let sample = self.samples[self.channel];
-        self.channel = (self.channel + 1) % 2;
-        if self.channel == 0 {
+        self.requests.as_ref()?;
+        if let Some(right) = self.right.take() {
             self.frame += 1;
             self.feedback.rendered.store(self.frame, Ordering::Relaxed);
+            return Some(right);
         }
-        Some(sample)
+        let [left, right] = self
+            .next_frame()
+            .inspect_err(|error| {
+                store_error(&self.feedback.error, error);
+                self.stop();
+            })
+            .ok()?;
+        self.right = Some(right);
+        Some(left)
     }
 }
 

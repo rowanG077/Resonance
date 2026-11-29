@@ -22,65 +22,130 @@ impl From<f32> for Advance {
     }
 }
 
-/// Stretch atlas glyphs with separate spacing and a vertical color gradient.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "Glyph dimensions, spacing, slant, and colors are independent drawing attributes."
-)]
-pub(super) fn italic(
-    batch: &mut Batch,
-    font: &BitmapFont,
-    label: &str,
-    [x, y]: [f32; 2],
-    [width, height]: [f32; 2],
-    advance: impl Into<Advance>,
-    skew: f32,
-    colors: [[u8; 4]; 2],
-) -> Result<()> {
-    let advance = advance.into();
-    let mut pen = x;
-    for (column, character) in label.chars().enumerate() {
-        if character == ' ' && !matches!(advance, Advance::Atlas(..)) {
-            if let Advance::Dialogue(width) = advance {
-                pen += (width / 2.).trunc();
-            }
-            continue;
+impl Batch {
+    /// Four corners use the same order as the authored color data: TL, TR, BL, BR.
+    pub(super) fn slanted(
+        &mut self,
+        rect: [f32; 4],
+        uv: [f32; 4],
+        skew: f32,
+        colors: [[u8; 4]; 4],
+    ) {
+        let start = self.positions.len();
+        self.quad(rect, uv, [1.; 4]);
+        self.positions[start][0] += skew;
+        self.positions[start + 1][0] += skew;
+        for (vertex, color) in [0, 1, 3, 2].into_iter().zip(colors) {
+            self.colors[start + vertex] = hud_color(color);
         }
-        let glyph = font
-            .glyphs
-            .get(&character)
-            .context("missing italic HUD glyph")?;
-        let left = match advance {
-            Advance::Fixed(width) => x + column as f32 * width,
-            Advance::Dialogue(width) => {
-                let left = pen;
-                pen += if resonance_content::font::uses_proportional_advance(character) {
-                    (glyph.advance as f32 * width / font.line_height as f32).trunc()
-                } else {
-                    width
-                };
-                left
-            }
-            Advance::Atlas(width, grid) => {
-                let left = pen;
-                pen += (glyph.advance * width / grid) as f32;
-                left
-            }
-        };
-        if character == ' ' {
-            continue;
-        }
-        party::slanted_quad(
-            batch,
-            [left, y, left + width, y + height],
-            glyph_uv(glyph.rect),
-            skew,
-            [colors[0], colors[0], colors[1], colors[1]],
-        );
     }
-    Ok(())
-}
 
+    /// A colored strip with separately feathered edges and optional slant.
+    pub(super) fn backdrop(
+        &mut self,
+        [left, top, right, bottom]: [f32; 4],
+        colors: [[u8; 4]; 4],
+        edge: f32,
+        skew: f32,
+    ) {
+        let clear = colors.map(|[r, g, b, _]| [r, g, b, 0]);
+        for (rect, colors) in [
+            ([left, top, right, bottom], colors),
+            (
+                [left + skew, top - edge, right + skew, top],
+                [clear[0], clear[1], colors[0], colors[1]],
+            ),
+            (
+                [left - skew, bottom, right - skew, bottom + edge],
+                [colors[2], colors[3], clear[2], clear[3]],
+            ),
+            (
+                [left - edge, top, left, bottom],
+                [clear[0], colors[0], clear[2], colors[2]],
+            ),
+            (
+                [right, top, right + edge, bottom],
+                [colors[1], clear[1], colors[3], clear[3]],
+            ),
+        ] {
+            self.strip(rect, skew, colors);
+        }
+    }
+
+    pub(super) fn strip(&mut self, rect: [f32; 4], skew: f32, colors: [[u8; 4]; 4]) {
+        self.slanted(rect, [0.5; 4], skew, colors);
+    }
+
+    /// Native-size atlas tile. Source and destination use the same extent.
+    pub(super) fn tile(&mut self, [x, y]: [f32; 2], [u, v, w, h]: [f32; 4], tint: [f32; 4]) {
+        self.quad([x, y, x + w, y + h], [u, v, u + w, v + h], tint);
+    }
+
+    pub(super) fn shadowed<A: Into<Advance> + Copy>(
+        &mut self,
+        font: &BitmapFont,
+        label: &str,
+        [x, y]: [f32; 2],
+        metrics: ([f32; 2], A, f32),
+        (offset, shadow): (f32, [u8; 4]),
+        colors: [[u8; 4]; 2],
+    ) -> Result<()> {
+        self.caption(font, label, [x + offset, y + offset], metrics, [shadow; 2])?;
+        self.caption(font, label, [x, y], metrics, colors)
+    }
+
+    /// A run uses one cell size, advance rule and horizontal shear.
+    pub(super) fn caption<A: Into<Advance>>(
+        &mut self,
+        font: &BitmapFont,
+        label: &str,
+        [x, y]: [f32; 2],
+        ([width, height], advance, skew): ([f32; 2], A, f32),
+        colors: [[u8; 4]; 2],
+    ) -> Result<()> {
+        let advance = advance.into();
+        let mut pen = x;
+        for (column, character) in label.chars().enumerate() {
+            if character == ' ' && !matches!(advance, Advance::Atlas(..)) {
+                if let Advance::Dialogue(width) = advance {
+                    pen += (width / 2.).trunc();
+                }
+                continue;
+            }
+            let glyph = font
+                .glyphs
+                .get(&character)
+                .context("missing italic HUD glyph")?;
+            let left = match advance {
+                Advance::Fixed(width) => x + column as f32 * width,
+                Advance::Dialogue(width) => {
+                    let left = pen;
+                    pen += if resonance_content::font::uses_proportional_advance(character) {
+                        (glyph.advance as f32 * width / font.line_height as f32).trunc()
+                    } else {
+                        width
+                    };
+                    left
+                }
+                Advance::Atlas(width, grid) => {
+                    let left = pen;
+                    pen += (glyph.advance * width / grid) as f32;
+                    left
+                }
+            };
+            if character == ' ' {
+                continue;
+            }
+            self.slanted(
+                [left, y, left + width, y + height],
+                glyph_uv(glyph.rect),
+                skew,
+                [colors[0], colors[0], colors[1], colors[1]],
+            );
+        }
+        Ok(())
+    }
+}
 pub(super) fn glyphs(
     batch: &mut Batch,
     font: &BitmapFont,

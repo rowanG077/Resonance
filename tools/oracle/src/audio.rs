@@ -6,13 +6,19 @@ use std::{fs::File, io::BufReader, path::Path};
 
 pub(crate) mod gaps;
 
-#[derive(Deserialize, Serialize)]
+#[derive(clap::Args, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Window {
+    #[arg(long)]
     pub reference_start_frame: u32,
+    #[arg(long)]
     pub actual_start_frame: u32,
+    #[arg(long)]
     pub frames: u32,
+    /// Absolute error in signed 16-bit PCM units.
+    #[arg(long, default_value_t = 0.)]
     pub tolerance: f64,
+    #[arg(long, default_value_t = 0.)]
     pub max_changed_fraction: f64,
 }
 

@@ -1,5 +1,5 @@
 //! Actor labels and screen feedback owned by presentation.
-use super::{Art, Batch, BattleFrame, BitmapFont, text};
+use super::{Art, Batch, BattleFrame, BitmapFont};
 use anyhow::{Context as _, Result};
 use bevy::math::Vec2;
 use resonance_battle::{ActorId, Side, conditions::ConditionLabel};
@@ -263,21 +263,16 @@ impl ActorLabel {
                     (u16::from(alpha) * 128 / 255) as u8
                 };
             }
-            super::party::slanted_quad(
-                solid,
+            solid.strip(
                 [strip[0], baseline - height, strip[1], baseline],
-                [0.5; 4],
                 skew,
                 backdrop,
             );
-            text::italic(
-                text_batch,
+            text_batch.caption(
                 &art.font,
                 line,
                 [text_left, baseline - height],
-                [GLYPH[0], height],
-                ADVANCE,
-                skew,
+                ([GLYPH[0], height], ADVANCE, skew),
                 colors,
             )?;
             if self.age <= ECHO_TICKS {
@@ -289,14 +284,15 @@ impl ActorLabel {
                 for color in &mut echo_colors {
                     color[3] = (u16::from(color[3]) * opacity / 255) as u8;
                 }
-                text::italic(
-                    text_batch,
+                text_batch.caption(
                     &art.font,
                     line,
                     [text_left, top],
-                    [GLYPH[0] + extra, GLYPH[1] + extra],
-                    ADVANCE + extra,
-                    (GLYPH[1] + extra) / 2.,
+                    (
+                        [GLYPH[0] + extra, GLYPH[1] + extra],
+                        ADVANCE + extra,
+                        (GLYPH[1] + extra) / 2.,
+                    ),
                     echo_colors,
                 )?;
             }
@@ -333,14 +329,11 @@ impl TpWarning {
             (tp, [-28., 0.], [16., 20.], 8.),
             ("XX", [2., 6.], [14., 14.], 6.),
         ] {
-            text::italic(
-                batch,
+            batch.caption(
                 font,
                 label,
                 [x + offset[0], y + offset[1]],
-                size,
-                14.,
-                skew,
+                (size, 14., skew),
                 [color; 2],
             )?;
         }

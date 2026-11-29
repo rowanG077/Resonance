@@ -150,95 +150,89 @@ macro_rules! update_surface {
 }
 pub(super) use update_surface;
 
-/// Unlit scene surface with an optional second, independently mapped texture.
-#[derive(Asset, TypePath, Debug, Clone, PartialEq)]
-// Authored ordering uses direct draws rather than wide unordered batches.
-// Bound per-draw texture tracking and fit the sampler arrays on native GPUs
-// whose limits cannot accommodate Bevy's 2,048-slot desktop default.
-pub struct TitleSurface {
-    pub color: Option<Handle<Image>>,
-    /// Share texture pixels while selecting a separately prepared sampler.
-    pub sampling: Option<Handle<Image>>,
-    pub multiply: Option<Handle<Image>>,
-    /// Battle dual-palette effects take RGB from `color` and alpha from `multiply`.
-    pub multiply_alpha_only: bool,
-    pub uv_offsets: Vec4,
-    pub uv_scales: Vec4,
-    /// Optional pixel rectangles (left, top, width, height) in the two images.
-    /// A rectangle maps local UVs to its own texels instead of the usual scale and offset.
-    pub uv_regions: [Option<[u32; 4]>; 2],
-    pub tint: Vec4,
-    /// Native RGB ambient bytes (64 is neutral); W enables unlit actor modulation.
-    pub ambient_color: Vec4,
-    pub toon_ramp: Option<Handle<Image>>,
-    /// World-space light position and channel strength (0..255).
-    pub field_light: Vec4,
-    pub shade_colors: [Vec4; 2],
-    pub scenery_lighting: SceneryLighting,
-    /// Scene fog: RGB color, depth start/end, and nonlinear exponent (zero is linear).
-    pub fog_color: Vec4,
-    pub fog_range: Vec4,
-    /// Use the field camera's native exponential fog curve.
-    pub field_fog: bool,
-    /// Native ambient channels are applied before byte-quantized toon shading.
-    pub ambient_scale: Vec3,
-    /// Apply the ambient tint's fourfold TEV gain before the toon palette.
-    pub ambient_modulation: bool,
-    pub vertex_color: bool,
-    pub additive_light: bool,
-    pub constant_color: bool,
-    /// Clamp the texture/color product before fog and framebuffer blending.
-    pub clamp_color: bool,
-    /// Apply particle opacity to byte-valued vertex alpha before interpolation.
-    pub vertex_alpha: bool,
-    /// Smallest covered alpha value, in byte units, after tinting.
-    pub alpha_cutoff: u8,
-    pub blend: Option<Blend>,
-    pub red_channel: bool,
-    pub depth_test: bool,
-    /// Preserve native LEQUAL for translucent battle geometry without writes.
-    pub depth_equal: bool,
-    pub depth_write: bool,
-    /// Clip body-attached battle particles at the arena floor without hiding them behind actors.
-    pub clip_below_floor: bool,
-    pub cull: resonance_content::CullFace,
+// Bindings and uniforms can change without creating pipelines. Declare each
+// option and its default once so every pipeline variant has a matching key.
+macro_rules! scene_surface {
+    (bindings { $($(#[$attr:meta])* $param:ident: $ty:ty = $init:expr,)* }
+     pipeline { $($(#[$doc:meta])* $field:ident: $state:ty = $default:expr,)* }) => {
+        /// Unlit scene surface with an optional second, independently mapped texture.
+        #[derive(Asset, TypePath, Debug, Clone, PartialEq)]
+        // Authored ordering uses direct draws rather than wide unordered batches.
+        // Bound per-draw texture tracking and fit the sampler arrays on native GPUs
+        // whose limits cannot accommodate Bevy's 2,048-slot desktop default.
+        pub struct TitleSurface {
+            $($(#[$attr])* pub $param: $ty,)*
+            $($(#[$doc])* pub $field: $state,)*
+        }
+        impl Default for TitleSurface {
+            fn default() -> Self {
+                Self { $($param: $init,)* $($field: $default,)* }
+            }
+        }
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+        pub struct SurfaceKey {
+            world_surface: bool,
+            preserve_alpha: bool,
+            $($field: $state,)*
+        }
+        impl From<&TitleSurface> for SurfaceKey {
+            fn from(material: &TitleSurface) -> Self {
+                Self { world_surface: false, preserve_alpha: false, $($field: material.$field,)* }
+            }
+        }
+    };
 }
 
-impl Default for TitleSurface {
-    fn default() -> Self {
-        Self {
-            color: None,
-            sampling: None,
-            multiply: None,
-            multiply_alpha_only: false,
-            toon_ramp: None,
-            uv_offsets: Vec4::ZERO,
-            uv_scales: Vec4::ONE,
-            uv_regions: [None; 2],
-            tint: Vec4::ONE,
-            ambient_color: Vec4::new(64., 64., 64., 0.),
-            field_light: Vec4::ZERO,
-            shade_colors: [Vec4::ONE; 2],
-            scenery_lighting: SceneryLighting::default(),
-            fog_color: Vec4::ZERO,
-            fog_range: Vec4::ZERO,
-            field_fog: false,
-            ambient_scale: Vec3::ONE,
-            ambient_modulation: true,
-            vertex_color: true,
-            additive_light: false,
-            constant_color: false,
-            clamp_color: false,
-            vertex_alpha: false,
-            alpha_cutoff: 1,
-            blend: None,
-            red_channel: false,
-            depth_test: true,
-            depth_equal: false,
-            depth_write: true,
-            clip_below_floor: false,
-            cull: resonance_content::CullFace::Back,
-        }
+scene_surface! {
+    bindings {
+        color: Option<Handle<Image>> = None,
+        /// Share texture pixels while selecting a separately prepared sampler.
+        sampling: Option<Handle<Image>> = None,
+        multiply: Option<Handle<Image>> = None,
+        uv_offsets: Vec4 = Vec4::ZERO,
+        uv_scales: Vec4 = Vec4::ONE,
+        /// Optional pixel rectangles (left, top, width, height) in the two images.
+        /// A rectangle maps local UVs to its own texels instead of the usual scale and offset.
+        uv_regions: [Option<[u32; 4]>; 2] = [None; 2],
+        tint: Vec4 = Vec4::ONE,
+        /// Native RGB ambient bytes (64 is neutral); W enables unlit actor modulation.
+        ambient_color: Vec4 = Vec4::new(64., 64., 64., 0.),
+        toon_ramp: Option<Handle<Image>> = None,
+        /// World-space light position and channel strength (0..255).
+        field_light: Vec4 = Vec4::ZERO,
+        shade_colors: [Vec4; 2] = [Vec4::ONE; 2],
+        scenery_lighting: SceneryLighting = SceneryLighting::default(),
+        /// Scene fog: RGB color, depth start/end, and nonlinear exponent (zero is linear).
+        fog_color: Vec4 = Vec4::ZERO,
+        fog_range: Vec4 = Vec4::ZERO,
+        /// Use the field camera's native exponential fog curve.
+        field_fog: bool = false,
+        /// Native ambient channels are applied before byte-quantized toon shading.
+        ambient_scale: Vec3 = Vec3::ONE,
+        /// Apply the ambient tint's fourfold TEV gain before the toon palette.
+        ambient_modulation: bool = true,
+        vertex_color: bool = true,
+        additive_light: bool = false,
+        /// Smallest covered alpha value, in byte units, after tinting.
+        alpha_cutoff: u8 = 1,
+        red_channel: bool = false,
+        /// Clip body-attached battle particles at the arena floor without hiding them behind actors.
+        clip_below_floor: bool = false,
+    }
+    pipeline {
+        /// Battle dual-palette effects take RGB from `color` and alpha from `multiply`.
+        multiply_alpha_only: bool = false,
+        constant_color: bool = false,
+        /// Clamp the texture/color product before fog and framebuffer blending.
+        clamp_color: bool = false,
+        /// Apply particle opacity to byte-valued vertex alpha before interpolation.
+        vertex_alpha: bool = false,
+        blend: Option<Blend> = None,
+        depth_test: bool = true,
+        /// Preserve native LEQUAL for translucent battle geometry without writes.
+        depth_equal: bool = false,
+        depth_write: bool = true,
+        cull: resonance_content::CullFace = resonance_content::CullFace::Back,
     }
 }
 
@@ -332,75 +326,84 @@ impl From<&TitleSurface> for SurfaceUniform {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct SurfaceKey {
-    world_surface: bool,
-    constant_color: bool,
-    clamp_color: bool,
-    vertex_alpha: bool,
-    depth_test: bool,
-    depth_equal: bool,
-    depth_write: bool,
-    blend: Option<Blend>,
-    preserve_alpha: bool,
-    multiply_alpha_only: bool,
-    cull: resonance_content::CullFace,
-}
-
 impl SurfaceKey {
+    /// Scripts can draw any loaded model as an actor or a particle. Enumerate
+    /// pipeline variations directly without cloning texture or uniform state.
+    pub(crate) fn field_variants(
+        constant_color: bool,
+        cull: resonance_content::CullFace,
+        blended: bool,
+    ) -> Vec<Self> {
+        let mut variants = Vec::new();
+        let base = Self {
+            constant_color,
+            cull,
+            ..Self::from(&TitleSurface::default())
+        };
+        for depth_write in [false, true] {
+            let actor = Self {
+                depth_write,
+                ..base
+            };
+            if !blended {
+                variants.push(actor);
+            }
+            for blend in Blend::ACTOR_MODES {
+                for cull in [cull, resonance_content::CullFace::None] {
+                    variants.push(Self {
+                        blend: Some(blend),
+                        cull,
+                        ..actor
+                    });
+                }
+            }
+            for blend in [Blend::Alpha, Blend::Additive, Blend::Subtractive] {
+                variants.push(Self {
+                    blend: Some(blend),
+                    cull: resonance_content::CullFace::None,
+                    clamp_color: true,
+                    vertex_alpha: true,
+                    ..actor
+                });
+            }
+        }
+        variants
+    }
+
     pub(crate) fn for_composite(mut self) -> Self {
         self.preserve_alpha = matches!(self.blend, Some(Blend::Additive | Blend::AdditiveUnscaled));
         self
     }
 
     fn blend_state(self) -> Option<BlendState> {
-        if self.blend == Some(Blend::Subtractive) {
+        use BlendFactor::*;
+        use BlendOperation::{Add, ReverseSubtract};
+        let (src_factor, dst_factor, operation) = match self.blend? {
+            Blend::Alpha | Blend::Previous => (SrcAlpha, OneMinusSrcAlpha, Add),
+            Blend::Additive => (SrcAlpha, One, Add),
+            Blend::DestinationColor => (Dst, OneMinusSrcAlpha, Add),
+            Blend::InverseDestinationColor => (OneMinusDst, OneMinusSrcAlpha, Add),
+            Blend::SourceColor => (SrcAlpha, Src, Add),
+            Blend::InverseSourceColor => (SrcAlpha, OneMinusSrc, Add),
+            Blend::AdditiveUnscaled => (One, One, Add),
             // GX_BM_SUBTRACT sets both factors to one, including stored alpha.
-            let component = BlendComponent {
-                src_factor: BlendFactor::One,
-                dst_factor: BlendFactor::One,
-                operation: BlendOperation::ReverseSubtract,
-            };
-            return Some(BlendState {
-                color: component,
-                alpha: component,
-            });
-        }
-        let (source, destination) = match self.blend? {
-            Blend::Alpha | Blend::Previous => {
-                (BlendFactor::SrcAlpha, BlendFactor::OneMinusSrcAlpha)
-            }
-            Blend::Additive => (BlendFactor::SrcAlpha, BlendFactor::One),
-            Blend::DestinationColor => (BlendFactor::Dst, BlendFactor::OneMinusSrcAlpha),
-            Blend::InverseDestinationColor => {
-                (BlendFactor::OneMinusDst, BlendFactor::OneMinusSrcAlpha)
-            }
-            Blend::SourceColor => (BlendFactor::SrcAlpha, BlendFactor::Src),
-            Blend::InverseSourceColor => (BlendFactor::SrcAlpha, BlendFactor::OneMinusSrc),
-            Blend::AdditiveUnscaled => (BlendFactor::One, BlendFactor::One),
-            Blend::Subtractive => unreachable!(),
+            Blend::Subtractive => (One, One, ReverseSubtract),
         };
         // Apply the same factors to color and stored alpha. Standard OVER alpha
         // would keep opaque destinations opaque, losing the translucent scene
         // alpha subsequently sampled by battle feedback.
-        let component = BlendComponent {
-            src_factor: source,
-            dst_factor: destination,
-            operation: BlendOperation::Add,
+        let color = BlendComponent {
+            src_factor,
+            dst_factor,
+            operation,
         };
-        Some(BlendState {
-            color: component,
-            // Transparent previews are composited as premultiplied images.
-            // Additive light contributes RGB without covering the background.
-            alpha: if self.preserve_alpha {
-                BlendComponent {
-                    src_factor: BlendFactor::Zero,
-                    ..component
-                }
-            } else {
-                component
-            },
-        })
+        let mut alpha = color;
+        // Transparent previews are composited as premultiplied images.
+        // Additive light contributes RGB without covering the background.
+        if self.preserve_alpha {
+            alpha.src_factor = Zero;
+        }
+        Some(BlendState { color, alpha })
     }
 }
 
@@ -444,24 +447,6 @@ impl SurfaceKey {
             } else {
                 CompareFunction::Greater
             },
-        }
-    }
-}
-
-impl From<&TitleSurface> for SurfaceKey {
-    fn from(material: &TitleSurface) -> Self {
-        Self {
-            world_surface: false,
-            constant_color: material.constant_color,
-            clamp_color: material.clamp_color,
-            vertex_alpha: material.vertex_alpha,
-            depth_test: material.depth_test,
-            depth_equal: material.depth_equal,
-            depth_write: material.depth_write,
-            blend: material.blend,
-            preserve_alpha: false,
-            multiply_alpha_only: material.multiply_alpha_only,
-            cull: material.cull,
         }
     }
 }

@@ -28,30 +28,30 @@ pub(crate) struct PhysicalState {
     pub pressed: BTreeSet<PhysicalInput>,
 }
 impl PhysicalState {
+    fn digital<'a, T: std::fmt::Debug + 'a>(
+        held: impl Iterator<Item = &'a T>,
+        pressed: impl Iterator<Item = &'a T>,
+        kind: fn(String) -> PhysicalInput,
+    ) -> Self {
+        let input = |key| kind(format!("{key:?}"));
+        Self {
+            values: held.map(|key| (input(key), 1.)).collect(),
+            pressed: pressed.map(input).collect(),
+        }
+    }
     pub fn keyboard(keys: &ButtonInput<KeyCode>) -> Self {
-        let mut state = Self::default();
-        for key in keys.get_pressed() {
-            state
-                .values
-                .insert(PhysicalInput::Key(format!("{key:?}")), 1.);
-        }
-        for key in keys.get_just_pressed() {
-            state.pressed.insert(PhysicalInput::Key(format!("{key:?}")));
-        }
-        state
+        Self::digital(
+            keys.get_pressed(),
+            keys.get_just_pressed(),
+            PhysicalInput::Key,
+        )
     }
     pub fn gamepad(pad: &Gamepad) -> Self {
-        let mut state = Self::default();
-        for button in pad.get_pressed() {
-            state
-                .values
-                .insert(PhysicalInput::Button(format!("{button:?}")), 1.);
-        }
-        for button in pad.get_just_pressed() {
-            state
-                .pressed
-                .insert(PhysicalInput::Button(format!("{button:?}")));
-        }
+        let mut state = Self::digital(
+            pad.get_pressed(),
+            pad.get_just_pressed(),
+            PhysicalInput::Button,
+        );
         state.merge_sticks(pad, radial_dead_zone, 0.);
         state
     }
@@ -111,25 +111,24 @@ impl PhysicalState {
             .filter(|input| include(input))
             .cloned()
             .collect();
+        let strength = |key: &PhysicalInput| self.values.get(key).copied().unwrap_or(0.);
         for source in resonance_content::input::DirectionSource::ALL {
+            let slot = |key: &PhysicalInput| {
+                keymap
+                    .direction(key)
+                    .filter(|d| d.source == source)
+                    .map(|d| d.slot)
+            };
             let strongest = inputs
                 .iter()
-                .filter_map(|input| {
-                    let direction = keymap.direction(input)?;
-                    (direction.source == source).then_some((input, direction.slot))
-                })
-                .max_by(|(a, a_slot), (b, b_slot)| {
-                    let strength = |input| self.values.get(input).copied().unwrap_or(0.);
+                .filter_map(|input| Some((input, slot(input)?)))
+                .max_by(|(a, x), (b, y)| {
                     strength(a)
                         .total_cmp(&strength(b))
-                        .then_with(|| a_slot.vertical().cmp(&b_slot.vertical()))
+                        .then_with(|| x.vertical().cmp(&y.vertical()))
                 })
                 .map(|(input, _)| input.clone());
-            inputs.retain(|input| {
-                keymap.direction(input).is_none_or(|direction| {
-                    direction.source != source || Some(input) == strongest.as_ref()
-                })
-            });
+            inputs.retain(|input| slot(input).is_none() || Some(input) == strongest.as_ref());
         }
         inputs
     }
@@ -139,15 +138,10 @@ impl PhysicalState {
         inputs.retain(|input| self.values.contains_key(input) && !self.pressed.contains(input));
     }
     pub fn without(&self, consumed: &BTreeSet<PhysicalInput>) -> Self {
-        Self {
-            values: self
-                .values
-                .iter()
-                .filter(|(input, _)| !consumed.contains(*input))
-                .map(|(input, value)| (input.clone(), *value))
-                .collect(),
-            pressed: self.pressed.difference(consumed).cloned().collect(),
-        }
+        let mut available = self.clone();
+        available.values.retain(|key, _| !consumed.contains(key));
+        available.pressed.retain(|key| !consumed.contains(key));
+        available
     }
     pub fn restore_input(&mut self, source: &Self, input: &PhysicalInput) {
         if let Some(value) = source.values.get(input) {
@@ -368,7 +362,7 @@ fn gather_host_input(
         return;
     }
     let menu = active_menu(
-        session.as_ref().and_then(|session| session.menu()),
+        session.as_deref().and_then(crate::new_game::Session::menu),
         title.as_ref().map(|title| &title.0),
     )
     .map(|(_, menu)| menu);
@@ -376,29 +370,26 @@ fn gather_host_input(
         return;
     }
     let party = battle
-        .as_ref()
-        .and_then(|battle| battle.prompt_party())
-        .or_else(|| {
-            session
-                .as_ref()
-                .and_then(|session| session.events().world.party.as_ref())
-        });
+        .as_deref()
+        .and_then(crate::battle::Owner::prompt_party)
+        .or_else(|| session.as_ref()?.events().world.party.as_ref());
     let map = active_keymap(menu, party, preferences.as_deref());
     input.actions.extend(
         StandardAction::HOST
             .into_iter()
             .filter(|&action| physical.edge(&map, action)),
     );
-    input.slow_motion = physical.pressed.iter().any(|key| {
-        matches!(key, PhysicalInput::Key(name) if name == "F10")
-            && !map.bindings.iter().any(|inputs| inputs.contains(key))
-            && !party.is_some_and(|party| {
-                party.members.iter().any(|member| {
-                    member
-                        .active_bindings()
-                        .any(|binding| binding.chord.0.contains(key))
-                })
-            })
+    let shortcut = physical
+        .pressed
+        .iter()
+        .find(|key| matches!(key, PhysicalInput::Key(name) if name == "F10"));
+    input.slow_motion = shortcut.is_some_and(|shortcut| {
+        !map.bindings.iter().any(|inputs| inputs.contains(shortcut))
+            && !party
+                .into_iter()
+                .flat_map(|party| &party.members)
+                .flat_map(|member| member.active_bindings())
+                .any(|binding| binding.chord.0.contains(shortcut))
     });
 }
 
@@ -414,14 +405,19 @@ pub(crate) fn active_menu<M>(session: Option<M>, title: Option<M>) -> Option<(Me
 where
     M: std::ops::Deref<Target = resonance_game::menu::Menu>,
 {
-    title
-        .filter(|menu| !menu.closed)
-        .map(|menu| (MenuOwner::Title, menu))
-        .or_else(|| {
-            session
-                .filter(|menu| !menu.closed)
-                .map(|menu| (MenuOwner::Session, menu))
-        })
+    [(MenuOwner::Title, title), (MenuOwner::Session, session)]
+        .into_iter()
+        .find_map(|(owner, menu)| menu.filter(|menu| !menu.closed).map(|menu| (owner, menu)))
+}
+
+fn selected_settings<'a>(
+    menu: Option<&'a resonance_game::menu::Menu>,
+    party: Option<&'a resonance_events::party::Party>,
+    preferences: Option<&'a crate::config::Preferences>,
+) -> Option<&'a resonance_content::menu_data::CustomizeSettings> {
+    menu.and_then(|m| m.preferences())
+        .or_else(|| party.map(|p| &p.settings.preferences))
+        .or_else(|| preferences.map(|p| &p.settings))
 }
 
 /// Navigation and prompt eligibility must resolve the same map, including the
@@ -434,11 +430,8 @@ pub(crate) fn active_keymap(
     if menu.is_some_and(|menu| menu.default_keymap()) {
         return Keymap::default();
     }
-    menu.and_then(|menu| menu.preferences())
-        .map(|settings| &settings.keymap)
-        .or_else(|| party.map(|party| &party.settings.preferences.keymap))
-        .or_else(|| preferences.map(|preferences| &preferences.settings.keymap))
-        .cloned()
+    selected_settings(menu, party, preferences)
+        .map(|s| s.keymap.clone())
         .unwrap_or_default()
 }
 
@@ -446,19 +439,13 @@ pub(crate) fn settings(
     session: Option<&crate::new_game::Session>,
     preferences: Option<&crate::config::Preferences>,
 ) -> resonance_content::menu_data::CustomizeSettings {
-    session
-        .and_then(|s| {
-            s.menu().and_then(|m| m.preferences()).or_else(|| {
-                s.events()
-                    .world
-                    .party
-                    .as_ref()
-                    .map(|p| &p.settings.preferences)
-            })
-        })
-        .or_else(|| preferences.map(|p| &p.settings))
-        .cloned()
-        .unwrap_or_default()
+    selected_settings(
+        session.and_then(crate::new_game::Session::menu),
+        session.and_then(|s| s.events().world.party.as_ref()),
+        preferences,
+    )
+    .cloned()
+    .unwrap_or_default()
 }
 
 /// Keep the initiating chord latched on its port through binding edits and
@@ -502,10 +489,8 @@ pub(crate) fn resolve_arte_bindings<'a, 'i, B: IntoIterator<Item = &'a ArteBindi
     roster: ArteRoster<'_>,
     bindings: impl FnOnce(ActorId) -> Option<B>,
 ) -> ArteResolution<'a> {
-    let Some(actor_id) = roster.owner(port) else {
-        return ArteResolution::default();
-    };
-    let Some(bindings) = bindings(actor_id) else {
+    let Some((actor_id, bindings)) = roster.owner(port).and_then(|id| Some((id, bindings(id)?)))
+    else {
         return ArteResolution::default();
     };
     let mut held = physical.capture_inputs(map);
@@ -533,81 +518,70 @@ pub(crate) fn resolve_arte_bindings<'a, 'i, B: IntoIterator<Item = &'a ArteBindi
     }
     // Keep the chosen direction for each source. When it came from the
     // menu, apply the usual capture order to its eligible physical aliases.
-    let eligible = menu_inputs
-        .clone()
-        .any(|input| held.contains(input))
-        .then(|| {
-            let mut keys = physical.capture_matching_inputs(map, |input| {
-                !blocked(input) && held.iter().any(|chosen| map.same_arte_input(input, chosen))
-            });
-            keys.extend(
-                held.iter()
-                    .filter(|i| matches!(i, PhysicalInput::Action(_)))
-                    .cloned(),
-            );
-            keys
-        });
-    // A new combat button can use a direction already held when the menu closed.
-    // Keep menu buttons excluded, even in chords with several buttons.
-    let with_menu_directions = eligible.as_ref().map(|eligible| {
-        let mut inputs = eligible.clone();
-        inputs.extend(
-            held.iter()
-                .filter(|input| {
-                    map.direction(input).is_some()
-                        && !eligible
-                            .iter()
-                            .any(|other| map.same_arte_input(input, other))
-                })
-                .cloned(),
-        );
-        inputs
+    let menu = menu_inputs.clone().any(|key| held.contains(key)).then(|| {
+        let aliases = |key: &PhysicalInput, inputs: &BTreeSet<_>| {
+            inputs.iter().any(|other| map.same_arte_input(key, other))
+        };
+        let mut keys =
+            physical.capture_matching_inputs(map, |key| !blocked(key) && aliases(key, &held));
+        for key in &held {
+            if matches!(key, PhysicalInput::Action(_)) {
+                keys.insert(key.clone());
+            }
+        }
+        // A new combat button can use a direction held when the menu closed,
+        // but no other menu buttons, even in chords with several buttons.
+        let mut extended = keys.clone();
+        for input in &held {
+            if map.direction(input).is_some() && !aliases(input, &keys) {
+                extended.insert(input.clone());
+            }
+        }
+        (keys, extended)
     });
-    let eligible = eligible.as_ref().unwrap_or(&held);
+    let (usable, extended) = menu
+        .as_ref()
+        .map_or((&held, None), |(keys, all)| (keys, Some(all)));
     let mut matches = Vec::new();
     let mut active = BTreeSet::new();
     let mut consumed = BTreeSet::new();
+    let tech = PhysicalInput::Action(ArteAction::Tech);
     for binding in bindings {
-        // Moving while holding Tech changes the modifier, never the
-        // initiating press. Recorded chords require all of their inputs.
-        let tech = PhysicalInput::Action(ArteAction::Tech);
-        let uses_tech = binding.chord.0.contains(&tech);
-        let trigger = || {
-            (
-                port,
-                if uses_tech {
-                    vec![tech.clone()]
-                } else {
-                    binding.chord.0.clone()
-                },
-            )
+        // Moving while holding Tech changes the modifier, never the initiating
+        // press. Recorded chords require all of their inputs.
+        let chord = &binding.chord;
+        let uses_tech = chord.0.contains(&tech);
+        let trigger = if uses_tech {
+            std::slice::from_ref(&tech)
+        } else {
+            chord.0.as_slice()
         };
-        // A fresh button can complete the chord with a menu direction.
-        // Keep it active while held so changing direction aliases cannot repeat it.
-        let usable = with_menu_directions
-            .as_ref()
+        // Compare borrowed chords. Only latched inputs need an owned copy.
+        let fresh = !previously_active
+            .iter()
+            .any(|(id, keys)| *id == port && keys == trigger);
+        // Keep the initiating button latched when direction aliases change.
+        let usable = extended
             .filter(|_| {
-                binding.chord.0.iter().any(|input| {
-                    map.direction(input).is_none()
-                        && (physical.pressed.contains(input)
-                            || previously_active.contains(&trigger()))
+                chord.0.iter().any(|key| {
+                    map.direction(key).is_none() && (!fresh || physical.pressed.contains(key))
                 })
             })
-            .unwrap_or(eligible);
-        let matched = binding.chord.matches(usable, map) && binding.chord.validate(map).is_ok();
+            .unwrap_or(usable);
+        let matched = chord.matches(usable, map) && chord.validate(map).is_ok();
         if matched || uses_tech && usable.contains(&tech) {
-            active.insert(trigger());
+            active.insert((port, trigger.to_vec()));
         }
-        if !matched || !binding.chord.matches_directions(&held, map) {
+        if !matched || !chord.matches_directions(&held, map) {
             continue;
         }
         let Some(caster) = roster.caster(actor_id, binding) else {
             continue;
         };
-        let mut inputs = binding.chord.held_inputs(usable, map);
-        if binding.chord.is_logical() {
+        let mut inputs = chord.held_inputs(usable, map);
+        if chord.is_logical() {
             // Check physical overlaps without eating movement or casting delay.
-            for token in &binding.chord.0 {
+            for token in &chord.0 {
                 if let PhysicalInput::Action(action) = token {
                     inputs.extend(active_keys(*action).cloned());
                 }
@@ -618,7 +592,7 @@ pub(crate) fn resolve_arte_bindings<'a, 'i, B: IntoIterator<Item = &'a ArteBindi
         matches.push(ArteMatch {
             actor: actor_id,
             caster,
-            fresh: !previously_active.contains(&trigger()),
+            fresh,
             binding,
             inputs,
         });

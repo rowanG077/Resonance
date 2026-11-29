@@ -41,7 +41,7 @@ pub(super) struct Cache {
     pub scenery: BTreeMap<u8, Scenery>,
     attachments: Vec<Accessory>,
     pub accessories: Vec<(resonance_battle::ResourceId, Key, accessories::Frame)>,
-    pub independent: Vec<[f32; 3]>,
+    pub order: ActorOrder,
     pose_tick: u64,
     pub next_uv_tick: u64,
     sparkles_pairs: Vec<SparklePair>,
@@ -61,8 +61,7 @@ impl Cache {
         for scenery in self.scenery.values_mut() {
             scenery.bones.sample(alpha, &mut scenery.pose);
         }
-        self.independent.clear();
-        for (pair, (_, key, out)) in self.attachments.iter_mut().zip(&mut self.accessories) {
+        for (pair, (_, _, out)) in self.attachments.iter_mut().zip(&mut self.accessories) {
             pair.bones.sample(alpha, &mut out.bones.global);
             out.world = accessories::placement(
                 &pair.source,
@@ -81,10 +80,13 @@ impl Cache {
                 );
                 out.uv = Some((texture, [uv.x, uv.y]));
             }
-            if matches!(key, Key::Independent(_)) {
-                self.independent.push(out.world[3][..3].try_into().unwrap());
-            }
         }
+        let independent = self
+            .accessories
+            .iter()
+            .filter(|(_, key, _)| matches!(key, Key::Independent(_)))
+            .map(|(_, _, frame)| frame.world[3][..3].try_into().unwrap());
+        self.order.sort(rendered, independent)?;
         for (pair, out) in self.sparkles_pairs.iter().zip(&mut self.sparkles) {
             out.position = pair.from.lerp(pair.to, alpha);
             // The output keeps the committed atlas palette and lifetime.
@@ -98,12 +100,9 @@ impl Cache {
         let source = input.source;
         let elapsed = view.scenery_clock.pose - self.pose_tick;
         self.pose_tick = view.scenery_clock.pose;
-        let mut next_clock = view.scenery_clock;
-        let mut next_color = view.stage_color.clone();
+        let mut next_clock = view.scenery_clock.clone();
         if let Some(next) = input.next {
             next_clock.advance(next);
-            next_color.advance(next.clock, &next.cues);
-            next_color.advance_unison(next.clock, next.unison.as_ref());
         }
         let next = input.next.unwrap_or(source);
         self.next_uv_tick = next_clock.uv;
@@ -130,8 +129,8 @@ impl Cache {
                 bones: matrices,
                 pose: from.global,
                 phase,
-                from: view.stage_color.color(),
-                to: next_color.color(),
+                from: view.stage_color(),
+                to: next_clock.tint.color(),
             };
             if let Some(minimum) = layer.minimum_alpha {
                 let alpha = view.scenery_alpha.entry(*slot).or_insert(u8::MAX);

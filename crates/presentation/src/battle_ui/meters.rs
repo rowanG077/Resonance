@@ -19,20 +19,8 @@ pub(super) fn draw(
         let remaining = frame.item_cooldown;
         let width = |ticks| (168. * f32::from(ticks) / f32::from(ITEM_COOLDOWN_TICKS)).floor();
         let width = sample(width(remaining), width(next.item_cooldown.min(remaining)));
-        party::slanted_quad(
-            &mut batches[0],
-            [-12., 68., 160., 84.],
-            [0.5; 4],
-            9.,
-            [[0, 0, 0, 128]; 4],
-        );
-        party::slanted_quad(
-            &mut batches[0],
-            [-12., 70., -12. + width, 82.],
-            [0.5; 4],
-            8.,
-            art.feedback.item_bar,
-        );
+        batches[0].strip([-12., 68., 160., 84.], 9., [[0, 0, 0, 128]; 4]);
+        batches[0].strip([-12., 70., -12. + width, 82.], 8., art.feedback.item_bar);
         for (caption, position, advance) in [
             (art.feedback.item_label.clone(), [4., 58.], 11.),
             (
@@ -42,14 +30,11 @@ pub(super) fn draw(
             ),
         ] {
             let scale = text::fit_columns(&caption, 13);
-            text::italic(
-                &mut batches[1],
+            batches[1].caption(
                 &art.font,
                 &caption,
                 position,
-                [14. * scale, 16.],
-                advance * scale,
-                8.,
+                ([14. * scale, 16.], advance * scale, 8.),
                 art.feedback.item_text,
             )?;
         }
@@ -74,23 +59,16 @@ pub(super) fn draw(
             .is_some_and(|[x, _]| x > 320.);
         let [x, y] = art.feedback.escape_positions[usize::from(right)].map(f32::from);
         let width = sample((128. * from).floor(), (128. * to).floor());
-        batches[3].quad(
-            [x + 4., y + 4., x + 148., y + 84.],
-            [304., 208., 448., 288.],
-            [0., 0., 0., 0.5],
-        );
-        batches[5].quad(
-            [x + 8., y, x + 8. + width, y + 80.],
-            [312., 208., 312. + width, 288.],
+        let dial = [304., 208., 144., 80.];
+        batches[3].tile([x + 4., y + 4.], dial, [0., 0., 0., 0.5]);
+        batches[5].tile(
+            [x + 8., y],
+            [312., 208., width, 80.],
             hud_color([128, 48, 48, 255]),
         );
-        batches[3].quad([x, y, x + 144., y + 80.], [304., 208., 448., 288.], [1.; 4]);
+        batches[3].tile([x, y], dial, [1.; 4]);
         let needle = &mut batches[4];
-        needle.quad(
-            [x + 64., y + 28., x + 80., y + 60.],
-            [448., 208., 464., 240.],
-            [1.; 4],
-        );
+        needle.tile([x + 64., y + 28.], [448., 208., 16., 32.], [1.; 4]);
         let pivot = [x + 72. - 320., 240. - (y + 172.)];
         let angle = -(55. * fraction - 27.5).to_radians();
         let (sin, cos) = angle.sin_cos();
@@ -128,21 +106,14 @@ pub(super) fn draw(
             for color in &mut colors {
                 color[3] = alpha;
             }
-            for (position, colors) in [
-                ([162., 374.], [[0, 0, 0, alpha / 2]; 2]),
-                ([160., 372.], colors),
-            ] {
-                text::italic(
-                    &mut batches[1],
-                    &art.font,
-                    &art.feedback.unison_ready,
-                    position,
-                    [13., 16.],
-                    10.,
-                    8.,
-                    colors,
-                )?;
-            }
+            batches[1].shadowed(
+                &art.font,
+                &art.feedback.unison_ready,
+                [160., 372.],
+                ([13., 16.], 10., 8.),
+                (2., [0, 0, 0, alpha / 2]),
+                colors,
+            )?;
         }
     }
     Ok(())

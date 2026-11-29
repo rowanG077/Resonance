@@ -5,62 +5,46 @@ use bevy::input::{
     keyboard::{Key as Logical, KeyboardInput},
 };
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Key {
-    Left,
-    Right,
-    Up,
-    Down,
-    Walk,
-    Interact,
-    Skit,
-    Cancel,
-    Menu,
-    Alternate,
-    PreviousPage,
-    NextPage,
-    PageUp,
-    PageDown,
-    RotateLeft,
-    RotateRight,
-    Start,
-    Order1,
-    Order2,
-    Order3,
-    CancelOrders,
+// Keep each wire name with its physical, logical, and controller bindings.
+macro_rules! bindings {
+    ($($name:ident => $physical:ident, $logical:expr, $button:expr;)+) => {
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+        #[serde(rename_all = "snake_case")]
+        pub enum Key { $($name,)+ }
+        impl Key {
+            fn binding(self) -> (KeyCode, Logical, Option<GamepadButton>) {
+                use GamepadButton::*;
+                use Logical::Character;
+                match self { $(Self::$name => (KeyCode::$physical, $logical, $button),)+ }
+            }
+        }
+    };
+}
+
+bindings! {
+    Left => ArrowLeft, Logical::ArrowLeft, Some(DPadLeft);
+    Right => ArrowRight, Logical::ArrowRight, Some(DPadRight);
+    Up => ArrowUp, Logical::ArrowUp, Some(DPadUp);
+    Down => ArrowDown, Logical::ArrowDown, Some(DPadDown);
+    Walk => ShiftLeft, Logical::Shift, None;
+    Interact => Enter, Logical::Enter, Some(South);
+    Skit => KeyZ, Character("z".into()), Some(Z);
+    Cancel => Escape, Logical::Escape, Some(East);
+    Menu => Tab, Logical::Tab, Some(North);
+    Alternate => KeyX, Character("x".into()), Some(West);
+    PreviousPage => KeyQ, Character("q".into()), Some(LeftTrigger);
+    NextPage => KeyE, Character("e".into()), Some(RightTrigger);
+    PageUp => PageUp, Logical::PageUp, None;
+    PageDown => PageDown, Logical::PageDown, None;
+    RotateLeft => BracketLeft, Character("[".into()), None;
+    RotateRight => BracketRight, Character("]".into()), None;
+    Start => Home, Logical::Home, Some(Start);
+    Order1 => Digit1, Character("1".into()), Some(DPadLeft);
+    Order2 => Digit2, Character("2".into()), Some(DPadUp);
+    Order3 => Digit3, Character("3".into()), Some(DPadRight);
+    CancelOrders => Digit0, Character("0".into()), Some(DPadDown);
 }
 impl Key {
-    // The logical keyboard event and controller counterpart belong to the same action.
-    fn binding(self) -> (KeyCode, Logical, Option<GamepadButton>) {
-        use GamepadButton::*;
-        use KeyCode as Code;
-        use Logical::Character;
-        match self {
-            Self::Left => (Code::ArrowLeft, Logical::ArrowLeft, Some(DPadLeft)),
-            Self::Right => (Code::ArrowRight, Logical::ArrowRight, Some(DPadRight)),
-            Self::Up => (Code::ArrowUp, Logical::ArrowUp, Some(DPadUp)),
-            Self::Down => (Code::ArrowDown, Logical::ArrowDown, Some(DPadDown)),
-            Self::Walk => (Code::ShiftLeft, Logical::Shift, None),
-            Self::Interact => (Code::Enter, Logical::Enter, Some(South)),
-            Self::Skit => (Code::KeyZ, Character("z".into()), Some(Z)),
-            Self::Cancel => (Code::Escape, Logical::Escape, Some(East)),
-            Self::Menu => (Code::Tab, Logical::Tab, Some(North)),
-            Self::Alternate => (Code::KeyX, Character("x".into()), Some(West)),
-            Self::PreviousPage => (Code::KeyQ, Character("q".into()), Some(LeftTrigger)),
-            Self::NextPage => (Code::KeyE, Character("e".into()), Some(RightTrigger)),
-            Self::PageUp => (Code::PageUp, Logical::PageUp, None),
-            Self::PageDown => (Code::PageDown, Logical::PageDown, None),
-            Self::RotateLeft => (Code::BracketLeft, Character("[".into()), None),
-            Self::RotateRight => (Code::BracketRight, Character("]".into()), None),
-            Self::Start => (Code::Home, Logical::Home, Some(Start)),
-            Self::Order1 => (Code::Digit1, Character("1".into()), Some(DPadLeft)),
-            Self::Order2 => (Code::Digit2, Character("2".into()), Some(DPadUp)),
-            Self::Order3 => (Code::Digit3, Character("3".into()), Some(DPadRight)),
-            Self::CancelOrders => (Code::Digit0, Character("0".into()), Some(DPadDown)),
-        }
-    }
-
     pub(super) fn button(self) -> Option<GamepadButton> {
         self.binding().2
     }
@@ -110,7 +94,8 @@ pub(crate) struct ScenarioInput {
     pub(super) updates: u32,
     consumed: u64,
     before: Option<(u32, u64)>,
-    held: Vec<Key>,
+    /// Index the immutable scenario rather than copying the same chord each tick.
+    held: Option<usize>,
     pad: Option<Entity>,
     pub(super) failed: bool,
 }
@@ -130,13 +115,13 @@ impl ScenarioInput {
         self.index == self.steps.len() && !self.failed
     }
 
-    fn settle(&mut self, world: &World) -> Result<Option<Vec<Key>>> {
+    fn settle(&mut self, world: &World) -> Result<Option<usize>> {
         while let Some(step) = self.steps.get(self.index) {
             if matches!(step, Step::Capture { .. } | Step::Travel { .. }) {
                 return Ok(None);
             }
             if let Some(keys) = step.input(world, self.elapsed)? {
-                return Ok(Some(keys.to_vec()));
+                return Ok((!keys.is_empty()).then_some(self.index));
             }
             self.index += 1;
             self.elapsed = 0;
@@ -166,11 +151,7 @@ pub(super) fn install_cursor(app: &mut App, steps: Vec<Step>, pad: Option<Entity
         keyboard::keyboard_input_system,
     };
     // Tell the selector whether this recording drives the title or only observes it.
-    let has_input = steps.iter().any(|step| match step {
-        Step::Hold { keys, .. } | Step::Wait { keys, .. } => !keys.is_empty(),
-        Step::AdvanceDialogue { .. } => true,
-        Step::Capture { .. } | Step::Travel { .. } => false,
-    });
+    let has_input = steps.iter().any(|step| !step.keys().is_empty());
     if has_input && let Some(mut menu) = app.world_mut().get_resource_mut::<crate::Menu>() {
         menu.0.replay = true;
         let session = menu.0;
@@ -271,17 +252,7 @@ pub(crate) fn install_benchmark_replay(
             }
             if world.resource::<ScenarioInput>().complete() {
                 markers.flush()?;
-                let unprepared = world.resource::<loading::Resident>().unprepared_reads.load(Ordering::Relaxed);
-                let diagnostics = world.resource::<crate::diagnostics::Diagnostics>().0.entries();
-                fs::write(output.join("recording.json"), serde_json::to_vec_pretty(&serde_json::json!({
-                    "complete":true, "valid":unprepared == 0 && diagnostics.is_empty(),
-                    "source":"wall_clock_benchmark", "captures":"markers_only",
-                    "updates":world.resource::<ScenarioInput>().updates,
-                    "unprepared_reads":unprepared, "diagnostics":diagnostics,
-                }))?)?;
-                ensure!(unprepared == 0 && diagnostics.is_empty(), "benchmark replay reported diagnostics or unprepared reads");
-                completed.store(true, Ordering::Release);
-                world.write_message(AppExit::Success);
+                finish_live(world, &output, &completed, None)?;
             }
             Ok(())
         })();
@@ -293,7 +264,7 @@ pub(crate) fn install_benchmark_replay(
     Ok(())
 }
 
-pub(super) fn settle_cursor(world: &mut World) -> Option<Vec<Key>> {
+pub(super) fn settle_cursor(world: &mut World) -> Option<usize> {
     world.resource_scope(|world, mut input: Mut<ScenarioInput>| {
         while !input.failed {
             match input.settle(world) {
@@ -337,16 +308,14 @@ fn scenario_input(world: &mut World) {
             input.before = before;
             return;
         }
-        let keys = if before.is_none() {
-            Vec::new()
-        } else if scene::ready(world, phase) {
-            next_keys.unwrap_or_default()
-        } else {
+        if before.is_some() && !scene::ready(world, phase) {
             input.before = None;
             return;
-        };
-        send_input(world, &input.held, &keys, input.pad);
-        input.held = keys;
+        }
+        let held = before.and(next_keys);
+        let chord = |id: Option<usize>| id.map_or(&[][..], |index| input.steps[index].keys());
+        send_input(world, chord(input.held), chord(held), input.pad);
+        input.held = held;
         input.before = before;
     });
 }

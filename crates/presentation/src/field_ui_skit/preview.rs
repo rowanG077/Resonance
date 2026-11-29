@@ -272,23 +272,24 @@ fn play(
     }
     let player = player.into_inner();
     let result = (|| -> Result<()> {
+        use KeyCode::*;
+        let pressed = |key| keys.just_pressed(key);
         let delta = if std::mem::take(&mut player.skip_delta) {
             Duration::ZERO
         } else {
             time.delta()
         };
-        if keys.just_pressed(KeyCode::Space) {
+        if pressed(Space) {
             player.paused = !player.paused;
         }
-        if keys.just_pressed(KeyCode::KeyI) {
+        if pressed(KeyI) {
             player.paused = true;
             player.stage.inspect()?;
         }
         let input = Input {
-            confirm: keys.just_pressed(KeyCode::Enter),
-            cancel: keys.just_pressed(KeyCode::Backspace),
-            direction: i8::from(keys.just_pressed(KeyCode::ArrowDown))
-                - i8::from(keys.just_pressed(KeyCode::ArrowUp)),
+            confirm: pressed(Enter),
+            cancel: pressed(Backspace),
+            direction: i8::from(pressed(ArrowDown)) - i8::from(pressed(ArrowUp)),
             ..default()
         };
         let decision = input.confirm || input.cancel || input.direction != 0;
@@ -298,42 +299,39 @@ fn play(
             let _ = player.stage.history.split_off(&tick);
             player.stage.history.insert(tick, input);
         }
-        if keys.just_pressed(KeyCode::KeyR) {
-            player.skip_delta = true;
+        let reload = pressed(KeyR);
+        let restart = pressed(Home);
+        let left = pressed(ArrowLeft);
+        let step = left || pressed(ArrowRight) || player.paused && decision;
+        if reload || restart || step {
             audio.stop();
+        }
+        if reload {
+            player.skip_delta = true;
             let mut next = player.source.load(&mut images, &mut materials)?;
             if player.paused {
                 next.history = player.stage.history.clone();
                 next.seek(player.stage.tick())?;
             }
-            for layer in player.stage.art.layers.iter().chain(&player.stage.art.warm) {
-                commands.entity(layer.entity).despawn();
-            }
-            for entity in player.stage.dialogue.entities() {
+            let portraits = player.stage.art.layers.iter().map(|l| l.entity);
+            for entity in portraits.chain(player.stage.dialogue.entities()) {
                 commands.entity(entity).despawn();
             }
             player.stage = next;
             player.elapsed = Duration::ZERO;
-        } else if keys.just_pressed(KeyCode::Home) {
-            audio.stop();
+        } else if restart {
             player.stage.history.clear();
             player.stage.restart()?;
             player.elapsed = Duration::ZERO;
-        } else if keys.just_pressed(KeyCode::ArrowLeft)
-            || keys.just_pressed(KeyCode::ArrowRight)
-            || (player.paused && decision)
-        {
-            audio.stop();
+        } else if step {
             player.paused = true;
             player.elapsed = Duration::ZERO;
             let tick = player.stage.tick();
-            player
-                .stage
-                .seek(if keys.just_pressed(KeyCode::ArrowLeft) {
-                    tick.saturating_sub(1)
-                } else {
-                    tick + 1
-                })?;
+            player.stage.seek(if left {
+                tick.saturating_sub(1)
+            } else {
+                tick + 1
+            })?;
         } else if !player.paused {
             player.elapsed += delta;
             while player.elapsed >= UPDATE_STEP {

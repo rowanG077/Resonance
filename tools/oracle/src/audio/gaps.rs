@@ -5,10 +5,13 @@ use hound::{SampleFormat, WavReader};
 use serde::Serialize;
 use std::path::Path;
 
-#[derive(Clone, Copy, Serialize)]
+#[derive(clap::Args, Clone, Copy, Serialize)]
 pub(crate) struct Window {
+    #[arg(long)]
     pub reference_start_frame: u32,
+    #[arg(long, default_value_t = 0)]
     pub actual_start_frame: u32,
+    #[arg(long)]
     pub frames: u32,
 }
 

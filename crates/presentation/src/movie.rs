@@ -10,7 +10,11 @@ use bevy::{
     render::render_resource::{Extent3d, TextureDimension, TextureFormat},
 };
 use resonance_audio::playback::{Decodable, SOURCE_RATE};
-use resonance_content::{HEIGHT, WIDTH};
+use resonance_content::{
+    HEIGHT, WIDTH,
+    font::SubtitleCue,
+    movie::{self, Key},
+};
 use resonance_media::{Format, MovieDecoder, MovieEvent, MovieStream, VideoFrame};
 use std::{
     collections::VecDeque,
@@ -43,8 +47,8 @@ pub(super) struct Playback {
     pub active: bool,
     pub completed_naturally: bool,
     pub resource: Option<u32>, // original provenance only
-    pub key: Option<resonance_content::movie::Key>,
-    pub subtitles: Vec<resonance_content::font::SubtitleCue>,
+    pub key: Option<Key>,
+    pub subtitles: Vec<SubtitleCue>,
     pub asset: Option<Format>,
     pub final_frame: Option<u32>,
     pub presented_frame: Option<u32>,
@@ -71,15 +75,15 @@ pub(super) struct Playback {
 /// Bounded decoder startup, performed by the field worker before activation.
 /// The decoder blocks on its own bounded queue until the script plays it.
 pub(super) struct Prepared {
-    pub key: resonance_content::movie::Key,
-    subtitles: Vec<resonance_content::font::SubtitleCue>,
+    pub key: Key,
+    subtitles: Vec<SubtitleCue>,
     decoder: MovieDecoder,
     events: VecDeque<MovieEvent>,
 }
 impl Prepared {
     pub(super) fn capture(
         snapshot: &mut resonance_content::library::Snapshot,
-        key: &resonance_content::movie::Key,
+        key: &Key,
         cancelled: impl Fn() -> bool,
     ) -> Result<Self> {
         ensure!(!cancelled(), "movie preparation cancelled");
@@ -97,8 +101,8 @@ impl Prepared {
     }
 
     fn prepare(
-        key: resonance_content::movie::Key,
-        subtitles: Vec<resonance_content::font::SubtitleCue>,
+        key: Key,
+        subtitles: Vec<SubtitleCue>,
         decoder: MovieDecoder,
         cancelled: impl Fn() -> bool,
     ) -> Result<Self> {
@@ -145,6 +149,19 @@ impl Prepared {
 }
 
 impl Playback {
+    fn begin(prepared: Prepared, resource: Option<u32>) -> Self {
+        Self {
+            active: true,
+            resource,
+            key: Some(prepared.key),
+            subtitles: prepared.subtitles,
+            asset: Some(prepared.decoder.format()),
+            decoder: Some(prepared.decoder),
+            pending_events: prepared.events,
+            ..Default::default()
+        }
+    }
+
     pub(super) fn schedule_capture(&mut self, time: Duration) {
         self.capture_times.push_back(time);
     }
@@ -204,17 +221,10 @@ impl Playback {
         // the surface explicitly binds the texture receiving decoded frames.
         let texture = images.add(surface_image(asset.width, asset.height));
         *self = Self {
-            active: true,
-            resource: original,
-            key: Some(prepared.key),
-            subtitles: prepared.subtitles,
-            asset: Some(asset),
-            decoder: Some(prepared.decoder),
-            pending_events: prepared.events,
             texture,
             completion: Some(completion),
             ignore_initial_skip: true,
-            ..Default::default()
+            ..Self::begin(prepared, original)
         };
         Ok(())
     }
@@ -223,30 +233,20 @@ impl Playback {
         options: &RunOptions,
     ) -> Result<Self> {
         if options.skip_intro
-            || matches!(options.capture_at, Some(crate::CaptureAt::TitleTick(_)))
             || options.replay.is_some()
-            || matches!(options.capture_at, Some(crate::CaptureAt::BootTick(_)))
+            || matches!(
+                options.capture_at,
+                Some(crate::CaptureAt::TitleTick(_) | crate::CaptureAt::BootTick(_))
+            )
         {
             return Ok(Self::default());
         }
         let mut snapshot = library.snapshot();
-        use resonance_content::movie;
         let id = movie::alternate_opening(library)?.unwrap_or(0);
         let key = library.native_key::<movie::Definition>(id)?;
         let prepared =
             Prepared::capture(&mut snapshot, &key, || false).context("prepare opening movie")?;
-        let decoder = prepared.decoder;
-        let asset = decoder.format();
-        Ok(Self {
-            active: true,
-            resource: Some(id),
-            key: Some(key),
-            subtitles: prepared.subtitles,
-            pending_events: prepared.events,
-            asset: Some(asset),
-            decoder: Some(decoder),
-            ..Default::default()
-        })
+        Ok(Self::begin(prepared, Some(id)))
     }
 
     pub(super) fn is_presenting(&self) -> bool {
@@ -272,9 +272,10 @@ impl Playback {
             }
         }
         // The skip press belongs to the movie, not the next menu update.
-        let held = pending.held;
-        *pending = PendingInput::default();
-        pending.held = held;
+        *pending = PendingInput {
+            held: pending.held,
+            ..default()
+        };
     }
 }
 
@@ -387,8 +388,7 @@ pub(super) fn controls(
         .into_iter()
         .any(|a| physical.edge(&settings.keymap, a));
     let ignore_skip = std::mem::take(&mut movie.ignore_initial_skip);
-    let skip = skip_pressed && !ignore_skip;
-    if skip {
+    if skip_pressed && !ignore_skip {
         info!("Movie skipped");
         movie.finish(&mut commands, &mut pending);
         for mut camera in &mut cameras {
@@ -442,13 +442,9 @@ pub(super) fn update(
     }
     let settings = session
         .as_ref()
-        .and_then(|session| session.events().world.party.as_ref())
-        .map(|party| &party.settings.preferences)
-        .or_else(|| {
-            preferences
-                .as_ref()
-                .map(|preferences| &preferences.settings)
-        });
+        .and_then(|s| s.events().world.party.as_ref())
+        .map(|p| &p.settings.preferences)
+        .or_else(|| preferences.as_ref().map(|p| &p.settings));
     if movie
         .completion
         .as_ref()
@@ -470,11 +466,7 @@ pub(super) fn update(
         }
         movie.finish(&mut commands, &mut pending);
         exit.fail("movie playback", error);
-    } else if movie.ended
-        && let Some(entity) = movie.audio_entity
-        && let Ok(sink) = sinks.get(entity)
-        && sink.empty()
-    {
+    } else if movie.ended && movie.audio_sink(&sinks).is_some_and(|sink| sink.empty()) {
         info!("Movie playback complete");
         movie.completed_naturally = true;
         movie.finish(&mut commands, &mut pending);
@@ -502,7 +494,7 @@ fn advance(
     sinks: &Query<&AudioSink>,
     settings: Option<&resonance_content::menu_data::CustomizeSettings>,
 ) -> Result<()> {
-    movie.prebuffer_started.get_or_insert_with(Instant::now);
+    let loading = *movie.prebuffer_started.get_or_insert_with(Instant::now);
     let asset = movie
         .asset
         .as_ref()
@@ -527,7 +519,7 @@ fn advance(
         );
         movie.reported_underruns = underruns;
     }
-    let sink = movie.audio_entity.and_then(|entity| sinks.get(entity).ok());
+    let sink = movie.audio_sink(sinks);
     let position = sink.map(presentation_position);
     let lookahead = asset.video_lookahead();
     let latest = if let Some(&target) = movie.capture_times.front()
@@ -579,22 +571,15 @@ fn advance(
                 // Movies have one premixed soundtrack, like the credits.
                 gain: settings.map_or(1., |settings| f32::from(settings.volumes.music) / 127.),
             };
-            movie.audio_entity = Some(
-                commands
-                    .spawn((
-                        AudioPlayer(audio_assets.add(audio)),
-                        PlaybackSettings {
-                            paused: movie.paused,
-                        },
-                    ))
-                    .id(),
-            );
+            let player = AudioPlayer(audio_assets.add(audio));
+            let settings = PlaybackSettings {
+                paused: movie.paused,
+            };
+            movie.audio_entity = Some(commands.spawn((player, settings)).id());
             movie.started = Some(Instant::now());
         } else {
             ensure!(
-                movie
-                    .prebuffer_started
-                    .is_none_or(|loaded| loaded.elapsed() < Duration::from_secs(30)),
+                loading.elapsed() < Duration::from_secs(30),
                 "movie prebuffer timed out"
             );
         }

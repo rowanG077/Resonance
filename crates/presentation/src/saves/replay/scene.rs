@@ -103,22 +103,19 @@ pub(super) fn phase(world: &World) -> Result<Phase> {
 
 /// These workers need no ECS updates until their result can be installed.
 pub(super) fn preparing(world: &World) -> bool {
-    world
-        .get_resource::<loading::Pending>()
-        .is_some_and(loading::Task::is_running)
-        || world
-            .get_resource::<crate::language::Pending>()
-            .is_some_and(loading::Task::is_running)
-        || world
-            .get_resource::<loading::FieldPending>()
-            .is_some_and(|pending| pending.is_running())
-        || world
-            .get_resource::<loading::WorldPending>()
-            .is_some_and(loading::Task::is_running)
-        || world
-            .get_resource::<loading::BattlePending>()
-            .is_some_and(loading::Task::is_running)
-        || menu::preparing(world)
+    macro_rules! running {
+        ($($worker:ty),+) => {
+            $(world.get_resource::<$worker>().is_some_and(|worker| worker.is_running()) )||+
+        };
+    }
+    use loading::{BattlePending, FieldPending, Pending, WorldPending};
+    running!(
+        Pending,
+        crate::language::Pending,
+        FieldPending,
+        WorldPending,
+        BattlePending
+    ) || menu::preparing(world)
 }
 
 pub(super) fn shattering(world: &World, phase: Phase) -> bool {

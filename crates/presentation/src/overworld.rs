@@ -1,6 +1,7 @@
 //! Desktop ownership of the world scene. Travel remains in resonance-game.
 use super::{
-    field_view::Part,
+    draw_order::{DrawOrder, Layer},
+    field_view::{Part, visibility as visible_when},
     materials::{SurfaceRecords, TitleOutput, TitleSurface, WorldSurface},
     sparse_animation::{self, affine},
 };
@@ -98,8 +99,8 @@ pub(super) struct Scene {
     sky: usize,
     generation: Arc<()>,
     landmarks: Arc<BTreeMap<LocationKey, Position>>,
-    selected_models: BTreeMap<Model, ModelKey>,
-    marker_presentations: BTreeMap<ModelKey, MarkerPresentation>,
+    selected_models: Arc<BTreeMap<Model, ModelKey>>,
+    marker_presentations: Arc<BTreeMap<ModelKey, MarkerPresentation>>,
     pending_step: Option<(u32, Vec<game::travel::Cue>)>,
     animation: Option<MountAnimation>,
     effects: effects::Effects,
@@ -151,17 +152,8 @@ impl Scene {
                     .map(|_| index)
             })
             .collect();
-        let namespace = package.resources.namespace().map_err(anyhow::Error::msg)?;
         let visuals = &package.definition.visuals;
-        let mut selected_models = Self::character_models(
-            namespace,
-            session
-                .events
-                .world
-                .party
-                .as_ref()
-                .context("world requires party")?,
-        )?;
+        let mut selected_models = Self::party_models(&package, &session)?;
         for (original, key) in visuals.native_actors.iter() {
             if !(u32::from(WorldActorId::Lloyd)..=u32::from(WorldActorId::Kratos))
                 .contains(&original)
@@ -211,8 +203,8 @@ impl Scene {
             sky,
             generation: Arc::new(()),
             landmarks: Arc::new(landmarks),
-            selected_models,
-            marker_presentations,
+            selected_models: Arc::new(selected_models),
+            marker_presentations: Arc::new(marker_presentations),
             pending_step: None,
             animation: None,
             effects: Default::default(),
@@ -231,6 +223,21 @@ impl Scene {
             .keys()
             .map(|key| Ok((key.clone(), catalogue.get(key)?.marker_presentation)))
             .collect()
+    }
+    fn party_models(
+        package: &game::Prepared,
+        session: &game::Session,
+    ) -> Result<BTreeMap<Model, ModelKey>> {
+        let party = session
+            .events
+            .world
+            .party
+            .as_ref()
+            .context("world requires party")?;
+        Self::character_models(
+            package.resources.namespace().map_err(anyhow::Error::msg)?,
+            party,
+        )
     }
     fn character_models(
         library: &resonance_content::library::Library,
@@ -259,23 +266,13 @@ impl Scene {
         Ok(selected)
     }
     fn desired_models(&self) -> Result<BTreeMap<Model, ModelKey>> {
-        let mut selected = Self::character_models(
-            self.package
-                .resources
-                .namespace()
-                .map_err(anyhow::Error::msg)?,
-            self.session
-                .events
-                .world
-                .party
-                .as_ref()
-                .context("world requires party")?,
-        )?;
-        for (role, key) in &self.selected_models {
-            if matches!(role, Model::Actor(_) | Model::Sky(_)) {
-                selected.insert(role.clone(), key.clone());
-            }
-        }
+        let mut selected = Self::party_models(&self.package, &self.session)?;
+        selected.extend(
+            self.selected_models
+                .iter()
+                .filter(|(role, _)| matches!(role, Model::Actor(_) | Model::Sky(_)))
+                .map(|(role, key)| (role.clone(), key.clone())),
+        );
         let mut roles = match self.session.travel.displayed_mount() {
             Mount::Foot => vec![],
             Mount::Noishe => vec![NOISHE],
@@ -334,8 +331,8 @@ impl Scene {
         }
         // Marker roles are their resource keys. Their availability was checked above.
         selected.retain(|role, _| !matches!(role, Model::Marker(_)));
-        if selected != self.selected_models {
-            self.selected_models = selected;
+        if selected != *self.selected_models {
+            self.selected_models = Arc::new(selected);
             self.generation = Arc::new(());
             self.effects.particles.reset_gait();
         }
@@ -366,8 +363,8 @@ impl Scene {
         {
             self.effects.particles.reset_gait();
         }
-        self.selected_models = selected;
-        self.marker_presentations = marker_presentations;
+        self.selected_models = Arc::new(selected);
+        self.marker_presentations = Arc::new(marker_presentations);
         self.package = package;
         self.generation = Arc::new(());
         if let Some((previous_tick, cues)) = self.pending_step.take() {
@@ -418,34 +415,26 @@ impl Scene {
         }
     }
     fn landmark_model(&self, location: &LocationKey) -> Result<Option<Model>> {
-        Ok(
-            match self
-                .session
-                .locations
-                .appearance(location)
-                .map(|a| a.marker)
-            {
-                Some(Marker::Model(key)) => Some(Model::Marker(key)),
-                Some(Marker::FieldPoint) if self.session.locations.reward(location).is_some() => {
-                    Some(Model::Actor(FIELD_POINT))
-                }
-                Some(Marker::FieldPoint) => {
-                    let bindings = self
-                        .package
-                        .resources
-                        .namespace()
-                        .map_err(anyhow::Error::msg)?
-                        .document::<resonance_content::resources::NativeBindings<
-                            resonance_content::overworld::document::Model,
-                        >>(
-                            resonance_content::overworld::document::MARKERS
-                        )?;
-                    let world = u32::from(self.session.travel.state().world.raw());
-                    Some(Model::Marker(bindings.target(world * 256 + 17)?.clone()))
-                }
-                _ => None,
-            },
-        )
+        use resonance_content::{overworld::document, resources::NativeBindings};
+        let locations = &self.session.locations;
+        Ok(match locations.appearance(location).map(|a| a.marker) {
+            Some(Marker::Model(key)) => Some(Model::Marker(key)),
+            Some(Marker::FieldPoint) if locations.reward(location).is_some() => {
+                Some(Model::Actor(FIELD_POINT))
+            }
+            Some(Marker::FieldPoint) => {
+                let library = self
+                    .package
+                    .resources
+                    .namespace()
+                    .map_err(anyhow::Error::msg)?;
+                let bindings =
+                    library.document::<NativeBindings<document::Model>>(document::MARKERS)?;
+                let world = u32::from(self.session.travel.state().world.raw());
+                Some(Model::Marker(bindings.target(world * 256 + 17)?.clone()))
+            }
+            _ => None,
+        })
     }
     fn player_input(
         &self,
@@ -635,36 +624,20 @@ impl Controls {
     }
 }
 pub(crate) fn install_controls(app: &mut App) {
-    app.init_resource::<Controls>()
-        .add_systems(
-            PreUpdate,
-            controls
-                .after(bevy::input::InputSystems)
-                .run_if(not(resource_exists::<super::saves::ScenarioInput>)),
-        )
-        .add_systems(
-            FixedPreUpdate,
-            controls
-                .after(bevy::input::InputSystems)
-                .run_if(resource_exists::<super::saves::ScenarioInput>),
-        );
+    app.init_resource::<Controls>();
+    super::field_view::schedule_controls(app, controls);
 }
 pub(super) fn controls(
-    keys: Res<ButtonInput<KeyCode>>,
-    pads: Query<&Gamepad>,
+    mut devices: super::field_view::Devices,
     mut controls: ResMut<Controls>,
     session: Option<Res<super::new_game::Session>>,
     preferences: Option<Res<super::config::Preferences>>,
-    mut previous_inputs: Local<std::collections::BTreeSet<resonance_content::input::PhysicalInput>>,
 ) {
     use resonance_content::input::StandardAction as A;
     let settings = crate::input::settings(session.as_deref(), preferences.as_deref());
     let map = &settings.keymap;
-    let mut physical = crate::input::PhysicalState::keyboard(&keys);
-    for pad in &pads {
-        physical.merge(&crate::input::PhysicalState::gamepad(pad));
-    }
-    physical.track_edges(&mut previous_inputs);
+    let physical = devices.read();
+    let pads = &devices.pads;
     let input = &mut controls.0;
     input.travel.walk = physical.down(map, A::Walk);
     input.travel.secondary = physical.camera(map).to_array();
@@ -682,10 +655,7 @@ pub(super) fn controls(
     input.skit |= physical.edge(map, A::Skit);
     input.skip_skit |= physical.edge(map, A::Start);
     input.accelerate_dialogue = input.travel.throttle;
-    let orders = Vec2::new(
-        f32::from(physical.down(map, A::OrderRight)) - f32::from(physical.down(map, A::OrderLeft)),
-        f32::from(physical.down(map, A::OrderUp)) - f32::from(physical.down(map, A::OrderCancel)),
-    );
+    let orders = physical.orders(map);
     let mount = session
         .as_deref()
         .and_then(|owner| owner.overworld())
@@ -780,8 +750,11 @@ struct Art {
     world: game::World,
     cinematic: Option<resonance_content::overworld::document::cinematics::Key>,
     generation: Arc<()>,
-    models: BTreeMap<Model, Vec<Part>>,
-    selected_models: BTreeMap<Model, ModelKey>,
+    // Named assets are resident once, even when roles, riders and map
+    // markers address the same package model.
+    models: BTreeMap<Model, std::ops::Range<usize>>,
+    parts: Vec<Part>,
+    selected_models: Arc<BTreeMap<Model, ModelKey>>,
     loads: super::loading::LoadTasks,
     ready: bool,
     spawned: bool,
@@ -805,6 +778,10 @@ pub(super) fn menu_artwork(world: &World) -> Option<&super::field_ui::Artwork> {
 }
 
 impl Art {
+    fn part(&self, instance: &Instance) -> &Part {
+        &self.parts[self.models[&instance.model].start + instance.part]
+    }
+
     fn skit_ready(
         &mut self,
         session: &game::Session,
@@ -994,52 +971,47 @@ fn load(
         }
         commands.queue(move |world: &mut World| discard(cached, world));
     }
-    let mut parts: BTreeMap<_, _> = scene
-        .selected_models
-        .iter()
-        .map(|(role, key)| (role.clone(), &scene.package.definition.visuals.models[key]))
-        .collect();
-    for (key, model) in &scene.package.definition.visuals.models {
-        parts.insert(Model::Marker(key.clone()), model);
-    }
-    for (index, tile) in scene.package.definition.worlds[world.index()]
-        .iter()
-        .enumerate()
-    {
-        parts.insert(Model::Tile(index, false), &tile.base.parts);
-        if let Some(alternate) = &tile.alternate {
-            parts.insert(Model::Tile(index, true), &alternate.parts);
-        }
-    }
-    if let Some(playback) = &scene.session.cinematic {
-        parts.extend(
-            playback
-                .definition
-                .actors
-                .iter()
-                .map(|(&id, parts)| (Model::Cinematic(id), parts)),
-        );
-    }
     let path = model_paths(Some(&scene.package));
     let loads = super::loading::LoadTasks::default();
+    let mut models = BTreeMap::new();
+    let mut parts = Vec::new();
+    let mut load = |model, specs: &[ScenePart]| {
+        let start = parts.len();
+        parts.extend(
+            specs
+                .iter()
+                .cloned()
+                .map(|p| Part::load_in(p, &server, &loads, &path)),
+        );
+        models.insert(model, start..parts.len());
+    };
+    let definition = &scene.package.definition;
+    for (index, tile) in definition.worlds[world.index()].iter().enumerate() {
+        load(Model::Tile(index, false), &tile.base.parts);
+        if let Some(alternate) = &tile.alternate {
+            load(Model::Tile(index, true), &alternate.parts);
+        }
+    }
+    for (key, specs) in &definition.visuals.models {
+        load(Model::Marker(key.clone()), specs);
+    }
+    if let Some(playback) = &scene.session.cinematic {
+        for (&id, specs) in &playback.definition.actors {
+            load(Model::Cinematic(id), specs);
+        }
+    }
+    for (role, key) in scene.selected_models.iter() {
+        let shared = models[&Model::Marker(key.clone())].clone();
+        models.insert(role.clone(), shared);
+    }
     commands.insert_resource(Art {
         definition: scene.package.definition.clone(),
         world: scene.session.travel.state().world,
         cinematic: scene.session.cinematic.as_ref().map(|c| c.key.clone()),
         generation: scene.generation.clone(),
         selected_models: scene.selected_models.clone(),
-        models: parts
-            .into_iter()
-            .map(|(key, parts)| {
-                (
-                    key,
-                    parts
-                        .iter()
-                        .map(|p| Part::load_in(p.clone(), &server, &loads, &path))
-                        .collect(),
-                )
-            })
-            .collect(),
+        models,
+        parts,
         retired: Vec::new(),
         dormant: Default::default(),
         particles: particles::Artwork::load(
@@ -1069,7 +1041,7 @@ fn prepare(
     }
     let result = (|| -> Result<()> {
         let mut ready = art.loads.complete() && art.particles.ready(&assets.images);
-        for part in art.models.values_mut().flatten() {
+        for part in &mut art.parts {
             ready &= part.resolve(&mut assets)?;
         }
         art.ready = ready;
@@ -1121,7 +1093,7 @@ fn instances(
         }
     }
     let mut plans = Vec::new();
-    let mut spawn = |model, placement| plans.push((model, placement));
+    let mut spawn = |model, placement| plans.push((model, placement, 0));
     if !art.spawned {
         for model in art.models.keys() {
             if matches!(
@@ -1160,7 +1132,7 @@ fn instances(
         );
     }
     let mut added = Vec::new();
-    for id in scene.landmarks.keys() {
+    for (order, id) in scene.landmarks.keys().enumerate() {
         let model = match scene.landmark_model(id) {
             Ok(Some(model)) => model,
             Ok(None) => continue,
@@ -1177,22 +1149,22 @@ fn instances(
                 );
                 return;
             }
-            spawn(model.clone(), Placement::Landmark(id.clone()));
+            plans.push((model.clone(), Placement::Landmark(id.clone()), order));
             added.push((id.clone(), model));
         }
     }
-    let result = plans
-        .into_iter()
-        .try_for_each(|(model, placement)| -> Result<()> {
-            let Some(parts) = art.models.get(&model) else {
-                return Ok(());
-            };
-            let mut body = None;
-            for (index, part) in parts.iter().enumerate() {
-                let surfaces = part
-                    .surfaces()
-                    .map(|mut s| {
-                        s.field_fog = false;
+    let result =
+        plans
+            .into_iter()
+            .try_for_each(|(model, placement, landmark_order)| -> Result<()> {
+                let Some(range) = art.models.get(&model) else {
+                    return Ok(());
+                };
+                let parts = &art.parts[range.clone()];
+                let mut body = None;
+                let marker = scene.marker_policy(&model);
+                for (index, part) in parts.iter().enumerate() {
+                    let surfaces = part.materials(|_, _, mut s| {
                         if model.additive() {
                             s.blend = Some(Blend::Additive);
                             s.depth_write = false;
@@ -1201,7 +1173,7 @@ fn instances(
                             s.depth_equal = true;
                         }
                         if matches!(
-                            scene.marker_policy(&model),
+                            marker,
                             MarkerPresentation::Portal | MarkerPresentation::FieldPoint
                         ) {
                             // Draw portals and discovery circles
@@ -1218,101 +1190,94 @@ fn instances(
                         }
                         let surface = WorldSurface::new(s, matches!(model, Model::Tile(..)), false);
                         records.add_world(surface, &mut materials)
-                    })
-                    .collect();
-                let landmark_order = match &placement {
-                    Placement::Landmark(key) => {
-                        scene.landmarks.keys().position(|id| id == key).unwrap_or(0)
-                    }
-                    _ => 0,
-                };
-                // Complete terrain before actors and actors before water.
-                let secondary = part.spec.resource == 2;
-                let phase = match model {
-                    Model::Sky(_) => 0,
-                    Model::Tile(..) if secondary => 3,
-                    Model::Tile(..) => 1,
-                    _ if model.additive() => 4,
-                    _ => 2,
-                };
-                let (root, live) = part.spawn(
-                    &mut commands,
-                    (WorldRoot, Transform::default(), Visibility::Hidden),
-                );
-                let mut instance = Instance {
-                    resource: match &model {
-                        Model::Marker(key) => Some(key.clone()),
-                        _ => scene.selected_models.get(&model).cloned(),
-                    },
-                    model: model.clone(),
-                    part: index,
-                    placement: placement.clone(),
-                    materials: surfaces,
-                    draws: Vec::new(),
-                    motion_draws: Vec::new(),
-                    clip: None,
-                    render: interpolation::Cache {
-                        bones: live.binding(part.spec.bone_names.len())?.clip(),
-                        motion_source: body
-                            .filter(|_| motion::shares_motion(&parts[0].spec, &part.spec)),
-                        ..default()
-                    },
-                };
-                if part.spec.secondary_motion.has_active_chains() {
-                    let layer =
-                        motion::Layer::bind(root, &part.spec, &live, instance.render.motion_source);
-                    if layer.is_err() {
-                        commands.entity(root).despawn();
-                    }
-                    commands.entity(root).insert(layer?);
-                }
-                if let Model::Tile(..) = model
-                    && live
-                        .draws()
-                        .any(|(_, _, slot)| part.spec.materials[slot].draw_order >= 4096)
-                {
-                    commands.entity(root).despawn();
-                    anyhow::bail!("world tile draw order exceeds its span");
-                }
-                let casts = shadows::casts(&instance);
-                live.bind_materials(&mut commands, &instance.materials, |mut draw, _, slot| {
-                    instance.draws.push((draw.id(), slot));
-                    let material = part.spec.materials[slot].draw_order;
-                    let order = if let Model::Cinematic(actor) = model {
-                        cinematic::draw_order(
-                            &art.definition.visuals.cinematics[art.cinematic.as_ref().unwrap()],
-                            actor,
-                            material,
-                        )
-                    } else {
-                        super::draw_order::DrawOrder(
-                            super::draw_order::Layer::Scene(material + (phase << 20)),
-                            landmark_order,
-                            0,
-                        )
+                    });
+                    // Complete terrain before actors and actors before water.
+                    let secondary = part.spec.resource == 2;
+                    let phase = match model {
+                        Model::Sky(_) => 0,
+                        Model::Tile(..) if secondary => 3,
+                        Model::Tile(..) => 1,
+                        _ if model.additive() => 4,
+                        _ => 2,
                     };
-                    draw.insert((order, bevy::mesh::MeshTag::with_type::<Instance>(0)));
-                    if casts {
-                        draw.insert(shadows::caster_layers());
+                    let (root, live) = part.spawn(
+                        &mut commands,
+                        (WorldRoot, Transform::default(), Visibility::Hidden),
+                    );
+                    let mut instance = Instance {
+                        resource: match &model {
+                            Model::Marker(key) => Some(key.clone()),
+                            _ => scene.selected_models.get(&model).cloned(),
+                        },
+                        model: model.clone(),
+                        part: index,
+                        placement: placement.clone(),
+                        materials: surfaces,
+                        draws: Vec::new(),
+                        motion_draws: Vec::new(),
+                        clip: None,
+                        render: interpolation::Cache {
+                            bones: live.binding(part.spec.bone_names.len())?.clip(),
+                            motion_source: body
+                                .filter(|_| motion::shares_motion(&parts[0].spec, &part.spec)),
+                            ..default()
+                        },
+                    };
+                    if part.spec.secondary_motion.has_active_chains() {
+                        let layer = motion::Layer::bind(
+                            root,
+                            &part.spec,
+                            &live,
+                            instance.render.motion_source,
+                        );
+                        if layer.is_err() {
+                            commands.entity(root).despawn();
+                        }
+                        commands.entity(root).insert(layer?);
                     }
-                    if let Model::Tile(tile, _) = model {
-                        draw.insert(TerrainDraw {
-                            tile,
-                            material,
-                            secondary,
-                        });
+                    if let Model::Tile(..) = model
+                        && live
+                            .draws()
+                            .any(|(_, _, slot)| part.spec.materials[slot].draw_order >= 4096)
+                    {
+                        commands.entity(root).despawn();
+                        anyhow::bail!("world tile draw order exceeds its span");
                     }
-                });
-                commands.entity(root).insert(instance);
-                if index == 0 {
-                    body = Some(root);
-                    if shadows::is_anchor(&model, &placement) {
-                        commands.entity(root).insert(shadows::Anchor);
+                    let casts = shadows::casts(&instance);
+                    live.bind_materials(&mut commands, &instance.materials, |mut draw, _, slot| {
+                        instance.draws.push((draw.id(), slot));
+                        let material = part.spec.materials[slot].draw_order;
+                        let order = if let Model::Cinematic(actor) = model {
+                            cinematic::draw_order(
+                                &art.definition.visuals.cinematics[art.cinematic.as_ref().unwrap()],
+                                actor,
+                                material,
+                            )
+                        } else {
+                            DrawOrder(Layer::Scene(material + (phase << 20)), landmark_order, 0)
+                        };
+                        draw.insert((order, bevy::mesh::MeshTag::with_type::<Instance>(0)));
+                        if casts {
+                            draw.insert(shadows::caster_layers());
+                        }
+                        if let Model::Tile(tile, _) = model {
+                            draw.insert(TerrainDraw {
+                                tile,
+                                material,
+                                secondary,
+                            });
+                        }
+                    });
+                    commands.entity(root).insert(instance);
+                    if index == 0 {
+                        body = Some(root);
+                        if shadows::is_anchor(&model, &placement) {
+                            commands.entity(root).insert(shadows::Anchor);
+                        }
                     }
                 }
-            }
-            Ok(())
-        });
+                Ok(())
+            });
     if let Err(error) = result {
         exit.fail("World model binding failed", error);
         return;
@@ -1371,7 +1336,7 @@ fn terrain_order(
     scene: &Scene,
     origin: Position,
     direction: Vec2,
-    draws: &mut Query<(&TerrainDraw, &mut super::draw_order::DrawOrder)>,
+    draws: &mut Query<(&TerrainDraw, &mut DrawOrder)>,
 ) {
     let state = scene.session.travel.state();
     let mut tiles: Vec<_> = scene.package.definition.worlds[state.world.index()]
@@ -1400,45 +1365,22 @@ fn terrain_order(
     for (draw, mut order) in draws {
         let key =
             ((if draw.secondary { 3 } else { 1 }) << 20) + rank[draw.tile] * 4096 + draw.material;
-        if order.0 != super::draw_order::Layer::Scene(key) {
-            order.0 = super::draw_order::Layer::Scene(key);
+        if order.0 != Layer::Scene(key) {
+            order.0 = Layer::Scene(key);
         }
     }
 }
-#[derive(bevy::ecs::system::SystemParam)]
-struct PosePublication<'w, 's> {
-    roots: Query<
-        'w,
-        's,
-        (
-            &'static mut Instance,
-            &'static mut Transform,
-            &'static mut Visibility,
-        ),
-    >,
-    surfaces: ResMut<'w, Assets<WorldSurface>>,
-    records: Res<'w, SurfaceRecords>,
-    shadow_layers: Query<'w, 's, &'static mut bevy::camera::visibility::RenderLayers>,
-    draws: Query<
-        'w,
-        's,
-        (&'static mut Visibility, &'static mut bevy::mesh::MeshTag),
-        Without<Instance>,
-    >,
-}
-
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn pose(
     owner: State,
     clock: Res<super::Clock>,
     prediction: Res<crate::field_view::Prediction>,
     art: Option<Res<Art>>,
-    PosePublication {
-        mut roots,
-        mut surfaces,
-        records,
-        mut shadow_layers,
-        mut draws,
-    }: PosePublication,
+    mut roots: Query<(&mut Instance, &mut Transform, &mut Visibility)>,
+    mut surfaces: ResMut<Assets<WorldSurface>>,
+    records: Res<SurfaceRecords>,
+    mut shadow_layers: Query<&mut bevy::camera::visibility::RenderLayers>,
+    mut draws: Query<(&mut Visibility, &mut bevy::mesh::MeshTag), Without<Instance>>,
     warming: Option<Res<warm::Draws>>,
     mut residency: ResMut<ResidencyStats>,
 ) {
@@ -1460,33 +1402,23 @@ fn pose(
         prediction: future.map(|_| prediction.counts()[0]),
         clock: clock.0.tick(),
     };
-    let render_origin = render_origin(scene);
+    let anchor = render_origin(scene);
+    let frame = Frame::new(scene, key.clock, anchor);
+    let next = future.map(|s| Frame::new(s, key.clock.wrapping_add(1), anchor));
     for (mut instance, mut transform, mut visibility) in &mut roots {
-        let part = &art.models[&instance.model][instance.part];
+        let instance = &mut *instance;
+        let part = art.part(instance);
         let endpoints_changed = instance.render.key != Some(key);
         if endpoints_changed {
-            let mut cache = std::mem::take(&mut instance.render);
-            model_pose(
-                scene,
-                &instance,
-                part,
-                clock.0.tick(),
-                render_origin,
-                &mut cache.from,
-            );
-            if let Some(next) = future {
-                model_pose(
-                    next,
-                    &instance,
-                    part,
-                    clock.0.tick().wrapping_add(1),
-                    render_origin,
-                    &mut cache.to,
-                );
+            let model = &instance.model;
+            let placement = &instance.placement;
+            let cache = &mut instance.render;
+            frame.sample(model, placement, part, &mut cache.from);
+            if let Some(next) = &next {
+                next.sample(model, placement, part, &mut cache.to)
             }
             cache.key = Some(key);
-            instance.render = cache;
-            let slot = instance.render.from.slot;
+            let slot = cache.from.slot;
             if instance.clip.map(|c| c.0) != slot {
                 instance.clip = slot.map(|slot| (slot, scene.session.events.tick()));
             }
@@ -1499,67 +1431,61 @@ fn pose(
             residency.skipped_publications += 1;
             continue;
         }
-        let continuous = future.is_some() && cache.from.continuous(&cache.to);
-        let alpha = if continuous { prediction.alpha } else { 0. };
-        let mut render_transform = cache.from.transform;
-        if alpha > 0. {
-            render_transform.translation = render_transform
-                .translation
-                .lerp(cache.to.transform.translation, alpha);
-            render_transform.rotation = render_transform
-                .rotation
-                .slerp(cache.to.transform.rotation, alpha);
-            render_transform.scale = render_transform.scale.lerp(cache.to.transform.scale, alpha);
-        }
-        transform.set_if_neq(render_transform);
-        visibility.set_if_neq(if cache.from.visible {
-            Visibility::Inherited
-        } else {
-            Visibility::Hidden
-        });
-        if endpoints_changed {
-            for (index, handle) in instance.materials.iter().enumerate() {
-                let from = &cache.from.materials[index];
-                let target = continuous.then(|| &cache.to.materials[index]);
-                let motion = target.map_or(Vec4::ZERO, |to| {
-                    crate::field_view::prediction::uv_scrolls(
-                        from.offsets,
-                        to.offsets,
-                        from.scrolls,
-                        1.,
-                    ) - from.offsets
-                });
-                let tint_motion = target.map_or(Vec4::ZERO, |to| to.tint - from.tint);
-                // Visibility/camera discontinuities keep their committed fog. The
-                // ordinary draws share one interpolated range in the camera buffer.
-                let view_fog = cache.from.fog_range != Vec4::ZERO
-                    && (future.is_none()
-                        || continuous
-                        || cache.from.fog_range == cache.to.fog_range);
-                if let Some(surface) = surfaces.get_mut_untracked(handle) {
-                    records.update_world(surface, from.blend, |state| {
-                        state.uv_offsets = from.offsets;
-                        state.uv_motion = motion;
-                        state.tint = from.tint;
-                        state.tint_motion = tint_motion;
-                        state.fog_color = fog_color;
-                        state.fog_range = if view_fog {
-                            Vec4::W * 2.
-                        } else {
-                            cache.from.fog_range.truncate().extend(0.)
-                        };
-                    });
-                }
+        let from = &cache.from;
+        let to = next
+            .as_ref()
+            .and_then(|_| from.continuous(&cache.to).then_some(&cache.to));
+        let alpha = to.map_or(0., |_| prediction.alpha);
+        let placement = match to {
+            Some(target) if alpha > 0. => {
+                affine::interpolate(from.transform, target.transform, alpha)
             }
-            let mut moving = std::mem::take(&mut instance.motion_draws);
-            moving.clear();
-            moving.extend(instance.draws.iter().filter_map(|&(entity, slot)| {
-                surfaces
-                    .get(&instance.materials[slot])
-                    .is_some_and(|surface| surface.uniform.moving())
-                    .then_some(entity)
-            }));
-            instance.motion_draws = moving;
+            _ => from.transform,
+        };
+        transform.set_if_neq(placement);
+        visibility.set_if_neq(visible_when(from.visible));
+        if endpoints_changed {
+            // Visibility/camera discontinuities keep their committed fog. Ordinary
+            // draws share the interpolated range in the camera buffer.
+            let view_fog = from.fog_range != Vec4::ZERO
+                && (next.is_none() || to.is_some() || from.fog_range == cache.to.fog_range);
+            let fog = if view_fog {
+                Vec4::W * 2.
+            } else {
+                from.fog_range.truncate().extend(0.)
+            };
+            for (index, handle) in instance.materials.iter().enumerate() {
+                let Some(surface) = surfaces.get_mut_untracked(handle) else {
+                    continue;
+                };
+                let draw = &from.materials[index];
+                let end = to.map(|pose| &pose.materials[index]);
+                records.update_world(surface, draw.blend, |state| {
+                    state.uv_offsets = draw.offsets;
+                    state.uv_motion = end.map_or(Vec4::ZERO, |t| {
+                        crate::field_view::prediction::uv_scrolls(
+                            draw.offsets,
+                            t.offsets,
+                            draw.scrolls,
+                            1.,
+                        ) - draw.offsets
+                    });
+                    state.tint = draw.tint;
+                    state.tint_motion = end.map_or(Vec4::ZERO, |t| t.tint - draw.tint);
+                    state.fog_color = fog_color;
+                    state.fog_range = fog;
+                });
+            }
+            instance.motion_draws.clear();
+            instance
+                .motion_draws
+                .extend(instance.draws.iter().filter_map(|&(entity, slot)| {
+                    surfaces
+                        .get(&instance.materials[slot])?
+                        .uniform
+                        .moving()
+                        .then_some(entity)
+                }));
         }
         for &entity in &instance.motion_draws {
             if let Ok((_, mut tag)) = draws.get_mut(entity) {
@@ -1569,402 +1495,422 @@ fn pose(
         if !endpoints_changed {
             continue;
         }
-        shadows::update_range(scene, &instance, &mut shadow_layers);
-        let session = &scene.session;
-        let character = scene.character_role(&instance.model);
-        let hidden = character.and_then(|character| {
-            resonance_content::appearance::hidden_accessory(
-                character,
-                &session.events.world.event_flags,
-            )
-        });
-        if character.is_none() {
+        shadows::update_range(scene, instance, &mut shadow_layers);
+        let Some(character) = scene.character_role(&instance.model) else {
             continue;
-        }
+        };
+        let hidden = resonance_content::appearance::hidden_accessory(
+            character,
+            &scene.session.events.world.event_flags,
+        );
         for &(entity, slot) in &instance.draws {
             if let Ok((mut visibility, _)) = draws.get_mut(entity) {
                 // Hide accessory geometry without removing its animated bones.
                 let hide = part.hides_material(slot, |name| {
                     name.starts_with("kk") || hidden == Some(name.as_str())
                 });
-                visibility.set_if_neq(if hide {
-                    Visibility::Hidden
-                } else {
-                    Visibility::Inherited
-                });
+                visibility.set_if_neq(visible_when(!hide));
             }
         }
     }
 }
-fn model_pose(
-    scene: &Scene,
-    instance: &Instance,
-    part: &Part,
+
+/// Immutable travel and lighting state shared by all models at one endpoint.
+struct Frame<'a> {
+    scene: &'a Scene,
     clock: u32,
-    render_origin: Option<Position>,
-    out: &mut interpolation::ModelPose,
-) {
-    out.materials.clear();
-    let mut transform = Transform::IDENTITY;
-    let session = &scene.session;
-    let state = session.travel.state();
-    let mount = session.travel.displayed_mount();
-    let tick = session.events.tick();
-    let formation = &session.events.world.party.as_ref().unwrap().formation;
-    let cinema = session.cinematic.as_ref();
-    let portal = session.portal();
-    let portal_age = portal.and_then(game::Portal::effect_ticks);
-    let origin = cinema.map_or(state.position, cinematic::origin);
-    let angel_progress = session
-        .events
-        .memory()
-        .read(
-            resonance_content::appearance::ANGEL_PROGRESS,
-            symphonia_script::Width::S32,
-        )
-        .expect("angel progress is a valid global");
-    let character = scene.character_role(&instance.model);
-    let marker_policy = scene.marker_policy(&instance.model);
-    let at_height = |position: Position, height| {
-        let [x, y, _] = position.map();
-        Position::from_map([x, y, height]).unwrap()
-    };
-    let mut visible = true;
-    let mut slot = None;
-    let mut heading = 0.;
-    let mut scale = Vec3::ONE;
-    let mut uv_offset = 0.;
-    let mut brightness = 1.;
-    let mut alpha = 1.;
-    let position = match instance.placement {
-        Placement::Barrier(index) => {
-            if let Some(barrier) = scene.effects.barriers.get(index).and_then(Option::as_ref) {
-                heading = barrier.heading;
-                uv_offset = barrier.uv_offset();
-                barrier.position
-            } else {
-                visible = false;
-                state.position
-            }
-        }
-        Placement::Wake(index) => {
-            if let Some(wake) = &scene.effects.wakes[index] {
-                let fraction = wake.age as f32 / wake.duration as f32;
-                scale = Vec3::splat(0.6 * (1. + fraction));
-                let fade_in = fraction * 5.;
-                let fade_out = (1. - fraction) * 1.25;
-                brightness = fade_in.min(fade_out);
-                uv_offset = (tick & 255) as f32 / 256.;
-                slot = Some(0);
-                wake.position
-            } else {
-                visible = false;
-                state.position
-            }
-        }
-        Placement::Flight(member) => {
-            visible = mount == Mount::Rheairds && member < formation.len();
-            let (position, lift) = flight_position(session, member);
-            scale = Vec3::splat(lift);
-            if instance.model == Model::Actor(effects::PORTAL_MODEL) {
-                visible &= portal_age.is_some();
-                scale = Vec3::ONE;
-                slot = portal_age.map(|_| 0);
-            } else if instance.model == Model::Actor(RHEAIRD_EXHAUST) {
-                let fraction = session.travel.speed_fraction();
-                scale *= Vec3::new(
-                    0.5 + 0.5 * fraction,
-                    0.25 + 0.75 * fraction,
-                    0.5 + 0.5 * fraction,
-                );
-                uv_offset = (tick & 127) as f32 / 128.;
-                brightness = (64. + 64. * fraction) / 255.;
-                slot = Some(0);
-            } else {
-                uv_offset = member as f32 * 0.25;
-            }
-            position
-        }
-        Placement::Enemy(index) => {
-            if let Some(symbol) = session.enemies.get(index) {
-                alpha = f32::from(session.travel.enemy_opacity(symbol.position)) / 255.;
-                visible = instance.model
-                    == Model::Actor(ENEMY_SYMBOL_0 + u16::from(symbol.variant))
-                    && alpha > 0.;
-                heading = symbol.display_heading();
-                slot = Some(symbol.animation);
-                symbol.position
-            } else {
-                visible = false;
-                state.position
-            }
-        }
-        Placement::Landmark(ref id) => {
-            visible = session
-                .locations
-                .appearance(id)
-                .is_some_and(|a| match a.marker {
-                    Marker::Model(key) => instance.model == Model::Marker(key),
-                    Marker::FieldPoint => {
-                        (instance.model == Model::Actor(FIELD_POINT)
-                            || marker_policy == MarkerPresentation::FieldPoint)
-                            && a.interaction != resonance_content::overworld::Interaction::Disabled
-                    }
-                    _ => false,
-                });
-            visible |= instance.model == Model::Actor(FIELD_POINT)
-                && session
-                    .discovery()
-                    .is_some_and(|(location, _)| location == id);
-            if part.spec.autoplay
-                || (instance.model == Model::Actor(FIELD_POINT)
-                    || marker_policy == MarkerPresentation::Portal)
-            {
-                slot = Some(0);
-            }
-            if marker_policy == MarkerPresentation::FieldPoint {
-                let [near, far] = scene
-                    .package
-                    .definition
-                    .movement
-                    .camera_distances
-                    .for_view(state.alternate_perspective);
-                alpha = ((far - session.travel.camera_distance()) / (far - near)).clamp(0., 1.);
-                visible &= !uses_long_range(mount) && alpha > 0.;
-            }
-            if marker_policy == MarkerPresentation::Portal {
-                let landmark = session.locations.definition(id).unwrap();
-                let position = scene.landmarks[id];
-                // The portal archive also contains reference spheres more than
-                // 22,000 units from its origin. Gate this
-                // model at 10,000 + entrance radius, before mesh culling.
-                visible &= origin.distance_to(position) < 10000. + landmark.radius;
-                at_height(position, 0.)
-            } else {
-                scene.landmarks[id]
-            }
-        }
-        Placement::Single => match instance.model {
-            Model::Sky(variant) => {
-                visible = variant == scene.sky && cinema.is_none_or(|c| c.definition.sky);
-                cinema.map_or_else(|| at_height(origin, -100.), cinematic::sky_position)
-            }
-            Model::Tile(index, alternate) => {
-                visible = scene.alternates.contains(&index) == alternate;
-                if part.spec.autoplay {
-                    slot = Some(0);
-                }
-                Position::from_map([
-                    (index % 12) as f32 * TILE_SIZE + TILE_SIZE / 2.,
-                    (index / 12) as f32 * TILE_SIZE + TILE_SIZE / 2.,
-                    0.,
-                ])
-                .unwrap()
-            }
-            Model::Character(ref owner, true) => {
-                let member = formation.iter().take(4).position(|key| key == owner);
-                visible = mount == Mount::Rheairds && member.is_some();
-                slot = Some(0);
-                if let Some(member) = member {
-                    let (position, lift) = flight_position(session, member);
-                    scale = Vec3::splat(lift);
-                    position
-                } else {
-                    state.position
-                }
-            }
-            Model::Character(ref owner, false) => {
-                heading = state.heading;
-                let leader = owner == scene.leader();
-                visible = matches!(mount, Mount::Foot | Mount::Noishe) && leader
-                    || mount == Mount::Ship && state.mount == Mount::Foot && leader;
-                slot = Some(
-                    if let Some(animation) = &scene.animation
-                        && leader
-                    {
-                        animation.slot
-                    } else if mount == Mount::Noishe && leader {
-                        4
-                    } else {
-                        locomotion_slot(mount, session.travel.speed())
-                    },
-                );
-                at_height(state.position, state.altitude)
-            }
-            Model::Actor(id) => {
-                heading = state.heading;
-                visible = match mount {
-                    Mount::Noishe => id == NOISHE,
-                    Mount::Ship => id == SHIP || id == SHIP_TRAVEL_EFFECT,
-                    _ => false,
-                };
-                slot = Some(locomotion_slot(mount, session.travel.speed()));
-                if id == SHIP {
-                    let (position, size) =
-                        session.travel.ship_pose().unwrap_or((state.position, 0.));
-                    scale = Vec3::splat(size);
-                    at_height(position, 0.)
-                } else if id == SHIP_TRAVEL_EFFECT {
-                    visible &= state.mount == Mount::Ship && session.travel.player_has_control();
-                    let fraction = session.travel.speed_fraction();
-                    scale = Vec3::splat(0.3 * (1. + fraction));
-                    brightness = fraction;
-                    uv_offset = (tick & 63) as f32 / 64.;
-                    slot = Some(0);
-                    at_height(state.position, 0.)
-                } else {
-                    at_height(state.position, state.altitude)
-                }
-            }
-            Model::Cinematic(actor) => {
-                let playback = cinema.unwrap();
-                slot = Some(0);
-                alpha = cinematic::opacity(playback, actor);
-                visible = alpha > 0.;
-                if cinematic::background(&playback.definition, actor) {
-                    cinematic::sky_position(playback)
-                } else {
-                    state.position
-                }
-            }
-            Model::Marker(_) => unreachable!(),
-        },
-    };
-    let fading_vehicle = matches!(
-        instance.model,
-        Model::Actor(RHEAIRD | RHEAIRD_EXHAUST) | Model::Character(_, true)
-    );
-    if fading_vehicle {
-        alpha *= portal.map_or(1., |p| f32::from(p.vehicle_opacity()) / 255.);
-        visible &= alpha > 0.;
-    }
-    let delta = origin.displacement_to(position);
-    if instance.model == Model::Actor(FIELD_POINT) {
-        // Keep discoveries visible across the same ground horizon as other
-        // landmarks; the contact radius must not become their draw distance.
-        // Long-range vehicle travel still suppresses their interaction/model.
-        let distance = delta[0].hypot(delta[1]);
-        alpha *= ((10000. - distance) / 2000.).clamp(0., 1.);
-        visible &= !uses_long_range(mount) && alpha > 0.;
-    }
-    if matches!(instance.model, Model::Actor(_) | Model::Character(..)) && cinema.is_some() {
-        visible = false;
-    }
-    // Cull the mesh bounds and place each part relative to the actor.
-    transform.translation = render_origin.map_or_else(
-        || Vec3::new(delta[0], delta[1], position.map()[2]),
-        |anchor| interpolation::render_position(anchor, origin, position),
-    ) + Vec3::from_array(part.spec.translation);
-    transform.scale = scale;
-    let background = matches!(instance.model, Model::Sky(_))
-        || matches!(instance.model, Model::Cinematic(actor)
-                    if cinematic::background(&cinema.unwrap().definition, actor));
-    let fog_range = if !background {
-        let far = if cinema.is_some() {
+    anchor: Option<Position>,
+    origin: Position,
+    fog: Vec4,
+    angel_progress: i32,
+}
+impl<'a> Frame<'a> {
+    fn new(scene: &'a Scene, clock: u32, anchor: Option<Position>) -> Self {
+        let session = &scene.session;
+        let origin = session
+            .cinematic
+            .as_ref()
+            .map_or(session.travel.state().position, cinematic::origin);
+        let far = if session.cinematic.is_some() {
             cinematic::FAR_CLIP
         } else {
             session.travel.camera_distance() + 10000.
         };
-        Vec4::new(far * 0.5, far * 0.75, 0., 0.)
-    } else {
-        Vec4::ZERO
-    };
-    out.fog_range = fog_range;
-    // Compute stage coordinates and their interpolation policy together.
-    // Atlas frame choices are discrete, whereas scrolls follow the shortest wrap.
-    let stage = |stage: usize, binding: &Option<resonance_content::TextureBinding>| {
-        let texture = binding.as_ref().map(|b| b.texture);
-        if instance.model == Model::Actor(effects::BARRIER_MODEL) {
-            // The impact moves the primary UVs even without a sampled texture.
-            return if stage == 0 {
-                (Vec2::new(0., uv_offset), texture.is_some())
-            } else {
-                (Vec2::ZERO, false)
-            };
+        let fog = Vec4::new(far * 0.5, far * 0.75, 0., 0.);
+        let angel_progress = session
+            .events
+            .memory()
+            .read(
+                resonance_content::appearance::ANGEL_PROGRESS,
+                symphonia_script::Width::S32,
+            )
+            .expect("angel progress is a valid global");
+        Self {
+            scene,
+            clock,
+            anchor,
+            origin,
+            fog,
+            angel_progress,
         }
-        if marker_policy == MarkerPresentation::FieldPoint {
-            return (Vec2::new((tick & 127) as f32 / 128., 0.), texture.is_some());
-        }
-        let Some(texture) = texture else {
-            return (Vec2::ZERO, false);
+    }
+    fn sample(
+        &self,
+        model: &Model,
+        placement: &Placement,
+        part: &Part,
+        out: &mut interpolation::ModelPose,
+    ) {
+        let scene = self.scene;
+        let origin = self.origin;
+        let session = &scene.session;
+        let state = session.travel.state();
+        let travel = &session.travel;
+        let flags = &session.events.world.event_flags;
+        let mount = travel.displayed_mount();
+        let tick = session.events.tick();
+        let formation = &session.events.world.party.as_ref().unwrap().formation;
+        let cinema = session.cinematic.as_ref();
+        let portal = session.portal();
+        let portal_age = portal.and_then(game::Portal::effect_ticks);
+        let character = scene.character_role(model);
+        let marker_policy = scene.marker_policy(model);
+        let at_height = |position: Position, height| {
+            let [x, y, _] = position.map();
+            Position::from_map([x, y, height]).unwrap()
         };
-        match instance.model {
-            Model::Sky(variant) => (
-                Vec2::new(effects::sky_scroll(variant, texture, tick), 0.),
-                true,
-            ),
-            Model::Actor(effects::PORTAL_MODEL) => (
-                Vec2::new(0., effects::portal_uv(portal_age.unwrap_or(0), texture)),
-                matches!(texture, 1 | 2),
-            ),
-            Model::Cinematic(actor) => cinematic::uv(cinema.unwrap(), actor, texture, clock),
-            Model::Tile(..) => part
-                .spec
-                .texture_animations
-                .iter()
-                .find(|a| a.texture == texture)
-                .map_or((Vec2::ZERO, false), |a| {
-                    (Vec2::from_array(a.offset(u64::from(tick))), a.is_scroll())
-                }),
-            _ => {
-                let mut v = if texture == 0 { uv_offset } else { 0. };
-                if let Some(character) = character
-                    && let Some(channels) = &part.spec.appearance
+        let mut visible = true;
+        let mut slot = None;
+        let mut heading = 0.;
+        let mut scale = Vec3::ONE;
+        let mut uv_offset = 0.;
+        let mut brightness = 1.;
+        let mut alpha = 1.;
+        let position = match *placement {
+            Placement::Barrier(index) => {
+                if let Some(barrier) = scene.effects.barriers.get(index).and_then(Option::as_ref) {
+                    heading = barrier.heading;
+                    uv_offset = barrier.uv_offset();
+                    barrier.position
+                } else {
+                    visible = false;
+                    state.position
+                }
+            }
+            Placement::Wake(index) => {
+                if let Some(wake) = &scene.effects.wakes[index] {
+                    let fraction = wake.age as f32 / wake.duration as f32;
+                    scale = Vec3::splat(0.6 * (1. + fraction));
+                    let fade_in = fraction * 5.;
+                    let fade_out = (1. - fraction) * 1.25;
+                    brightness = fade_in.min(fade_out);
+                    uv_offset = (tick & 255) as f32 / 256.;
+                    slot = Some(0);
+                    wake.position
+                } else {
+                    visible = false;
+                    state.position
+                }
+            }
+            Placement::Flight(member) => {
+                visible = mount == Mount::Rheairds && member < formation.len();
+                let (position, lift) = flight_position(session, member);
+                scale = Vec3::splat(lift);
+                if *model == Model::Actor(effects::PORTAL_MODEL) {
+                    visible &= portal_age.is_some();
+                    scale = Vec3::ONE;
+                    slot = portal_age.map(|_| 0);
+                } else if *model == Model::Actor(RHEAIRD_EXHAUST) {
+                    let fraction = travel.speed_fraction();
+                    scale *= Vec3::new(
+                        0.5 + 0.5 * fraction,
+                        0.25 + 0.75 * fraction,
+                        0.5 + 0.5 * fraction,
+                    );
+                    uv_offset = (tick & 127) as f32 / 128.;
+                    brightness = (64. + 64. * fraction) / 255.;
+                    slot = Some(0);
+                } else {
+                    uv_offset = member as f32 * 0.25;
+                }
+                position
+            }
+            Placement::Enemy(index) => {
+                if let Some(symbol) = session.enemies.get(index) {
+                    alpha = f32::from(travel.enemy_opacity(symbol.position)) / 255.;
+                    visible = *model == Model::Actor(ENEMY_SYMBOL_0 + u16::from(symbol.variant))
+                        && alpha > 0.;
+                    heading = symbol.display_heading();
+                    slot = Some(symbol.animation);
+                    symbol.position
+                } else {
+                    visible = false;
+                    state.position
+                }
+            }
+            Placement::Landmark(ref id) => {
+                visible = session
+                    .locations
+                    .appearance(id)
+                    .is_some_and(|a| match a.marker {
+                        Marker::Model(key) => *model == Model::Marker(key),
+                        Marker::FieldPoint => {
+                            (*model == Model::Actor(FIELD_POINT)
+                                || marker_policy == MarkerPresentation::FieldPoint)
+                                && a.interaction
+                                    != resonance_content::overworld::Interaction::Disabled
+                        }
+                        _ => false,
+                    });
+                visible |= *model == Model::Actor(FIELD_POINT)
+                    && session
+                        .discovery()
+                        .is_some_and(|(location, _)| location == id);
+                if part.spec.autoplay
+                    || (*model == Model::Actor(FIELD_POINT)
+                        || marker_policy == MarkerPresentation::Portal)
                 {
-                    use resonance_content::appearance::{costume_frame, forced_face};
-                    if channels.costume == Some(texture) {
-                        v += f32::from(costume_frame(character, &session.events.world.event_flags))
-                            / 4.;
+                    slot = Some(0);
+                }
+                if marker_policy == MarkerPresentation::FieldPoint {
+                    let [near, far] = scene
+                        .package
+                        .definition
+                        .movement
+                        .camera_distances
+                        .for_view(state.alternate_perspective);
+                    alpha = ((far - travel.camera_distance()) / (far - near)).clamp(0., 1.);
+                    visible &= !uses_long_range(mount) && alpha > 0.;
+                }
+                if marker_policy == MarkerPresentation::Portal {
+                    let landmark = session.locations.definition(id).unwrap();
+                    let position = scene.landmarks[id];
+                    // The portal archive also contains reference spheres more than
+                    // 22,000 units from its origin. Gate this
+                    // model at 10,000 + entrance radius, before mesh culling.
+                    visible &= origin.distance_to(position) < 10000. + landmark.radius;
+                    at_height(position, 0.)
+                } else {
+                    scene.landmarks[id]
+                }
+            }
+            Placement::Single => match *model {
+                Model::Sky(variant) => {
+                    visible = variant == scene.sky && cinema.is_none_or(|c| c.definition.sky);
+                    cinema.map_or_else(|| at_height(origin, -100.), cinematic::sky_position)
+                }
+                Model::Tile(index, alternate) => {
+                    visible = scene.alternates.contains(&index) == alternate;
+                    if part.spec.autoplay {
+                        slot = Some(0);
                     }
-                    if channels.eyes == Some(texture) {
-                        v += f32::from(forced_face(character, angel_progress).unwrap_or(0)) / 16.;
+                    Position::from_map([
+                        (index % 12) as f32 * TILE_SIZE + TILE_SIZE / 2.,
+                        (index / 12) as f32 * TILE_SIZE + TILE_SIZE / 2.,
+                        0.,
+                    ])
+                    .unwrap()
+                }
+                Model::Character(ref owner, true) => {
+                    let member = formation.iter().take(4).position(|key| key == owner);
+                    visible = mount == Mount::Rheairds && member.is_some();
+                    slot = Some(0);
+                    if let Some(member) = member {
+                        let (position, lift) = flight_position(session, member);
+                        scale = Vec3::splat(lift);
+                        position
+                    } else {
+                        state.position
                     }
                 }
-                let scrolls = matches!(
-                    instance.model,
-                    Model::Actor(RHEAIRD_EXHAUST | SHIP_TRAVEL_EFFECT)
-                ) || matches!(instance.placement, Placement::Wake(_));
-                (Vec2::new(0., v), texture == 0 && scrolls)
-            }
-        }
-    };
-    let tint = Vec3::splat(brightness).extend(alpha);
-    let fade = fading_vehicle || matches!(instance.placement, Placement::Enemy(_));
-    out.materials
-        .extend(part.spec.materials.iter().map(|binding| {
-            let (a, scroll_a) = stage(0, &binding.color);
-            let (b, scroll_b) = stage(1, &binding.multiply);
-            interpolation::SurfacePose {
-                offsets: Vec4::new(a.x, a.y, b.x, b.y),
-                tint: part.outline_tint(binding) * tint,
-                blend: fade.then(|| {
-                    if instance.model == Model::Actor(RHEAIRD_EXHAUST) {
-                        Some(Blend::Additive)
+                Model::Character(ref owner, false) => {
+                    heading = state.heading;
+                    let leader = owner == scene.leader();
+                    visible = matches!(mount, Mount::Foot | Mount::Noishe) && leader
+                        || mount == Mount::Ship && state.mount == Mount::Foot && leader;
+                    slot = Some(
+                        if let Some(animation) = &scene.animation
+                            && leader
+                        {
+                            animation.slot
+                        } else if mount == Mount::Noishe && leader {
+                            4
+                        } else {
+                            locomotion_slot(mount, travel.speed())
+                        },
+                    );
+                    at_height(state.position, state.altitude)
+                }
+                Model::Actor(id) => {
+                    heading = state.heading;
+                    visible = match mount {
+                        Mount::Noishe => id == NOISHE,
+                        Mount::Ship => id == SHIP || id == SHIP_TRAVEL_EFFECT,
+                        _ => false,
+                    };
+                    slot = Some(locomotion_slot(mount, travel.speed()));
+                    if id == SHIP {
+                        let (position, size) = travel.ship_pose().unwrap_or((state.position, 0.));
+                        scale = Vec3::splat(size);
+                        at_height(position, 0.)
+                    } else if id == SHIP_TRAVEL_EFFECT {
+                        visible &= state.mount == Mount::Ship && travel.player_has_control();
+                        let fraction = travel.speed_fraction();
+                        scale = Vec3::splat(0.3 * (1. + fraction));
+                        brightness = fraction;
+                        uv_offset = (tick & 63) as f32 / 64.;
+                        slot = Some(0);
+                        at_height(state.position, 0.)
                     } else {
-                        crate::materials::scene_blend(binding, alpha < 1.)
+                        at_height(state.position, state.altitude)
                     }
-                }),
-                scrolls: [scroll_a, scroll_b],
+                }
+                Model::Cinematic(actor) => {
+                    let playback = cinema.unwrap();
+                    slot = Some(0);
+                    alpha = cinematic::opacity(playback, actor);
+                    visible = alpha > 0.;
+                    if cinematic::background(&playback.definition, actor) {
+                        cinematic::sky_position(playback)
+                    } else {
+                        state.position
+                    }
+                }
+                Model::Marker(_) => unreachable!(),
+            },
+        };
+        let fading_vehicle = matches!(
+            *model,
+            Model::Actor(RHEAIRD | RHEAIRD_EXHAUST) | Model::Character(_, true)
+        );
+        if fading_vehicle {
+            alpha *= portal.map_or(1., |p| f32::from(p.vehicle_opacity()) / 255.);
+            visible &= alpha > 0.;
+        }
+        let delta = origin.displacement_to(position);
+        if *model == Model::Actor(FIELD_POINT) {
+            // Keep discoveries visible across the same ground horizon as other
+            // landmarks; the contact radius must not become their draw distance.
+            // Long-range vehicle travel still suppresses their interaction/model.
+            let distance = delta[0].hypot(delta[1]);
+            alpha *= ((10000. - distance) / 2000.).clamp(0., 1.);
+            visible &= !uses_long_range(mount) && alpha > 0.;
+        }
+        if matches!(*model, Model::Actor(_) | Model::Character(..)) && cinema.is_some() {
+            visible = false;
+        }
+        // Cull the mesh bounds and place each part relative to the actor.
+        let translation = self.anchor.map_or_else(
+            || Vec3::new(delta[0], delta[1], position.map()[2]),
+            |anchor| interpolation::render_position(anchor, origin, position),
+        ) + Vec3::from_array(part.spec.translation);
+        let background = matches!(*model, Model::Sky(_))
+            || matches!(*model, Model::Cinematic(actor)
+                    if cinematic::background(&cinema.unwrap().definition, actor));
+        out.fog_range = if background { Vec4::ZERO } else { self.fog };
+        // Compute stage coordinates and their interpolation policy together.
+        // Atlas frame choices are discrete, whereas scrolls follow the shortest wrap.
+        let stage = |stage: usize, binding: &Option<resonance_content::TextureBinding>| {
+            let texture = binding.as_ref().map(|b| b.texture);
+            if *model == Model::Actor(effects::BARRIER_MODEL) {
+                // The impact moves the primary UVs even without a sampled texture.
+                return if stage == 0 {
+                    (Vec2::new(0., uv_offset), texture.is_some())
+                } else {
+                    (Vec2::ZERO, false)
+                };
             }
-        }));
-    transform.rotation = if matches!(
-        instance.placement,
-        Placement::Barrier(_) | Placement::Landmark(_) | Placement::Enemy(_)
-    ) {
-        Quat::from_rotation_z(heading)
-    } else {
-        travel_rotation(
-            &instance.model,
-            mount,
-            heading,
-            state.camera_yaw,
-            session.travel.pitch(),
-            session.travel.bank(),
-        )
-    };
-    out.transform = transform;
-    out.visible = visible;
-    out.slot = slot;
+            if marker_policy == MarkerPresentation::FieldPoint {
+                return (Vec2::new((tick & 127) as f32 / 128., 0.), texture.is_some());
+            }
+            let Some(texture) = texture else {
+                return (Vec2::ZERO, false);
+            };
+            match *model {
+                Model::Sky(variant) => (
+                    Vec2::new(effects::sky_scroll(variant, texture, tick), 0.),
+                    true,
+                ),
+                Model::Actor(effects::PORTAL_MODEL) => (
+                    Vec2::new(0., effects::portal_uv(portal_age.unwrap_or(0), texture)),
+                    matches!(texture, 1 | 2),
+                ),
+                Model::Cinematic(actor) => {
+                    cinematic::uv(cinema.unwrap(), actor, texture, self.clock)
+                }
+                Model::Tile(..) => part
+                    .spec
+                    .texture_animations
+                    .iter()
+                    .find(|a| a.texture == texture)
+                    .map_or((Vec2::ZERO, false), |a| {
+                        (Vec2::from_array(a.offset(u64::from(tick))), a.is_scroll())
+                    }),
+                _ => {
+                    let mut v = if texture == 0 { uv_offset } else { 0. };
+                    if let Some(character) = character
+                        && let Some(channels) = &part.spec.appearance
+                    {
+                        use resonance_content::appearance::{costume_frame, forced_face};
+                        if channels.costume == Some(texture) {
+                            v += f32::from(costume_frame(character, flags)) / 4.;
+                        }
+                        if channels.eyes == Some(texture) {
+                            v +=
+                                f32::from(forced_face(character, self.angel_progress).unwrap_or(0))
+                                    / 16.;
+                        }
+                    }
+                    let scrolls =
+                        matches!(*model, Model::Actor(RHEAIRD_EXHAUST | SHIP_TRAVEL_EFFECT))
+                            || matches!(*placement, Placement::Wake(_));
+                    (Vec2::new(0., v), texture == 0 && scrolls)
+                }
+            }
+        };
+        let tint = Vec3::splat(brightness).extend(alpha);
+        let fade = fading_vehicle || matches!(*placement, Placement::Enemy(_));
+        out.materials.clear();
+        out.materials
+            .extend(part.spec.materials.iter().map(|binding| {
+                let (a, scroll_a) = stage(0, &binding.color);
+                let (b, scroll_b) = stage(1, &binding.multiply);
+                interpolation::SurfacePose {
+                    offsets: Vec4::new(a.x, a.y, b.x, b.y),
+                    tint: part.outline_tint(binding) * tint,
+                    blend: fade.then(|| {
+                        if *model == Model::Actor(RHEAIRD_EXHAUST) {
+                            Some(Blend::Additive)
+                        } else {
+                            crate::materials::scene_blend(binding, alpha < 1.)
+                        }
+                    }),
+                    scrolls: [scroll_a, scroll_b],
+                }
+            }));
+        let rotation = if matches!(
+            *placement,
+            Placement::Barrier(_) | Placement::Landmark(_) | Placement::Enemy(_)
+        ) {
+            Quat::from_rotation_z(heading)
+        } else {
+            travel_rotation(
+                model,
+                mount,
+                heading,
+                state.camera_yaw,
+                travel.pitch(),
+                travel.bank(),
+            )
+        };
+        out.transform = Transform {
+            translation,
+            rotation,
+            scale,
+        };
+        out.visible = visible;
+        out.slot = slot;
+    }
 }
 
 fn travel_rotation(
@@ -2120,7 +2066,7 @@ fn animate(
             .clip
             .filter(|_| instance.render.from.visible)
             .and_then(|(slot, start)| {
-                let part = &art.models[&instance.model][instance.part];
+                let part = art.part(&instance);
                 Some((part, animation_sample(scene, &instance, part, slot, start)?))
             });
         let Some((part, current)) = current else {
@@ -2288,7 +2234,7 @@ fn camera(
         (&mut Transform, &mut Projection, &mut DistanceFog),
         With<super::FieldCamera>,
     >,
-    mut terrain: Query<(&TerrainDraw, &mut super::draw_order::DrawOrder)>,
+    mut terrain: Query<(&TerrainDraw, &mut DrawOrder)>,
     mut outputs: ResMut<Assets<TitleOutput>>,
     mut clear: ResMut<ClearColor>,
 ) {
@@ -2318,14 +2264,7 @@ fn camera(
             .distance(next.transform.translation)
             < 1024.
         {
-            pose.transform.translation = pose
-                .transform
-                .translation
-                .lerp(next.transform.translation, prediction.alpha);
-            pose.transform.rotation = pose
-                .transform
-                .rotation
-                .slerp(next.transform.rotation, prediction.alpha);
+            pose.transform = affine::interpolate(pose.transform, next.transform, prediction.alpha);
             if scene.session.cinematic.is_none() && prediction.alpha > 0. {
                 let next_state = next_scene.session.travel.state();
                 center = travel_center(center, next_state.position, prediction.alpha);

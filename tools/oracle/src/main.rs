@@ -16,10 +16,10 @@ use std::{
 };
 
 fn sha256(bytes: &[u8]) -> String {
-    Sha256::digest(bytes)
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
+    hash_text(Sha256::digest(bytes).into())
+}
+fn hash_text(digest: [u8; 32]) -> String {
+    digest.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 #[derive(Parser)]
@@ -28,152 +28,170 @@ struct Args {
     #[command(subcommand)]
     command: Command,
 }
-#[derive(Subcommand)]
-enum Command {
+// Keep each command's arguments, help and implementation together. Clap
+// handles validation and conversion before any command can touch an output.
+macro_rules! commands {
+    ($(#[doc = $help:expr] $name:ident {
+        $($(#[$attr:meta])* $arg:ident: $ty:ty),* $(,)?
+    } => $run:expr;)+) => {
+        #[derive(Subcommand)]
+        enum Command {
+            $(#[doc = $help] $name { $($(#[$attr])* $arg: $ty),* },)+
+        }
+        fn main() -> Result<()> {
+            match Args::parse().command {
+                $(Command::$name { $($arg),* } => $run,)+
+            }
+        }
+    };
+}
+
+commands! {
     /// Print the descriptor required by a synthetic content library.
-    ContentDescriptor,
+    ContentDescriptor {} => {
+        use resonance_content::library::{Descriptor, GAME, VERSION};
+        let descriptor = Descriptor { version: VERSION, game: GAME.into() };
+        println!("{}", serde_json::to_string(&descriptor)?);
+        Ok(())
+    };
     /// Inspect a metadata document or bank#member binding in its effective library generation.
     ObserveDocument {
-        #[arg(long)]
-        assets: PathBuf,
-        #[arg(long)]
-        path: String,
-    },
+        #[arg(long)] assets: PathBuf,
+        #[arg(long)] path: String,
+    } => content::observe(&assets, |s| content::document(s, &path));
     /// Capture the current selected enemy inputs for an independent native observation.
     ObserveEnemy {
-        #[arg(long)]
-        assets: PathBuf,
-        #[arg(long)]
-        original: u8,
-    },
+        #[arg(long)] assets: PathBuf,
+        #[arg(long)] original: u8,
+    } => content::observe(&assets, |s| content::enemy(s, original));
     /// Observe current typed rules and the canonical files used for them.
     ObserveRules {
-        #[arg(long)]
-        assets: PathBuf,
-        #[arg(long, value_enum)]
-        domain: content::Domain,
-    },
+        #[arg(long)] assets: PathBuf,
+        #[arg(long, value_enum)] domain: content::Domain,
+    } => content::observe(&assets, |s| content::rules(s, domain));
     /// Prepare a selected current effect bank or stored scene for observation.
     ObserveEntry {
-        #[arg(long)]
-        assets: PathBuf,
-        #[arg(long, value_enum)]
-        kind: content::EntryKind,
-        #[arg(long)]
-        entry: String,
-    },
+        #[arg(long)] assets: PathBuf,
+        #[arg(long, value_enum)] kind: content::EntryKind,
+        #[arg(long)] entry: String,
+    } => content::observe(&assets, |s| content::entry(s, kind, &entry));
     /// Decode an observer's JSONC input with the production duplicate-key checks.
-    DecodeJson { path: PathBuf },
+    DecodeJson { path: PathBuf } => {
+        use resonance_content::library::{DESCRIPTOR, Descriptor, decode};
+        ensure!(fs::symlink_metadata(&path)?.file_type().is_file(), "observer input must be a regular file");
+        let bytes = fs::read(&path)?;
+        if path.file_name().is_some_and(|name| name == DESCRIPTOR) {
+            decode::<Descriptor>(&bytes)?.validate()?;
+        }
+        println!("{}", decode::<serde_json::Value>(&bytes)?);
+        Ok(())
+    };
     /// Render dialogue appearance variants through real scripts and compare pinned windows.
     Dialogue {
         case: PathBuf,
-        #[arg(long)]
-        output: PathBuf,
-        #[arg(long)]
-        native: Option<PathBuf>,
-    },
+        #[arg(long)] output: PathBuf,
+        #[arg(long)] native: Option<PathBuf>,
+    } => dialogue::run(&case, &output, native.as_deref());
     /// Prepare matched menu-test inventory in copies of a Dolphin state and native save.
     InventoryFixture {
         dolphin_state: PathBuf,
         native_save: PathBuf,
-        #[arg(long)]
-        output: PathBuf,
-        #[command(flatten)]
-        changes: Box<inventory_fixture::Changes>,
-        #[arg(long, default_value = "local/all-assets")]
-        cooked: PathBuf,
-    },
+        #[arg(long)] output: PathBuf,
+        #[command(flatten)] changes: Box<inventory_fixture::Changes>,
+        #[arg(long, default_value = "local/all-assets")] cooked: PathBuf,
+    } => inventory_fixture::run(&dolphin_state, &native_save, &output, &changes, &cooked);
     /// Index lossless Dolphin video by VI timestamp and extract requested frames.
     VideoFrames {
         video: PathBuf,
-        #[arg(long)]
-        output: PathBuf,
+        #[arg(long)] output: PathBuf,
         /// VI observation corresponding to the first presentation; negative for preroll.
-        #[arg(long, default_value_t = 0, allow_hyphen_values = true)]
-        first_vi: i64,
-        #[arg(long, num_args = 1..)]
-        vi: Vec<u32>,
-    },
+        #[arg(long, default_value_t = 0, allow_hyphen_values = true)] first_vi: i64,
+        #[arg(long, num_args = 1..)] vi: Vec<u32>,
+    } => video::run(&video, &output, first_vi, &vi);
     /// Replay a field save and paired Dolphin state, then compare registered frames/audio.
-    Pair {
-        case: PathBuf,
-        #[arg(long)]
-        disc: PathBuf,
-        #[arg(long, default_value = "local/all-assets")]
-        cooked: PathBuf,
-        #[arg(long)]
-        output: PathBuf,
-        #[arg(long, default_value = "target/debug/examples/checkpoint_replay")]
-        native: PathBuf,
-        #[arg(long, default_value = "dolphin-emu")]
-        dolphin: String,
-        /// Reuse a completed Dolphin capture directory with the same input, state and profile.
-        #[arg(long)]
-        reference: Option<PathBuf>,
-        /// Recompare an existing paired native recording with identical save/replay fixtures.
-        #[arg(long, requires = "reference")]
-        native_reference: Option<PathBuf>,
-    },
+    Pair { #[command(flatten)] options: pair::Options } => pair::run(&options);
     /// Diagnose reference-only zero gaps. Reports timing mismatch even when content matches.
     AnalyzeAudioGaps {
-        reference: PathBuf,
-        actual: PathBuf,
-        #[arg(long)]
-        output: PathBuf,
-        #[arg(long)]
-        reference_start_frame: u32,
-        #[arg(long, default_value_t = 0)]
-        actual_start_frame: u32,
-        #[arg(long)]
-        frames: u32,
-    },
+        #[command(flatten)] files: ComparedFiles,
+        #[command(flatten)] window: audio::gaps::Window,
+    } => {
+        let report = audio::gaps::analyze(&files.reference, &files.actual, window)?;
+        write_output(&files.output, serde_json::to_vec_pretty(&report)?)?;
+        println!("Matched {} of {} source frames; see {} for silent insertions and continuous-match status",
+            report.matched_source_frames, window.frames, files.output.display());
+        ensure!(report.matched_source_frames == window.frames, "non-silent content difference remains");
+        Ok(())
+    };
     /// Compare explicit PCM windows offline; never opens an audio output device.
     CompareAudio {
-        reference: PathBuf,
-        actual: PathBuf,
         /// Subtract a baseline recording at the same reference-frame offset.
-        #[arg(long)]
-        reference_baseline: Option<PathBuf>,
-        #[arg(long)]
-        output: PathBuf,
-        #[arg(long)]
-        reference_start_frame: u32,
-        #[arg(long)]
-        actual_start_frame: u32,
-        #[arg(long)]
-        frames: u32,
-        /// Absolute error in signed 16-bit PCM units.
-        #[arg(long, default_value_t = 0.)]
-        tolerance: f64,
-        #[arg(long, default_value_t = 0.)]
-        max_changed_fraction: f64,
-    },
+        #[arg(long)] reference_baseline: Option<PathBuf>,
+        #[command(flatten)] files: ComparedFiles,
+        #[command(flatten)] window: audio::Window,
+    } => {
+        let report = audio::compare(&files.reference, &files.actual, reference_baseline.as_deref(), &window)?;
+        write_report(&files.output, &report)?;
+        ensure!(report.passed, "audio comparison failed; see {}", files.output.display());
+        Ok(())
+    };
     /// Generate a GameCube DTM from an explicit sequence of controller polls.
     Dtm {
         case: PathBuf,
-        #[arg(long)]
-        output: PathBuf,
+        #[arg(long)] output: PathBuf,
         /// Recorded DTM accompanying the starting Dolphin savestate.
-        #[arg(long, requires = "start_poll")]
-        prefix: Option<PathBuf>,
+        #[arg(long, requires = "start_poll")] prefix: Option<PathBuf>,
         /// Consumed controller polls at the checkpoint; case polls are relative.
-        #[arg(long, requires = "prefix")]
-        start_poll: Option<u32>,
-    },
+        #[arg(long, requires = "prefix")] start_poll: Option<u32>,
+    } => {
+        let case = read_json(case)?;
+        let bytes = match prefix {
+            Some(path) => append_dtm(&case, &fs::read(path)?, start_poll.unwrap())?,
+            None => encode_dtm(&case)?,
+        };
+        let polls = (bytes.len() - 256) / 8;
+        write_output(&output, bytes)?;
+        println!("Wrote {} controller polls to {}", polls, output.display());
+        Ok(())
+    };
     /// Compare equal-size images; writes metrics and an amplified difference.
     Compare {
-        reference: PathBuf,
-        actual: PathBuf,
         /// Also usable for small UI elements whose errors a full-frame gate can miss.
-        #[arg(long, num_args = 4, value_names = ["X", "Y", "WIDTH", "HEIGHT"])]
-        region: Vec<u32>,
-        #[arg(long)]
-        output: PathBuf,
-        #[arg(long, default_value_t = 0)]
-        tolerance: u8,
-        #[arg(long, default_value_t = 0.)]
-        max_changed_fraction: f64,
-    },
+        #[arg(long, num_args = 4, value_names = ["X", "Y", "WIDTH", "HEIGHT"])] region: Vec<u32>,
+        #[command(flatten)] files: ComparedFiles,
+        #[arg(long, default_value_t = 0)] tolerance: u8,
+        #[arg(long, default_value_t = 0.)] max_changed_fraction: f64,
+    } => {
+        let region = (!region.is_empty()).then(|| region.try_into().expect("Clap requires four region values"));
+        let passed = compare(&files.reference, &files.actual, &files.output, tolerance, max_changed_fraction, region)?;
+        ensure!(passed, "oracle comparison failed; see {}", files.output.join("comparison.json").display());
+        Ok(())
+    };
+}
+
+#[derive(clap::Args)]
+struct ComparedFiles {
+    reference: PathBuf,
+    actual: PathBuf,
+    #[arg(long)]
+    output: PathBuf,
+}
+
+fn read_json<T: serde::de::DeserializeOwned>(path: impl AsRef<Path>) -> Result<T> {
+    Ok(serde_json::from_slice(&fs::read(path)?)?)
+}
+
+fn write_output(path: &Path, bytes: impl AsRef<[u8]>) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    Ok(fs::write(path, bytes)?)
+}
+
+fn write_report(path: &Path, report: &impl Serialize) -> Result<()> {
+    let text = serde_json::to_string_pretty(report)?;
+    write_output(path, &text)?;
+    println!("{text}");
+    Ok(())
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -222,60 +240,16 @@ struct PollInput {
 }
 
 fn encode_dtm(case: &ReplayCase) -> Result<Vec<u8>> {
-    ensure!(
-        case.game_id == "GQSEAF",
-        "only GQSEAF is supported by this oracle profile"
-    );
-    ensure!(
-        (1..=1_000_000).contains(&case.polls),
-        "poll count must be 1..=1000000"
-    );
-    let mut buttons = vec![0x4000u16; case.polls as usize]; // Controller connected.
-    let mut sticks = vec![[128u8; 2]; case.polls as usize];
-    let mut c_sticks = vec![[128u8; 2]; case.polls as usize];
-    for input in &case.inputs {
-        let end = input
-            .poll
-            .checked_add(input.duration)
-            .context("input range overflow")?;
-        ensure!(
-            input.duration > 0 && end <= case.polls,
-            "input exceeds replay"
-        );
-        let bits = input
-            .buttons
-            .iter()
-            .fold(0, |bits, button| bits | *button as u16);
-        for state in &mut buttons[input.poll as usize..end as usize] {
-            *state |= bits;
-        }
-        if let Some(stick) = input.stick {
-            sticks[input.poll as usize..end as usize].fill(stick);
-        }
-        if let Some(stick) = input.c_stick {
-            c_sticks[input.poll as usize..end as usize].fill(stick);
-        }
-    }
     let mut bytes = vec![0u8; 256];
     bytes[..4].copy_from_slice(b"DTM\x1a");
-    bytes[4..10].copy_from_slice(case.game_id.as_bytes());
+    bytes[4..10].copy_from_slice(b"GQSEAF");
     bytes[11] = 1; // Port 1, boot replay, configuration supplied separately.
     bytes[12] = u8::from(case.from_save_state);
-    for offset in [13, 21] {
-        bytes[offset..offset + 8].copy_from_slice(&(case.polls as u64).to_le_bytes());
-    }
     bytes[49..58].copy_from_slice(b"Resonance");
     bytes[129..137].copy_from_slice(&case.rtc.to_le_bytes());
     bytes[151] = 1; // Memory card in slot A.
     bytes[152] = 1; // Fresh card for boot fixtures.
-    // No measured CPU tick endpoint for authored fixtures. End at the final
-    // input record; zero here would terminate playback after its first poll.
-    bytes[237..245].copy_from_slice(&u64::MAX.to_le_bytes());
-    for ((state, stick), c_stick) in buttons.into_iter().zip(sticks).zip(c_sticks) {
-        bytes.extend(state.to_le_bytes());
-        bytes.extend([0, 0, stick[0], stick[1], c_stick[0], c_stick[1]]);
-    }
-    Ok(bytes)
+    write_polls(case, bytes, case.polls)
 }
 
 fn append_dtm(case: &ReplayCase, prefix: &[u8], start_poll: u32) -> Result<Vec<u8>> {
@@ -295,37 +269,66 @@ fn append_dtm(case: &ReplayCase, prefix: &[u8], start_poll: u32) -> Result<Vec<u
         end <= prefix.len(),
         "checkpoint exceeds recorded input history"
     );
-    let tail = encode_dtm(case)?;
-    let mut bytes = Vec::with_capacity(256 + count as usize * 8);
-    bytes.extend_from_slice(&prefix[..end]);
-    bytes.extend_from_slice(&tail[256..]);
+    let mut bytes = prefix[..end].to_vec();
     bytes[12] = 1;
+    write_polls(case, bytes, count)
+}
+
+fn write_polls(case: &ReplayCase, mut bytes: Vec<u8>, count: u32) -> Result<Vec<u8>> {
+    ensure!(
+        case.game_id == "GQSEAF",
+        "only GQSEAF is supported by this oracle profile"
+    );
+    ensure!(
+        (1..=1_000_000).contains(&case.polls),
+        "poll count must be 1..=1000000"
+    );
     for offset in [13, 21] {
         bytes[offset..offset + 8].copy_from_slice(&u64::from(count).to_le_bytes());
     }
+    // No measured CPU tick endpoint for authored fixtures. End at the final
+    // input record; zero here would terminate playback after its first poll.
     bytes[237..245].copy_from_slice(&u64::MAX.to_le_bytes());
+    let start = bytes.len();
+    bytes.resize(256 + count as usize * 8, 0);
+    let polls = bytes[start..].as_chunks_mut::<8>().0;
+    polls.fill([0, 0x40, 0, 0, 128, 128, 128, 128]); // Controller connected, centered sticks.
+    for input in &case.inputs {
+        let end = input
+            .poll
+            .checked_add(input.duration)
+            .context("input range overflow")?;
+        ensure!(
+            input.duration > 0 && end <= case.polls,
+            "input exceeds replay"
+        );
+        let bits = input
+            .buttons
+            .iter()
+            .fold(0, |bits, button| bits | *button as u16);
+        let [lo, hi] = bits.to_le_bytes();
+        for poll in &mut polls[input.poll as usize..end as usize] {
+            poll[0] |= lo;
+            poll[1] |= hi;
+            if let Some(stick) = input.stick {
+                poll[4..6].copy_from_slice(&stick);
+            }
+            if let Some(stick) = input.c_stick {
+                poll[6..8].copy_from_slice(&stick);
+            }
+        }
+    }
     Ok(bytes)
 }
 
-#[derive(Debug, Serialize)]
-struct Comparison {
+/// Decode a capture pair once. Full-frame, regional and transfer-overlay
+/// comparisons consume identical pixels and file identities.
+struct Images {
     reference_sha256: String,
     actual_sha256: String,
-    width: u32,
-    height: u32,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    region: Option<[u32; 4]>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    excluded_regions: Vec<[u32; 4]>,
-    compared_pixels: u64,
+    errors: RgbImage,
     tolerance: u8,
-    changed_pixels: u64,
-    changed_fraction: f64,
-    mean_absolute_error: f64,
-    root_mean_squared_error: f64,
-    max_channel_error: u8,
-    allowed_changed_fraction: f64,
-    passed: bool,
+    limit: f64,
 }
 
 fn compare(
@@ -348,301 +351,106 @@ fn compare_excluding(
     region: Option<[u32; 4]>,
     excluded_regions: &[[u32; 4]],
 ) -> Result<bool> {
-    ensure!(
-        limit.is_finite() && (0.0..=1.0).contains(&limit),
-        "changed fraction must be 0..=1"
-    );
-    let reference_bytes = fs::read(reference)?;
-    let actual_bytes = fs::read(actual)?;
-    let reference = image::load_from_memory(&reference_bytes)?.to_rgb8();
-    let actual = image::load_from_memory(&actual_bytes)?.to_rgb8();
-    ensure!(
-        reference.dimensions() == actual.dimensions(),
-        "image dimensions differ: reference {:?}, actual {:?}; use the same capture profile",
-        reference.dimensions(),
-        actual.dimensions()
-    );
-    let (width, height) = reference.dimensions();
-    let inside_image = |[x, y, w, h]: [u32; 4]| {
-        w > 0
-            && h > 0
-            && x.checked_add(w).is_some_and(|right| right <= width)
-            && y.checked_add(h).is_some_and(|bottom| bottom <= height)
-    };
-    ensure!(
-        excluded_regions.iter().copied().all(inside_image),
-        "excluded regions must be nonempty and inside both images"
-    );
-    let (reference, actual) = if let Some([x, y, w, h]) = region {
-        ensure!(
-            inside_image([x, y, w, h]),
-            "comparison region must be nonempty and inside both images"
-        );
-        (
-            image::imageops::crop_imm(&reference, x, y, w, h).to_image(),
-            image::imageops::crop_imm(&actual, x, y, w, h).to_image(),
-        )
-    } else {
-        (reference, actual)
-    };
-    let mut difference = RgbImage::new(reference.width(), reference.height());
-    let mut changed = 0u64;
-    let mut total = 0u64;
-    let mut squared = 0u64;
-    let mut maximum = 0u8;
-    let mut pixels = 0u64;
-    let [origin_x, origin_y, ..] = region.unwrap_or([0; 4]);
-    for (index, ((r, a), d)) in reference
-        .pixels()
-        .zip(actual.pixels())
-        .zip(difference.pixels_mut())
-        .enumerate()
-    {
-        let errors: [u8; 3] = std::array::from_fn(|i| r[i].abs_diff(a[i]));
-        // Keep every difference visible, including explicitly excluded I/O telemetry.
-        *d = Rgb(errors.map(|v| v.saturating_mul(4)));
-        let x = index as u32 % reference.width() + origin_x;
-        let y = index as u32 / reference.width() + origin_y;
-        if excluded_regions
-            .iter()
-            .any(|&[left, top, w, h]| (left..left + w).contains(&x) && (top..top + h).contains(&y))
-        {
-            continue;
-        }
-        pixels += 1;
-        changed += u64::from(errors.iter().any(|e| *e > tolerance));
-        for error in errors {
-            total += u64::from(error);
-            squared += u64::from(error).pow(2);
-            maximum = maximum.max(error);
-        }
-    }
-    ensure!(pixels > 0, "exclusions leave no pixels to compare");
-    let fraction = changed as f64 / pixels as f64;
-    let report = Comparison {
-        reference_sha256: sha256(&reference_bytes),
-        actual_sha256: sha256(&actual_bytes),
-        width,
-        height,
-        region,
-        excluded_regions: excluded_regions.to_vec(),
-        compared_pixels: pixels,
-        tolerance,
-        changed_pixels: changed,
-        changed_fraction: fraction,
-        mean_absolute_error: total as f64 / (pixels * 3) as f64,
-        root_mean_squared_error: (squared as f64 / (pixels * 3) as f64).sqrt(),
-        max_channel_error: maximum,
-        allowed_changed_fraction: limit,
-        passed: fraction <= limit,
-    };
-    fs::create_dir_all(output)?;
-    difference.save(output.join("difference.png"))?;
-    let json = serde_json::to_string_pretty(&report)?;
-    fs::write(output.join("comparison.json"), &json)?;
-    println!("{json}");
-    Ok(report.passed)
+    Images::open(reference, actual, tolerance, limit)?.compare(output, region, excluded_regions)
 }
 
-fn main() -> Result<()> {
-    match Args::parse().command {
-        Command::ContentDescriptor => {
-            use resonance_content::library::{Descriptor, GAME, VERSION};
-            let descriptor = Descriptor {
-                version: VERSION,
-                game: GAME.into(),
-            };
-            println!("{}", serde_json::to_string(&descriptor)?);
+impl Images {
+    fn open(reference: &Path, actual: &Path, tolerance: u8, limit: f64) -> Result<Self> {
+        ensure!(
+            (0.0..=1.0).contains(&limit),
+            "changed fraction must be 0..=1"
+        );
+        let read = |path| -> Result<_> {
+            let bytes = fs::read(path)?;
+            Ok((sha256(&bytes), image::load_from_memory(&bytes)?.into_rgb8()))
+        };
+        let (reference_sha256, mut errors) = read(reference)?;
+        let (actual_sha256, actual) = read(actual)?;
+        ensure!(
+            errors.dimensions() == actual.dimensions(),
+            "image dimensions differ: reference {:?}, actual {:?}; use the same capture profile",
+            errors.dimensions(),
+            actual.dimensions()
+        );
+        for (r, a) in errors.iter_mut().zip(actual.iter()) {
+            *r = r.abs_diff(*a);
         }
-        Command::ObserveDocument { assets, path } => {
-            content::observe(&assets, |s| content::document(s, &path))?
-        }
-        Command::ObserveEnemy { assets, original } => {
-            content::observe(&assets, |s| content::enemy(s, original))?
-        }
-        Command::ObserveRules { assets, domain } => {
-            content::observe(&assets, |s| content::rules(s, domain))?
-        }
-        Command::ObserveEntry {
-            assets,
-            kind,
-            entry,
-        } => content::observe(&assets, |s| content::entry(s, kind, &entry))?,
-        Command::DecodeJson { path } => {
-            ensure!(
-                fs::symlink_metadata(&path)?.file_type().is_file(),
-                "observer input must be a regular file"
-            );
-            let bytes = fs::read(&path)?;
-            if path
-                .file_name()
-                .is_some_and(|name| name == resonance_content::library::DESCRIPTOR)
-            {
-                resonance_content::library::decode::<resonance_content::library::Descriptor>(
-                    &bytes,
-                )?
-                .validate()?;
-            }
-            println!(
-                "{}",
-                resonance_content::library::decode::<serde_json::Value>(&bytes)?
-            );
-        }
-        Command::Dialogue {
-            case,
-            output,
-            native,
-        } => dialogue::run(&case, &output, native.as_deref())?,
-        Command::InventoryFixture {
-            dolphin_state,
-            native_save,
-            output,
-            changes,
-            cooked,
-        } => {
-            inventory_fixture::run(&dolphin_state, &native_save, &output, &changes, &cooked)?;
-        }
-        Command::VideoFrames {
-            video,
-            output,
-            first_vi,
-            vi,
-        } => {
-            video::run(&video, &output, first_vi, &vi)?;
-        }
-        Command::Pair {
-            case,
-            disc,
-            cooked,
-            output,
-            native,
-            dolphin,
-            reference,
-            native_reference,
-        } => pair::run(
-            &case,
-            &disc,
-            &cooked,
-            &output,
-            &native,
-            &dolphin,
-            pair::References {
-                dolphin: reference.as_deref(),
-                native: native_reference.as_deref(),
-            },
-        )?,
-        Command::AnalyzeAudioGaps {
-            reference,
-            actual,
-            output,
-            reference_start_frame,
-            actual_start_frame,
-            frames,
-        } => {
-            let report = audio::gaps::analyze(
-                &reference,
-                &actual,
-                audio::gaps::Window {
-                    reference_start_frame,
-                    actual_start_frame,
-                    frames,
-                },
-            )?;
-            if let Some(parent) = output.parent() {
-                fs::create_dir_all(parent)?;
-            }
-            fs::write(&output, serde_json::to_vec_pretty(&report)?)?;
-            println!(
-                "Matched {} of {frames} source frames; see {} for silent insertions and continuous-match status",
-                report.matched_source_frames,
-                output.display()
-            );
-            ensure!(
-                report.matched_source_frames == frames,
-                "non-silent content difference remains"
-            );
-        }
-        Command::CompareAudio {
-            reference,
-            actual,
-            reference_baseline,
-            output,
-            reference_start_frame,
-            actual_start_frame,
-            frames,
+        Ok(Self {
+            reference_sha256,
+            actual_sha256,
+            errors,
             tolerance,
-            max_changed_fraction,
-        } => {
-            let report = audio::compare(
-                &reference,
-                &actual,
-                reference_baseline.as_deref(),
-                &audio::Window {
-                    reference_start_frame,
-                    actual_start_frame,
-                    frames,
-                    tolerance,
-                    max_changed_fraction,
-                },
-            )?;
-            if let Some(parent) = output.parent() {
-                fs::create_dir_all(parent)?;
-            }
-            let text = serde_json::to_string_pretty(&report)?;
-            fs::write(&output, &text)?;
-            println!("{text}");
-            ensure!(
-                report.passed,
-                "audio comparison failed; see {}",
-                output.display()
-            );
-        }
-        Command::Dtm {
-            case,
-            output,
-            prefix,
-            start_poll,
-        } => {
-            let case: ReplayCase = serde_json::from_slice(&fs::read(case)?)?;
-            let bytes = match prefix {
-                Some(prefix) => append_dtm(&case, &fs::read(prefix)?, start_poll.unwrap())?,
-                None => encode_dtm(&case)?,
-            };
-            let polls = (bytes.len() - 256) / 8;
-            if let Some(parent) = output.parent() {
-                fs::create_dir_all(parent)?;
-            }
-            fs::write(&output, bytes)?;
-            println!("Wrote {} controller polls to {}", polls, output.display());
-        }
-        Command::Compare {
-            reference,
-            actual,
-            output,
-            tolerance,
-            max_changed_fraction,
-            region,
-        } => {
-            let region = if region.is_empty() {
-                None
-            } else {
-                Some(<[u32; 4]>::try_from(region).expect("Clap requires four region values"))
-            };
-            ensure!(
-                compare(
-                    &reference,
-                    &actual,
-                    &output,
-                    tolerance,
-                    max_changed_fraction,
-                    region
-                )?,
-                "oracle comparison failed; see {}",
-                output.join("comparison.json").display()
-            );
-        }
+            limit,
+        })
     }
-    Ok(())
+
+    fn compare(
+        &self,
+        output: &Path,
+        region: Option<[u32; 4]>,
+        excluded_regions: &[[u32; 4]],
+    ) -> Result<bool> {
+        use serde_json::json;
+        let (width, height) = self.errors.dimensions();
+        let inside_image = |[x, y, w, h]: [u32; 4]| {
+            w > 0
+                && h > 0
+                && x.checked_add(w).is_some_and(|right| right <= width)
+                && y.checked_add(h).is_some_and(|bottom| bottom <= height)
+        };
+        ensure!(
+            excluded_regions.iter().copied().all(inside_image),
+            "excluded regions must be nonempty and inside both images"
+        );
+        ensure!(
+            region.is_none_or(inside_image),
+            "comparison region must be nonempty and inside both images"
+        );
+        let [origin_x, origin_y, w, h] = region.unwrap_or([0, 0, width, height]);
+        let mut difference = RgbImage::new(w, h);
+        let (mut changed, mut pixels, mut total, mut squared, mut maximum) =
+            (0u64, 0u64, 0u64, 0u64, 0u8);
+        for (x, y, pixel) in difference.enumerate_pixels_mut() {
+            let (x, y) = (x + origin_x, y + origin_y);
+            let errors = self.errors.get_pixel(x, y).0;
+            // Keep every difference visible, including explicitly excluded I/O telemetry.
+            *pixel = Rgb(errors.map(|v| v.saturating_mul(4)));
+            if excluded_regions.iter().any(|&[left, top, w, h]| {
+                (left..left + w).contains(&x) && (top..top + h).contains(&y)
+            }) {
+                continue;
+            }
+            pixels += 1;
+            changed += u64::from(errors.iter().any(|e| *e > self.tolerance));
+            for error in errors {
+                total += u64::from(error);
+                squared += u64::from(error).pow(2);
+                maximum = maximum.max(error);
+            }
+        }
+        ensure!(pixels > 0, "exclusions leave no pixels to compare");
+        let fraction = changed as f64 / pixels as f64;
+        let passed = fraction <= self.limit;
+        let channels = (pixels * 3) as f64;
+        let mut report = json!({
+            "reference_sha256": self.reference_sha256, "actual_sha256": self.actual_sha256,
+            "width":width, "height":height, "compared_pixels":pixels, "tolerance":self.tolerance,
+            "changed_pixels":changed, "changed_fraction":fraction, "max_channel_error":maximum,
+            "mean_absolute_error":total as f64 / channels,
+            "root_mean_squared_error":(squared as f64 / channels).sqrt(),
+            "allowed_changed_fraction":self.limit, "passed":passed,
+        });
+        if let Some(region) = region {
+            report["region"] = json!(region);
+        }
+        if !excluded_regions.is_empty() {
+            report["excluded_regions"] = json!(excluded_regions);
+        }
+        fs::create_dir_all(output)?;
+        difference.save(output.join("difference.png"))?;
+        write_report(&output.join("comparison.json"), &report)?;
+        Ok(passed)
+    }
 }
 
 #[cfg(test)]

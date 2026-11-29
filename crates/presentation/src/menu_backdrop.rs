@@ -17,14 +17,14 @@ use std::sync::{
 #[derive(Asset, TypePath, Debug, Clone)]
 pub(crate) struct Material {
     image: Handle<Image>,
-    enabled: u32,
+    enabled: bool,
     cover: Vec4,
 }
 impl Material {
     pub(super) fn visible(image: Handle<Image>) -> Self {
         Self {
             image,
-            enabled: 1,
+            enabled: true,
             cover: Vec4::ZERO,
         }
     }
@@ -35,7 +35,7 @@ impl Material {
     /// The image and cover color the native frame draws, or nothing while the
     /// backdrop is disabled: its zero alpha leaves the target unchanged.
     pub(crate) fn native(&self) -> Option<(AssetId<Image>, Vec4)> {
-        (self.enabled != 0).then(|| (self.image.id(), self.cover))
+        self.enabled.then(|| (self.image.id(), self.cover))
     }
 }
 
@@ -72,11 +72,8 @@ impl Capture {
         source: &Handle<Image>,
         images: &mut Assets<Image>,
     ) -> bool {
-        let size = images
-            .get(source)
-            .expect("retained scene image")
-            .texture_descriptor
-            .size;
+        let source = images.get(source).expect("retained scene image");
+        let size = source.texture_descriptor.size;
         let target = images.get(&self.target).expect("retained capture image");
         if target.texture_descriptor.size == size {
             return false;
@@ -126,7 +123,6 @@ struct Backdrop {
     entity: Entity,
     capture: Capture,
     material: Handle<Material>,
-    held: bool,
     field: Option<(resonance_content::field::document::Key, u32)>,
 }
 
@@ -155,6 +151,7 @@ fn sync(
     let Some(targets) = targets else {
         return;
     };
+    let transform = Transform::from_xyz(0., 0., 90.).with_scale(display.0.ui_size().extend(1.));
     let backdrop = backdrop.get_or_insert_with(|| {
         let source = images.get(&targets.source).expect("retained field output");
         let size = source.texture_descriptor.size;
@@ -165,7 +162,7 @@ fn sync(
         let target = images.add(target_image);
         let material = materials.add(Material {
             image: target.clone(),
-            enabled: 0,
+            enabled: false,
             cover: Vec4::ZERO,
         });
         let entity = commands
@@ -173,40 +170,32 @@ fn sync(
                 Quad,
                 Mesh2d(meshes.add(Rectangle::new(1., 1.))),
                 MeshMaterial2d(material.clone()),
-                Transform::from_xyz(0., 0., 90.).with_scale(display.0.ui_size().extend(1.)),
+                transform,
             ))
             .id();
         Backdrop {
             entity,
             capture: Capture::once(target),
             material,
-            held: false,
             field: None,
         }
     });
     if display.is_changed() {
-        commands
-            .entity(backdrop.entity)
-            .insert(Transform::from_xyz(0., 0., 90.).with_scale(display.0.ui_size().extend(1.)));
+        commands.entity(backdrop.entity).insert(transform);
     }
+    let previous = materials.get(&backdrop.material).unwrap().enabled;
     // Keep the frozen background while a menu is open. Before the next capture,
     // its destination must match the resized scene texture exactly.
-    if !backdrop.held || !backdrop.capture.ready() {
+    if !previous || !backdrop.capture.ready() {
         backdrop.capture.fit_source(&targets.source, &mut images);
     }
-    let field = state
-        .live
-        .as_ref()
-        .filter(|s| s.is_field())
-        .map(|s| s.field());
+    let live = state.live.as_ref();
+    let field = live.filter(|s| s.is_field()).map(|s| s.field());
     let identity = field.map(|f| (f.field.clone(), f.events.tick()));
     // Closing has one fully transparent pose before field simulation resumes.
     let held = field.is_some_and(|f| f.menu_is_open())
-        || state
-            .live
-            .as_ref()
-            .is_some_and(|s| !s.is_field() && s.menu().is_some())
-        || backdrop.held && identity.is_some() && identity == backdrop.field;
+        || live.is_some_and(|s| !s.is_field() && s.menu().is_some())
+        || previous && identity.is_some() && identity == backdrop.field;
     // Submit the transparent quad during preparation, then only draw it for menus.
     let warming = field.is_some() && resident.is_some_and(|r| !r.active.load(Ordering::Acquire));
     commands.entity(backdrop.entity).insert(if held || warming {
@@ -214,13 +203,12 @@ fn sync(
     } else {
         Visibility::Hidden
     });
-    if held != backdrop.held {
-        materials.get_mut(&backdrop.material).unwrap().enabled = u32::from(held);
+    if held != previous {
+        materials.get_mut(&backdrop.material).unwrap().enabled = held;
         if held {
             backdrop.capture.generation += 1;
         }
     }
-    backdrop.held = held;
     backdrop.field = identity;
     for view in &views {
         if held {

@@ -4,22 +4,7 @@ pub(super) use crate::audio::PCM_SPEC;
 use crate::audio_output::{PlaybackSettings, Player as AudioPlayer};
 use crate::{audio::Feedback, new_game::Session};
 use resonance_audio::playback::{ChannelCount, Decodable, SampleRate, Source};
-#[path = "battle_audio.rs"]
-pub(crate) mod battle;
-mod effects;
-mod music;
-#[cfg(test)]
-mod named_tests;
-pub(crate) mod preview;
-mod voices;
-use music::MusicPlayer;
-#[path = "field_audio_record.rs"]
-mod record;
-#[path = "field_audio_validation.rs"]
-pub(super) mod validation;
-#[cfg(test)]
-#[path = "field_voice_tests.rs"]
-mod voice_tests;
+
 #[cfg(test)]
 use crate::audio::fixtures::{Package, broken_score, rejected, score_data};
 use anyhow::{Context as ContextExt, Result, ensure};
@@ -33,6 +18,11 @@ use resonance_audio::{
     reverb::Studio,
     sequence::{BusFrame, LiveControls, shared::Synthesizer},
     volume::Fade,
+};
+use resonance_content::field_audio::{
+    ServiceCue,
+    document::{Bindings, Definition, Resolved},
+    mix::Environment,
 };
 use resonance_content::{
     diagnostics::Diagnostics, library::Snapshot, music as music_resource, sound,
@@ -50,6 +40,46 @@ use std::{
 #[cfg(test)]
 use std::{fs, path::Path};
 use symphonia_script::authored::AssetReference;
+
+// Each queued operation owns its typed payload. Bind it directly in the
+// receiving mixer, where the active scene and source-frame clock are known.
+macro_rules! mixer_commands {
+    ($(#[$attr:meta])* $vis:vis enum $command:ident;
+     fn $method:ident(&mut $this:ident) { $($setup:tt)* }
+     $($name:ident $(($($arg:ident: $ty:ty),+))? $({$($field:ident: $kind:ty),+})?
+        => $apply:expr;)+) => {
+        $(#[$attr])*
+        $vis enum $command {
+            $($name $(($($ty),+))? $({$($field: $kind),+})?,)+
+        }
+        impl Frames {
+            fn $method(&mut $this, command: $command) -> Result<()> {
+                $($setup)*
+                match command {
+                    $($command::$name $(($($arg),+))? $({$($field),+})? => $apply,)+
+                }
+                Ok(())
+            }
+        }
+    };
+}
+
+#[path = "battle_audio.rs"]
+pub(crate) mod battle;
+mod effects;
+mod music;
+#[cfg(test)]
+mod named_tests;
+pub(crate) mod preview;
+mod voices;
+use music::MusicPlayer;
+#[path = "field_audio_record.rs"]
+mod record;
+#[path = "field_audio_validation.rs"]
+pub(super) mod validation;
+#[cfg(test)]
+#[path = "field_voice_tests.rs"]
+mod voice_tests;
 
 const RATE: u32 = resonance_audio::SOURCE_RATE;
 const COMMAND_CAPACITY: usize = 512;
@@ -163,7 +193,7 @@ pub(super) struct Assets {
     voice_gains: [f32; 128],
     reverbs: [[f32; 5]; 2],
     prepared: bool,
-    bindings: resonance_content::field_audio::document::Bindings,
+    bindings: Bindings,
 }
 
 /// A persisted reference selects a sound owner. A playback command also requires its role.
@@ -203,23 +233,11 @@ pub(super) enum PreparedSound {
     Stream(Arc<Clip>),
 }
 
-/// A borrowed view of the three operations that select an asset. Playback
-/// keeps the original script command until its queue position is reached.
-enum Request<'a> {
-    Music(&'a music_resource::Key, bool),
-    Effect {
-        sound: &'a sound::Key,
-        pan: u8,
-        volume: u8,
-        slot: Option<u8>,
-        repeat: bool,
-        entry: bool,
-    },
-    Voice {
-        sound: &'a sound::Key,
-        rate: Option<u32>,
-        role: sound::Role,
-    },
+// Readiness checks and playback bind against the same numeric selectors.
+// The queued command remains intact until its owning bank is active.
+enum CueTarget<'a> {
+    Preload,
+    Play(&'a mut Frames),
 }
 
 impl PreparedSound {
@@ -259,7 +277,7 @@ impl PreparedSound {
         })
     }
 
-    pub(super) fn owner(&self) -> std::sync::Weak<dyn std::any::Any + Send + Sync> {
+    pub(super) fn owner(&self) -> Owner {
         match self {
             Self::Score(effect) => observe_source(effect),
             Self::Stream(clip) => observe_source(clip),
@@ -392,8 +410,6 @@ impl Cache {
         snapshot: &mut Snapshot,
         cancelled: &impl Fn() -> bool,
     ) -> Result<()> {
-        use resonance_content::field_audio::document::{Bindings, Resolved};
-
         let mut selected = Resolved::default();
         for resource in resources {
             match resource {
@@ -421,26 +437,12 @@ impl Cache {
             return Ok(());
         }
         selected.bindings = Bindings::capture(snapshot)?;
-        let environment = resonance_content::field_audio::mix::Environment {
-            voice_gains: assets.voice_gains,
-            reverbs: assets.reverbs,
-        };
-        let extra = Arc::unwrap_or_clone(self.capture_resolved(
-            &environment,
-            selected,
-            snapshot,
-            assets.diagnostics.clone(),
-            cancelled,
-        )?);
-        let assets = Arc::make_mut(assets);
-        assets.named_music.extend(extra.named_music);
-        assets.named_sounds.extend(extra.named_sounds);
-        assets.bindings = extra.bindings;
-        Ok(())
+        self.prepare_bank(assets, selected, snapshot, cancelled)
     }
+
     pub(crate) fn capture_named(
         &mut self,
-        definition: &resonance_content::field_audio::document::Definition,
+        definition: &Definition,
         snapshot: &mut Snapshot,
         diagnostics: Diagnostics,
         cancelled: impl Fn() -> bool,
@@ -477,23 +479,38 @@ impl Cache {
 
     pub(crate) fn capture_resolved(
         &mut self,
-        definition: &resonance_content::field_audio::mix::Environment,
-        resolved: resonance_content::field_audio::document::Resolved,
+        definition: &Environment,
+        resolved: Resolved,
         snapshot: &mut Snapshot,
         diagnostics: Diagnostics,
         cancelled: &impl Fn() -> bool,
     ) -> Result<Arc<Assets>> {
+        let mut assets = Arc::new(Assets {
+            voice_gains: definition.voice_gains,
+            reverbs: definition.reverbs,
+            prepared: true,
+            ..Assets::silent(diagnostics)
+        });
+        self.prepare_bank(&mut assets, resolved, snapshot, cancelled)?;
+        Ok(assets)
+    }
+
+    /// Build a complete delta before publishing it. A failed or cancelled load
+    /// leaves an active scene's bank and numeric bindings untouched.
+    fn prepare_bank(
+        &mut self,
+        assets: &mut Arc<Assets>,
+        resolved: Resolved,
+        snapshot: &mut Snapshot,
+        cancelled: &impl Fn() -> bool,
+    ) -> Result<()> {
+        let reverbs = assets.reverbs;
         ensure!(!cancelled(), "audio preparation cancelled");
         self.samples.prune();
         self.effects.prune();
         self.voices.prune();
-        let mut assets = Assets {
-            voice_gains: definition.voice_gains,
-            reverbs: definition.reverbs,
-            prepared: true,
-            bindings: resolved.bindings,
-            ..Assets::silent(diagnostics.clone())
-        };
+        let mut music_sources = BTreeMap::new();
+        let mut sounds = BTreeMap::new();
         for (id, music) in resolved.music {
             let path = music.file;
             ensure!(!cancelled(), "audio preparation cancelled");
@@ -502,7 +519,7 @@ impl Cache {
                 .capture(snapshot, &path, cancelled)
                 .with_context(|| format!("music resource {id}: {path}"));
             ensure!(!cancelled(), "audio preparation cancelled");
-            assets.named_music.insert(
+            music_sources.insert(
                 id.clone(),
                 MusicSource {
                     key: id,
@@ -513,29 +530,32 @@ impl Cache {
         }
         for (id, sound) in resolved.sounds {
             ensure!(!cancelled(), "audio preparation cancelled");
-            let prepared = self.prepare_sound(&id, &sound, definition.reverbs, snapshot, cancelled);
+            let prepared = self.prepare_sound(&id, &sound, reverbs, snapshot, cancelled);
             ensure!(!cancelled(), "audio preparation cancelled");
-            assets.named_sounds.insert(id, prepared?);
+            sounds.insert(id, prepared?);
         }
         // Original field selectors use signed16-bit commands. Keep their
         // preparation bound without materializing a second set of owners.
-        for (id, key) in assets.bindings.music.iter() {
-            if assets.named_music.contains_key(key) {
+        for (id, key) in resolved.bindings.music.iter() {
+            if music_sources.contains_key(key) {
                 i16::try_from(id)?;
             }
         }
-        for (id, key) in assets.bindings.sounds.iter() {
-            if matches!(assets.named_sounds.get(key), Some(PreparedSound::Score(_))) {
+        for (id, key) in resolved.bindings.sounds.iter() {
+            if matches!(sounds.get(key), Some(PreparedSound::Score(_))) {
                 i16::try_from(id)?;
             }
         }
-        Ok(Arc::new(assets))
+        let assets = Arc::make_mut(assets);
+        assets.named_music.extend(music_sources);
+        assets.named_sounds.extend(sounds);
+        assets.bindings = resolved.bindings;
+        Ok(())
     }
 }
 
-pub(crate) fn observe_source<T: std::any::Any + Send + Sync>(
-    source: &Arc<T>,
-) -> std::sync::Weak<dyn std::any::Any + Send + Sync> {
+type Owner = std::sync::Weak<dyn std::any::Any + Send + Sync>;
+pub(crate) fn observe_source<T: std::any::Any + Send + Sync>(source: &Arc<T>) -> Owner {
     let source: Arc<dyn std::any::Any + Send + Sync> = source.clone();
     Arc::downgrade(&source)
 }
@@ -562,100 +582,130 @@ impl Assets {
             .with_context(|| format!("music {key} is not prepared"))
     }
 
-    /// Bind numeric and named requests against the bank that owns this
-    /// command. Preloading and playback use exactly the same selector rules.
-    fn request<'a>(&'a self, command: &'a AudioCommand) -> Result<Option<Request<'a>>> {
+    /// Missing numeric bindings are command errors, not candidates for lazy loading.
+    pub(super) fn missing_commands(&self, commands: &[AudioCommand]) -> Vec<AudioResource> {
+        commands
+            .iter()
+            .filter_map(|command| self.dispatch(command, CueTarget::Preload).ok()?)
+            .collect()
+    }
+
+    fn dispatch(
+        &self,
+        command: &AudioCommand,
+        target: CueTarget<'_>,
+    ) -> Result<Option<AudioResource>> {
         use AudioCommand::*;
         use NamedAudioCommand as NamedCue;
-        let native_effect = |id: i16, pan, volume, slot, repeat| -> Result<_> {
-            let sound = self.bindings.sounds.target(id as u32)?;
-            let entry = id == resonance_content::field_audio::ServiceCue::BattleEntry as i16;
-            Ok(Request::Effect {
-                sound,
+        use sound::Role::{ActionVoice, Effect, RecordedVoice};
+        let music = |target, key: &music_resource::Key, background| {
+            let CueTarget::Play(frames) = target else {
+                return Ok((!self.named_music.contains_key(key))
+                    .then(|| AudioResource::Music(key.clone())));
+            };
+            frames.play_music(Some(self.music_source(key)?), background)?;
+            Ok(None)
+        };
+        let effect =
+            |target, key: &sound::Key, pan, volume, slot: Option<u8>, repeat: bool, entry| {
+                let sound = self.named_sounds.get(key).and_then(PreparedSound::effect);
+                let CueTarget::Play(frames) = target else {
+                    return Ok(sound
+                        .is_none()
+                        .then(|| AudioResource::Sound(key.clone(), Some(Effect))));
+                };
+                ensure!(
+                    pan < 128 && volume < 128 && (!repeat || slot.is_some()),
+                    "invalid cue controls"
+                );
+                let score = sound.with_context(|| format!("sound {key} is not prepared"))?;
+                frames.start_sound(
+                    BoundSound::new(score.clone(), pan, volume, entry),
+                    slot,
+                    repeat,
+                )?;
+                Ok(None)
+            };
+        let native = |target, id: i16, pan, volume, slot, repeat| {
+            let key = self.bindings.sounds.target(id as u32)?;
+            effect(
+                target,
+                key,
                 pan,
                 volume,
                 slot,
                 repeat,
-                entry,
-            })
+                id == ServiceCue::BattleEntry as i16,
+            )
         };
-        Ok(Some(match *command {
+        let (key, role, rate) = match *command {
             Music(cmd @ (MusicCommand::Play(id) | MusicCommand::PlayJingle(id))) => {
                 let key = self.bindings.music.target(i16::try_from(id)? as u32)?;
-                Request::Music(key, matches!(cmd, MusicCommand::Play(_)))
+                return music(target, key, matches!(cmd, MusicCommand::Play(_)));
+            }
+            Named(NamedCue::Music {
+                music: ref key,
+                mode,
+            }) => {
+                return music(target, key, mode == MusicMode::Background);
             }
             Sound {
                 id,
                 pan,
                 volume,
                 slot,
-            } => native_effect(id, pan, volume, slot, false)?,
+            } => return native(target, id, pan, volume, slot, false),
             RepeatSound {
                 id,
                 pan,
                 volume,
                 slot,
-            } => native_effect(id, pan, volume, Some(slot), true)?,
-            Voice { resource, .. } => Request::Voice {
-                sound: self.bindings.voices.target(resource)?,
-                role: sound::Role::RecordedVoice,
-                rate: None,
-            },
-            Named(NamedCue::Music { ref music, mode }) => {
-                Request::Music(music, mode == MusicMode::Background)
-            }
+            } => return native(target, id, pan, volume, Some(slot), true),
             Named(NamedCue::Sound {
                 ref sound,
                 pan,
                 volume,
                 slot,
                 repeat,
-            }) => Request::Effect {
-                sound,
-                pan,
-                volume,
-                slot,
-                repeat,
-                entry: false,
-            },
+            }) => {
+                return effect(target, sound, pan, volume, slot, repeat, false);
+            }
+            Voice { resource, .. } => (self.bindings.voices.target(resource)?, RecordedVoice, None),
             Named(NamedCue::Voice {
                 ref sound,
                 sample_rate,
                 ..
-            }) => Request::Voice {
+            }) => (
                 sound,
-                rate: sample_rate,
-                role: if sample_rate.is_some() {
-                    sound::Role::RecordedVoice
+                if sample_rate.is_some() {
+                    RecordedVoice
                 } else {
-                    sound::Role::ActionVoice
+                    ActionVoice
                 },
-            },
-            _ => return Ok(None),
-        }))
+                sample_rate,
+            ),
+            _ if matches!(target, CueTarget::Preload) => return Ok(None),
+            _ => anyhow::bail!("missing playback selector"),
+        };
+        let sound = self.named_sounds.get(key);
+        let CueTarget::Play(frames) = target else {
+            return Ok((!sound.is_some_and(|s| s.supports(role)))
+                .then(|| AudioResource::Sound(key.clone(), Some(role))));
+        };
+        let source = sound
+            .with_context(|| format!("voice {key} is not prepared"))?
+            .voice(&frames.synth, role, rate)?;
+        let (token, operation) = voice_token(command);
+        frames.stop_voice()?;
+        frames.voice = Some(FieldVoice {
+            source,
+            frame: 0,
+            completion: token.cloned(),
+            lease: operation.cloned(),
+        });
+        Ok(None)
     }
 
-    /// Missing numeric bindings are command errors, not candidates for lazy loading.
-    pub(super) fn missing_commands(&self, commands: &[AudioCommand]) -> Vec<AudioResource> {
-        commands
-            .iter()
-            .filter_map(|command| {
-                let (key, role) = match self.request(command).ok()?? {
-                    Request::Music(key, _) => {
-                        return (!self.named_music.contains_key(key))
-                            .then(|| AudioResource::Music(key.clone()));
-                    }
-                    Request::Effect { sound, .. } => (sound, sound::Role::Effect),
-                    Request::Voice { sound, role, .. } => (sound, role),
-                };
-                let ready = self
-                    .named_sounds
-                    .get(key)
-                    .is_some_and(|source| source.supports(role));
-                (!ready).then(|| AudioResource::Sound(key.clone(), Some(role)))
-            })
-            .collect()
-    }
     fn silent(diagnostics: Diagnostics) -> Self {
         Self {
             diagnostics,
@@ -682,7 +732,7 @@ impl Assets {
             .with_context(|| format!("uncooked spoken line {id:#x}"))
     }
     /// Weak observations refer to the actual prepared sources, never proxy owners.
-    pub(crate) fn owners(&self) -> Vec<(String, std::sync::Weak<dyn std::any::Any + Send + Sync>)> {
+    pub(crate) fn owners(&self) -> Vec<(String, Owner)> {
         self.named_music
             .iter()
             .map(|(key, source)| (key.as_str().to_owned(), observe_source(&source.recording)))
@@ -813,76 +863,64 @@ struct FieldFeedback {
     skipping: AtomicBool,
 }
 
-enum Message {
-    Battle(u64, battle::Command),
-    LeaveField,
-    FieldBank {
-        assets: Arc<Assets>,
-        entering: bool,
-        reset_music_volume: bool,
-    },
-    Script(AudioCommand),
-    Movie(bool),
-    Stereo(bool),
-    Levels([u8; 3]),
+mixer_commands! {
+    enum Message;
+    fn apply_field_command(&mut self) {}
+
+    Battle(id: u64, command: battle::Command) => self.battle_command(id, command)?;
+    Script(command: AudioCommand) => self.command(command).context("audio command")?;
+    Stereo(stereo: bool) => self.stereo = stereo;
+    Levels(levels: [u8; 3]) => self.levels = levels;
+    Movie(active: bool) => {
+        self.movie_active = active;
+        let (target, delay) = if active { (0., 0) } else { (1., 2000) };
+        self.master = Fade::new(self.master.value(), target, delay)?;
+    };
+    LeaveField => {
+        self.sound_bindings.fill(None);
+        self.sounds.clear();
+        self.stop_voice()?;
+    };
+    FieldBank {assets: Arc<Assets>, entering: bool, reset_music_volume: bool} => {
+        self.initialize_studio(&assets)?;
+        self.assets = assets;
+        if entering {
+            self.sound_bindings.fill(None);
+            if reset_music_volume && let Some(music) = &mut self.music {
+                music.fade = Fade::new(1., 1., 0)?;
+            }
+        }
+    };
+}
+
+fn voice_token(
+    command: &AudioCommand,
+) -> (
+    Option<&Arc<AtomicBool>>,
+    Option<&resonance_events::Operation>,
+) {
+    match command {
+        AudioCommand::Voice { completion, .. } => (completion.as_ref(), None),
+        AudioCommand::Named(NamedAudioCommand::Voice {
+            completion: Some(owner),
+            ..
+        }) => (Some(&owner.signal), Some(&owner.operation)),
+        _ => (None, None),
+    }
 }
 
 impl Message {
     fn completion(&self) -> Option<&Arc<AtomicBool>> {
         match self {
             Self::Battle(_, battle::Command::Voice { complete, .. }) => Some(complete),
-            Self::Script(AudioCommand::Voice { completion, .. }) => completion.as_ref(),
-            Self::Script(AudioCommand::Named(NamedAudioCommand::Voice { completion, .. })) => {
-                completion.as_ref().map(|request| &request.signal)
-            }
+            Self::Script(command) => voice_token(command).0,
             _ => None,
         }
     }
 
     fn apply(self, frames: &mut Frames) -> Result<()> {
         let completion = self.completion().cloned();
-        let result = match self {
-            Self::Battle(command_id, command) => frames.battle_command(command_id, command),
-            Self::Script(command) => frames.command(command).context("audio command"),
-            Self::LeaveField => {
-                frames.sound_bindings.fill(None);
-                frames.sounds.clear();
-                frames.stop_voice()
-            }
-            Self::FieldBank {
-                assets,
-                entering,
-                reset_music_volume,
-            } => {
-                frames.initialize_studio(&assets)?;
-                frames.assets = assets;
-                if entering {
-                    frames.sound_bindings.fill(None);
-                    if reset_music_volume && let Some(music) = &mut frames.music {
-                        music.fade = Fade::new(1., 1., 0)?;
-                    }
-                }
-                Ok(())
-            }
-            Self::Stereo(stereo) => {
-                frames.stereo = stereo;
-                Ok(())
-            }
-            Self::Levels(levels) => {
-                frames.levels = levels;
-                Ok(())
-            }
-            Self::Movie(active) => {
-                frames.movie_active = active;
-                frames.master = Fade::new(
-                    frames.master.value(),
-                    if active { 0. } else { 1. },
-                    if active { 0 } else { 2000 },
-                )?;
-                Ok(())
-            }
-        };
-        finish_failed(result, completion)
+        finish_failed(frames.apply_field_command(self), completion)
     }
 }
 
@@ -1080,16 +1118,11 @@ fn retain_active<T>(
 ) -> Result<()> {
     let mut result = Ok(());
     players.retain_mut(|player| {
-        if result.is_err() {
-            return true;
-        }
-        match step(player) {
-            Ok(active) => active,
-            Err(error) => {
+        result.is_err()
+            || step(player).unwrap_or_else(|error| {
                 result = Err(error);
                 true
-            }
-        }
+            })
     });
     result
 }
@@ -1284,69 +1317,11 @@ impl Frames {
             AudioCommand::StopVoice => self.stop_voice()?,
             // The cooker resolves unique owners across all eight native event banks.
             AudioCommand::SelectBank(bank) => ensure!(bank < 8, "invalid event sound bank {bank}"),
-            request => self.start_request(request)?,
+            cue => {
+                self.assets.clone().dispatch(&cue, CueTarget::Play(self))?;
+            }
         }
         Ok(())
-    }
-
-    fn start_request(&mut self, command: AudioCommand) -> Result<()> {
-        match self
-            .assets
-            .request(&command)?
-            .context("missing playback selector")?
-        {
-            Request::Music(key, background) => {
-                self.play_music(Some(self.assets.music_source(key)?), background)
-            }
-            Request::Effect {
-                sound,
-                pan,
-                volume,
-                slot,
-                repeat,
-                entry,
-            } => {
-                ensure!(
-                    pan < 128 && volume < 128 && (!repeat || slot.is_some()),
-                    "invalid cue controls"
-                );
-                let score = self
-                    .assets
-                    .named_sounds
-                    .get(sound)
-                    .and_then(PreparedSound::effect)
-                    .with_context(|| format!("sound {sound} is not prepared"))?;
-                self.start_sound(
-                    BoundSound::new(score.clone(), pan, volume, entry),
-                    slot,
-                    repeat,
-                )
-            }
-            Request::Voice { sound, rate, role } => {
-                let source = self
-                    .assets
-                    .named_sounds
-                    .get(sound)
-                    .with_context(|| format!("voice {sound} is not prepared"))?
-                    .voice(&self.synth, role, rate)?;
-                let (completion, lease) = match command {
-                    AudioCommand::Voice { completion, .. } => (completion, None),
-                    AudioCommand::Named(NamedAudioCommand::Voice {
-                        completion: Some(c),
-                        ..
-                    }) => (Some(c.signal), Some(c.operation)),
-                    _ => (None, None),
-                };
-                self.stop_voice()?;
-                self.voice = Some(FieldVoice {
-                    source,
-                    completion,
-                    lease,
-                    frame: 0,
-                });
-                Ok(())
-            }
-        }
     }
 
     fn start_sound(&mut self, cue: BoundSound, slot: Option<u8>, repeat: bool) -> Result<()> {

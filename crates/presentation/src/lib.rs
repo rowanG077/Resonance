@@ -4,10 +4,6 @@ use crate::native::DistanceFog;
 /// Time a scope for `RESONANCE_PREPARATION_TRACE`. Expands to nothing outside
 /// trace-enabled test builds. A named span ends at `profile_span!(end name)`.
 macro_rules! profile_span {
-    ($label:literal) => {
-        #[cfg(all(test, feature = "preparation-trace"))]
-        let _profile = crate::preparation_profile::Span::new($label);
-    };
     ($name:ident = $label:literal) => {
         #[cfg(all(test, feature = "preparation-trace"))]
         let $name = crate::preparation_profile::Span::new($label);
@@ -15,6 +11,10 @@ macro_rules! profile_span {
     (end $name:ident) => {
         #[cfg(all(test, feature = "preparation-trace"))]
         drop($name);
+    };
+    ($label:expr) => {
+        #[cfg(all(test, feature = "preparation-trace"))]
+        let _profile = crate::preparation_profile::Span::new($label);
     };
 }
 
@@ -154,7 +154,7 @@ use scene::{FieldAssets, animate_field, prepare_field, update_materials};
 #[derive(Resource)]
 struct PendingAudio(Option<PlaybackAssets>);
 
-#[derive(Resource, Clone)]
+#[derive(Resource, Clone, Default)]
 pub struct RunOptions {
     /// Force next-tick smoothing on, overriding the saved preference.
     /// Deterministic captures always disable it.
@@ -180,6 +180,17 @@ pub struct RunOptions {
     pub record_title_ticks: u32,
 }
 impl RunOptions {
+    /// Device-free audio and strict content checks shared by diagnostic runs.
+    fn probe(root: &std::path::Path) -> Self {
+        Self {
+            assets: root.into(),
+            silent: true,
+            paranoid: true,
+            record_title_ticks: 1000,
+            ..default()
+        }
+    }
+
     fn headless(&self) -> bool {
         self.capture.is_some() || self.record_playthrough.is_some()
     }
@@ -278,17 +289,22 @@ struct PendingInput {
 }
 
 impl PendingInput {
-    fn record_replay(&mut self, replay: &resonance_game::replay::TitleReplay, tick: u32) {
-        let held = replay.held(tick);
-        self.pressed = MenuInput {
-            up: held.up && !self.held.up,
-            down: held.down && !self.held.down,
-            accept: held.accept && !self.held.accept,
-            reveal: (held.up && !self.held.up)
-                || (held.down && !self.held.down)
-                || (held.accept && !self.held.accept),
+    fn reset_edges(&mut self) {
+        *self = Self {
+            held: self.held,
+            ..default()
         };
-        self.held = held;
+    }
+
+    /// Hardware may pulse between two fixed ticks. A replay specifies only
+    /// held states and replaces the previous sample on each tick.
+    fn sample(&mut self, held: MenuInput, edges: MenuInput) {
+        let previous = std::mem::replace(&mut self.held, held);
+        let pressed = &mut self.pressed;
+        pressed.up |= edges.up || held.up && !previous.up;
+        pressed.down |= edges.down || held.down && !previous.down;
+        pressed.accept |= edges.accept || held.accept && !previous.accept;
+        pressed.reveal |= pressed.up || pressed.down || pressed.accept;
     }
 
     fn consume(&mut self, clock: PresentationClock) -> MenuInput {
@@ -417,10 +433,7 @@ fn build_app(
         }
         DisplaySource::Player(override_size) => {
             let mut preferences = app.world_mut().resource_mut::<config::Preferences>();
-            let size = override_size.unwrap_or(Resolution {
-                width: preferences.settings.resolution[0],
-                height: preferences.settings.resolution[1],
-            });
+            let size = override_size.unwrap_or_else(|| preferences.settings.resolution.into());
             preferences.settings.resolution = [size.width, size.height];
             preferences
                 .settings
@@ -664,11 +677,11 @@ fn setup(
         &mut commands,
         &mut meshes,
         &mut outputs,
-        Camera {
+        Some(Camera {
             order: -1,
             clear_color: ClearColorConfig::Custom(Color::BLACK),
             ..default()
-        },
+        }),
     );
     commands.entity(quad).insert(display::OutputQuad);
     commands.entity(camera).insert(display::OutputCamera);
@@ -786,10 +799,10 @@ fn field_camera(
     prediction: Option<Res<field_view::Prediction>>,
     mut cameras: Query<&mut Transform, With<FieldCamera>>,
 ) {
-    let Some(events) = events else {
-        return;
-    };
-    let Some(camera) = &events.0.world.camera else {
+    let Some(camera) = events
+        .as_ref()
+        .and_then(|events| events.0.world.camera.as_ref())
+    else {
         return;
     };
     let track = &scene.assets.camera_tracks[&camera.resource];
@@ -799,20 +812,19 @@ fn field_camera(
     };
     let mut pose = Transform::from_translation(Vec3::from_array(key.position))
         .with_rotation(Quat::from_array(key.orientation));
-    if let Some((_, next, alpha)) = prediction
-        .as_ref()
-        .and_then(|p| p.title().map(|(s, e)| (s, e, p.alpha)))
-        && let Some(next_camera) = next
-            .world
-            .camera
-            .as_ref()
-            .filter(|c| c.resource == camera.resource && c.start_tick == camera.start_tick)
-        && let Ok(key) = next_camera.sample_previous(track)
+    if let Some(p) = prediction
+        && let Some((_, next)) = p.title()
+        && let Some(next) = &next.world.camera
+        && next.resource == camera.resource
+        && next.start_tick == camera.start_tick
+        && let Ok(key) = next.sample_previous(track)
     {
-        let future = Transform::from_translation(Vec3::from_array(key.position))
-            .with_rotation(Quat::from_array(key.orientation));
-        pose.translation = pose.translation.lerp(future.translation, alpha);
-        pose.rotation = pose.rotation.slerp(future.rotation, alpha);
+        pose.translation = pose
+            .translation
+            .lerp(Vec3::from_array(key.position), p.alpha);
+        pose.rotation = pose
+            .rotation
+            .slerp(Quat::from_array(key.orientation), p.alpha);
     }
     for mut camera in &mut cameras {
         *camera = pose;
@@ -831,33 +843,26 @@ fn gather_input(
     }
     // Preserve presses across render frames with no fixed update; consume them
     // only once if the next render frame contains several fixed updates.
-    use resonance_content::input::StandardAction as A;
-    let map = preferences
-        .as_ref()
-        .map(|p| p.settings.keymap.clone())
-        .unwrap_or_default();
-    let mut physical = crate::input::PhysicalState::keyboard(&input);
+    use input::PhysicalState;
+    use resonance_content::input::StandardAction::*;
+    let map = input::active_keymap(None, None, preferences.as_deref());
+    let mut physical = PhysicalState::keyboard(&input);
     for pad in &gamepads {
-        physical.merge(&crate::input::PhysicalState::gamepad(pad));
+        physical.merge(&PhysicalState::gamepad(pad));
     }
-    let up = physical.down(&map, A::MoveUp) || physical.down(&map, A::OrderUp);
-    let down = physical.down(&map, A::MoveDown) || physical.down(&map, A::OrderCancel);
-    let accept = physical.down(&map, A::Confirm) || physical.down(&map, A::Start);
-    pending.pressed.up |=
-        up && !pending.held.up || physical.edge(&map, A::MoveUp) || physical.edge(&map, A::OrderUp);
-    pending.pressed.down |= down && !pending.held.down
-        || physical.edge(&map, A::MoveDown)
-        || physical.edge(&map, A::OrderCancel);
-    pending.pressed.accept |= accept && !pending.held.accept
-        || physical.edge(&map, A::Confirm)
-        || physical.edge(&map, A::Start);
-    pending.pressed.reveal |= pending.pressed.up || pending.pressed.down || pending.pressed.accept;
-    pending.held = MenuInput {
-        up,
-        down,
-        accept,
-        reveal: up || down || accept,
+    let sample = |test: fn(&PhysicalState, &_, _) -> bool| {
+        let active = |a, b| test(&physical, &map, a) || test(&physical, &map, b);
+        let up = active(MoveUp, OrderUp);
+        let down = active(MoveDown, OrderCancel);
+        let accept = active(Confirm, Start);
+        MenuInput {
+            up,
+            down,
+            accept,
+            reveal: up || down || accept,
+        }
     };
+    pending.sample(sample(PhysicalState::down), sample(PhysicalState::edge));
 }
 
 #[derive(bevy::ecs::system::SystemParam)]
@@ -951,7 +956,8 @@ fn advance(
         return;
     }
     if let Some(replay) = replay.as_ref().and_then(|replay| replay.0.as_ref()) {
-        pending.record_replay(replay, menu.0.tick + 1);
+        pending.pressed = default();
+        pending.sample(replay.held(menu.0.tick + 1), default());
     }
     let pressed = pending.pressed;
     let input = pending.consume(clock.0);

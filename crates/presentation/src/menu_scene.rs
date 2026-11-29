@@ -2,13 +2,17 @@
 //! position in the menu. Actor clocks and material instances belong to this
 //! viewport. Only immutable model data is shared with the battle renderer.
 use crate::{
+    battle::Owner,
     battle_audio::Preview,
     battle_view::menu_actor::{Actor, Renderer},
+    choice_cursor::overlay_rect,
+    field_ui::{battle_script_scene_depth, script_scene_depth},
     field_view::{Failures, Prediction},
     gpu_prepare::{Report, Shared},
     loading::Task,
     model_preview::material::{Composite, Transition},
     native::{MeshMaterial2d, Offscreen},
+    new_game::Session,
 };
 use anyhow::{Context as ContextExt, Result, ensure};
 use bevy::{
@@ -77,6 +81,13 @@ enum State {
 }
 
 impl Member {
+    fn model(&self) -> Option<&Actor> {
+        match &self.state {
+            State::Present(model) => Some(model),
+            _ => None,
+        }
+    }
+
     fn retire(&mut self, renderer: &mut Renderer) {
         if let State::Present(actor) = std::mem::replace(&mut self.state, State::Queued) {
             actor.release(renderer);
@@ -94,38 +105,30 @@ impl Member {
                 let appearance = self.appearance.clone();
                 let arte = self.arte.clone();
                 let shared = common.clone();
-                let cache = renderer
+                let resident = renderer
                     .resident
                     .as_ref()
-                    .context("missing preview cache")?
-                    .cache
-                    .clone();
-                self.state = State::Loading(Task::spawn(
-                    format!("menu actor {}", appearance.who),
-                    move |stop| {
-                        let cancelled = || stop.load(Ordering::Relaxed);
-                        let Some(action) = arte else {
-                            return Ok((
-                                Prepared::load(&shared, &appearance, &cancelled)?,
-                                Preview::default(),
-                            ));
-                        };
-                        let prepared = Prepared::load_arte(
-                            &shared,
-                            &appearance,
-                            &action.key,
-                            action.opponent.as_ref(),
-                            &cancelled,
-                        )?;
-                        let audio = Preview::prepare(
-                            &shared,
-                            &prepared.audio,
-                            &mut cache.lock().unwrap().audio,
-                            &cancelled,
-                        )?;
-                        Ok((prepared, audio))
-                    },
-                )?);
+                    .context("missing preview cache")?;
+                let cache = resident.cache.clone();
+                let name = format!("menu actor {}", appearance.who);
+                self.state = State::Loading(Task::spawn(name, move |stop| {
+                    let cancelled = || stop.load(Ordering::Relaxed);
+                    let Some(action) = arte else {
+                        let actor = Prepared::load(&shared, &appearance, &cancelled)?;
+                        return Ok((actor, Preview::default()));
+                    };
+                    let opponent = action.opponent.as_ref();
+                    let actor = Prepared::load_arte(
+                        &shared,
+                        &appearance,
+                        &action.key,
+                        opponent,
+                        &cancelled,
+                    )?;
+                    let pool = &mut cache.lock().unwrap().audio;
+                    let audio = Preview::prepare(&shared, &actor.audio, pool, &cancelled)?;
+                    Ok((actor, audio))
+                })?);
                 *loading += 1;
             }
             State::Loading(task) => {
@@ -150,26 +153,25 @@ struct Visit<'a> {
     story: Option<Story<'a>>,
     tick: u32,
 }
-fn visit<'a>(
-    session: Option<&'a crate::new_game::Session>,
-    battle: Option<&'a crate::battle::Owner>,
-) -> Option<Visit<'a>> {
-    if let Some(owner) = battle {
+fn visit<'a>(session: Option<&'a Session>, battle: Option<&'a Owner>) -> Option<Visit<'a>> {
+    let (menu, party, story, tick) = if let Some(owner) = battle {
         let (menu, party, tick) = owner.menu_editor()?;
-        return Some(Visit {
+        (menu, party, session.map(|s| Story::Live(s.events())), tick)
+    } else {
+        let menu = session?.menu()?;
+        let progress = menu.checkpoint.as_ref()?.progress();
+        (
             menu,
-            party,
-            story: session.map(|s| Story::Live(s.events())),
-            tick,
-        });
-    }
-    let menu = session?.menu()?;
-    let progress = menu.checkpoint.as_ref()?.progress();
+            &progress.party,
+            Some(Story::Checkpoint(progress)),
+            menu.tick,
+        )
+    };
     Some(Visit {
         menu,
-        party: &progress.party,
-        story: Some(Story::Checkpoint(progress)),
-        tick: menu.tick,
+        party,
+        story,
+        tick,
     })
 }
 
@@ -274,22 +276,19 @@ impl Viewport {
         // Mutably borrowing an unchanged image would replace the GPU texture.
         let target = &composites.get(&self.composite).unwrap().image;
         if images.get(target).unwrap().size() != self.pixels {
-            images
-                .get_mut(target)
-                .unwrap()
-                .resize(bevy::render::render_resource::Extent3d {
-                    width: self.pixels.x,
-                    height: self.pixels.y,
-                    depth_or_array_layers: 1,
-                });
+            let extent = bevy::render::render_resource::Extent3d {
+                width: self.pixels.x,
+                height: self.pixels.y,
+                depth_or_array_layers: 1,
+            };
+            images.get_mut(target).unwrap().resize(extent);
         }
     }
 }
 
 fn placement(rect: [f32; 4], offset: Vec2, depth: f32) -> Transform {
     let [x, y, w, h] = rect;
-    let [left, top, width, height] =
-        crate::choice_cursor::overlay_rect([x + offset.x, y + offset.y, w, h]);
+    let [left, top, width, height] = overlay_rect([x + offset.x, y + offset.y, w, h]);
     Transform::from_xyz(left + width * 0.5 - 320., 240. - top - height * 0.5, depth)
         .with_scale(Vec3::new(width, height, 1.))
 }
@@ -298,8 +297,8 @@ fn placement(rect: [f32; 4], offset: Vec2, depth: f32) -> Transform {
 fn layout(
     mut commands: Commands,
     mut viewer: ResMut<Viewer>,
-    live: Option<Res<crate::new_game::Session>>,
-    battle: Option<Res<crate::battle::Owner>>,
+    live: Option<Res<Session>>,
+    battle: Option<Res<Owner>>,
     prediction: Res<Prediction>,
     display: Res<crate::display::Display>,
     mut images: ResMut<Assets<Image>>,
@@ -335,15 +334,13 @@ fn layout(
     }
     let (depth, layer) = if battle.is_some() {
         (
-            crate::field_ui::battle_script_scene_depth(current.panel, current.command),
+            battle_script_scene_depth as fn(bool, usize) -> f32,
             crate::battle_view::LAYER,
         )
     } else {
-        (
-            crate::field_ui::script_scene_depth(current.panel, current.command),
-            0,
-        )
+        (script_scene_depth as fn(bool, usize) -> f32, 0)
     };
+    let depth = depth(current.panel, current.command);
     let transform = placement(current.scene.rect, offset, depth);
     let size = transform.scale.truncate();
     let resolution = display.0;
@@ -383,7 +380,7 @@ fn layout(
 // line in place and makes a positive depth step towards the viewer visible.
 fn actor_matrix(size: Vec2, count: usize, actor: &script::Actor, front_yaw: f32) -> Mat4 {
     let [x, y, z] = actor.position;
-    let [_, y, _, _] = crate::choice_cursor::overlay_rect([0., y, 0., 0.]);
+    let [_, y, _, _] = overlay_rect([0., y, 0., 0.]);
     // Include the target and the space above the cast in the shot.
     let span = match &actor.pose {
         script::Pose::Arte { .. } => Vec2::new(440., ARTE_HEIGHT),
@@ -409,10 +406,8 @@ impl Viewer {
             return None;
         };
         let member = self.actors.get(&actor.who)?;
-        let State::Present(model) = &member.state else {
-            return None;
-        };
-        model
+        member
+            .model()?
             .period()
             .filter(|_| member.arte.as_ref() == Some(performance))
     }
@@ -454,10 +449,7 @@ impl Viewer {
         let mut loaded = true;
         let mut actors = Vec::with_capacity(scene.members.len() + scene.preload.len());
         let mut invalid = None;
-        let visible = scene
-            .members
-            .iter()
-            .map(|member| (&member.who, Some(member)));
+        let visible = scene.members.iter().map(|m| (&m.who, Some(m)));
         let hidden = scene
             .preload
             .iter()
@@ -503,29 +495,26 @@ impl Viewer {
                     arte: arte.cloned(),
                     state: State::Queued,
                 });
-            let result = member
-                .prepare(&common, renderer, &mut loading)
-                .and_then(|()| {
-                    let State::Present(actor) = &mut member.state else {
-                        return Ok(false);
-                    };
-                    let placement = request.map(|a| {
-                        let matrix =
-                            actor_matrix(surface.size, scene.members.len(), a, actor.front_yaw);
-                        (&a.pose, matrix, surface.size)
-                    });
-                    if arte.is_some()
-                        && let Some(mixer) = &renderer.mixer
-                    {
-                        actor.audio.start(mixer, &view.party.settings.preferences)?;
-                    }
-                    let ready =
-                        actor.draw(renderer, placement, view.tick, order, &mut transition)?;
-                    if ready {
-                        expected.extend(actor.visible_draws().map(MainEntity::from));
-                    }
-                    Ok(ready)
-                });
+            let result = (|| -> Result<bool> {
+                member.prepare(&common, renderer, &mut loading)?;
+                let State::Present(actor) = &mut member.state else {
+                    return Ok(false);
+                };
+                let size = surface.size;
+                let count = scene.members.len();
+                let placement =
+                    request.map(|a| (&a.pose, actor_matrix(size, count, a, actor.front_yaw), size));
+                if arte.is_some()
+                    && let Some(mixer) = &renderer.mixer
+                {
+                    actor.audio.start(mixer, &view.party.settings.preferences)?;
+                }
+                let ready = actor.draw(renderer, placement, view.tick, order, &mut transition)?;
+                if ready {
+                    expected.extend(actor.visible_draws().map(MainEntity::from));
+                }
+                Ok(ready)
+            })();
             match result {
                 Ok(ready) => loaded &= ready || request.is_none(),
                 Err(error) => {
@@ -560,32 +549,33 @@ impl Viewer {
 }
 
 fn publish(
-    live: Option<Res<crate::new_game::Session>>,
-    battle: Option<Res<crate::battle::Owner>>,
+    live: Option<Res<Session>>,
+    battle: Option<Res<Owner>>,
     mut viewer: ResMut<Viewer>,
     mut renderer: Renderer,
     mut composites: ResMut<Assets<Composite>>,
     mut failures: Failures,
 ) {
     let view = visit(live.as_deref(), battle.as_deref());
-    let selection = view
+    let scene = view
         .as_ref()
-        .and_then(|v| v.menu.script_frame()?.viewport());
+        .and_then(|v| Some(v.menu.script_frame()?.viewport()?.scene));
     if let Some(surface) = &viewer.viewport {
+        let visibility = if scene.is_some() {
+            Visibility::Inherited
+        } else {
+            Visibility::Hidden
+        };
         renderer
             .commands
             .entity(surface.quad)
-            .insert_if_neq(if selection.is_some() {
-                Visibility::Inherited
-            } else {
-                Visibility::Hidden
-            });
+            .insert_if_neq(visibility);
     }
     let Some(view) = view else {
         viewer.clear(&mut renderer);
         return;
     };
-    let Some(selection) = selection.filter(|_| viewer.viewport.is_some()) else {
+    let Some(scene) = scene.filter(|_| viewer.viewport.is_some()) else {
         // Keep loaded models while visiting a child page. A changed loadout
         // is resolved against the menu checkpoint when the viewport returns.
         for member in viewer.actors.values_mut() {
@@ -595,13 +585,7 @@ fn publish(
         }
         return;
     };
-    match viewer.draw(
-        &view,
-        selection.scene,
-        &mut renderer,
-        &mut composites,
-        &mut failures,
-    ) {
+    match viewer.draw(&view, scene, &mut renderer, &mut composites, &mut failures) {
         Ok(()) => viewer.error = None,
         Err(error) => {
             let message = format!("{error:#}");
@@ -648,10 +632,7 @@ pub(super) fn diagnostic(world: &World) -> Option<serde_json::Value> {
         "error": viewer.error.as_ref().or(draws.error.as_ref()),
         "actors": scene.members.iter().map(|request| {
             let member = viewer.actors.get(&request.who);
-            let actor = member.and_then(|m| match &m.state {
-                State::Present(actor) => Some(actor),
-                _ => None,
-            });
+            let actor = member.and_then(Member::model);
             serde_json::json!({
                 "character": request.who, "position": request.position,
                 "pose": request.pose, "yaw": request.yaw.or_else(|| actor.map(|a| a.front_yaw)),
@@ -675,7 +656,7 @@ mod tests {
         let transform = placement(rect, Vec2::new(-83.25, 0.), depth);
         let top_left = transform.transform_point(Vec3::new(-0.5, 0.5, 0.));
         let bottom_right = transform.transform_point(Vec3::new(0.5, -0.5, 0.));
-        let overlay = crate::choice_cursor::overlay_rect([23., 92., 613., 278.]);
+        let overlay = overlay_rect([23., 92., 613., 278.]);
         assert!((top_left.x - (overlay[0] - 83.25 - 320.)).abs() < 0.001);
         assert!((top_left.y - (240. - overlay[1])).abs() < 0.001);
         assert!((bottom_right.x - (overlay[2] - 83.25 - 320.)).abs() < 0.001);

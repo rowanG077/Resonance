@@ -19,24 +19,20 @@ impl Artwork {
     }
 
     fn black() -> Image {
-        use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
-        Image::new_fill(
-            Extent3d {
-                width: 1,
-                height: 1,
-                depth_or_array_layers: 1,
-            },
-            TextureDimension::D2,
-            &[0, 0, 0, 255],
-            TextureFormat::Rgba8Unorm,
-            RenderAssetUsages::MAIN_WORLD | RenderAssetUsages::RENDER_WORLD,
+        pixel([0, 0, 0, 255])
+    }
+    pub(super) fn font(data: &Prepared, formats: CompressedImageFormats) -> Result<Image> {
+        let font = &data.font;
+        ui_image(
+            &font.texture,
+            [font.width, font.height],
+            false,
+            formats,
+            &|path| Ok(data.files.read(path)?.to_vec()),
         )
     }
 
-    pub(super) fn background(
-        data: &Prepared,
-        formats: bevy::image::CompressedImageFormats,
-    ) -> Result<Image> {
+    pub(super) fn background(data: &Prepared, formats: CompressedImageFormats) -> Result<Image> {
         let background = &data.art.background;
         Ok(data
             .files
@@ -58,15 +54,9 @@ impl Artwork {
         data: &Prepared,
         materials: &mut Assets<Surface>,
         image_assets: &mut Assets<Image>,
-        formats: bevy::image::CompressedImageFormats,
+        formats: CompressedImageFormats,
     ) -> Result<Self> {
-        let font = image_assets.add(ui_image(
-            &data.font.texture,
-            [data.font.width, data.font.height],
-            false,
-            formats,
-            &|path| Ok(data.files.read(path)?.to_vec()),
-        )?);
+        let font = image_assets.add(Self::font(data, formats)?);
         // The backdrop can change with the language, even after a black fallback.
         // Always give the fade layer its own image.
         let black = image_assets.add(Self::black());
@@ -74,19 +64,7 @@ impl Artwork {
         let images = vec![background, font, black];
         let surfaces = images
             .iter()
-            .map(|image| {
-                materials.add(Surface {
-                    source: image.clone(),
-                    sampling: image.clone(),
-                    frame_mask: image.clone(),
-                    color_mask: image.clone(),
-                    coverage: Coverage::default(),
-                    interpolation: UiInterpolation::Center,
-                    additive: false,
-                    texture_effect: Default::default(),
-                    opaque: false,
-                })
-            })
+            .map(|image| materials.add(Surface::plain(image.clone())))
             .collect();
         Ok(Self {
             data: data.clone(),
@@ -138,45 +116,29 @@ impl Artwork {
         commands: &mut Commands,
     ) -> Result<()> {
         anyhow::ensure!(self.layers.len() == 3, "game-over artwork was not prepared");
-        let mut image = Batch::default();
-        image.quad([0., 0., 640., 480.], [0., 0., 1., 1.], [1.; 4]);
-        self.layers[0].update(image, [1, 1]);
+        let font = &self.data.font;
+        self.layers[0].update(Batch::screen(1.), [1, 1]);
         let mut text = Batch::default();
-        centered(
-            &mut text,
-            &self.data.font,
-            &self.data.art.caption,
-            13.,
-            416.,
-            255,
-        )?;
+        centered(&mut text, font, &self.data.art.caption, 13., 416., 255)?;
         for (i, caption) in self.data.art.choices.iter().enumerate() {
             centered(
                 &mut text,
-                &self.data.font,
+                font,
                 caption,
                 17.,
                 240. + i as f32 * 50.,
                 if screen.selected == i { 255 } else { 64 },
             )?;
         }
-        self.layers[1].update(text, [self.data.font.width, self.data.font.height]);
-        let mut fade = Batch::default();
-        fade.quad(
-            [0., 0., 640., 480.],
-            [0., 0., 1., 1.],
-            [1., 1., 1., screen.fade_alpha(fraction) / 255.],
-        );
-        self.layers[2].update(fade, [1, 1]);
+        self.layers[1].update(text, [font.width, font.height]);
+        self.layers[2].update(Batch::screen(screen.fade_alpha(fraction) / 255.), [1, 1]);
         for layer in &mut self.layers {
             layer.show(true, commands);
         }
         Ok(())
     }
     pub fn hide(&mut self, commands: &mut Commands) {
-        for layer in &mut self.layers {
-            layer.show(false, commands);
-        }
+        Layer::hide(&mut self.layers, commands);
     }
     pub fn despawn(self, world: &mut World) {
         for layer in self.layers {
@@ -195,12 +157,8 @@ fn centered(
 ) -> Result<()> {
     let start = batch.positions.len();
     let mut x = 0.;
-    let color = [
-        f32::from(intensity) / 255.,
-        f32::from(intensity) / 255.,
-        f32::from(intensity) / 255.,
-        1.,
-    ];
+    let rgb = f32::from(intensity) / 255.;
+    let color = [rgb, rgb, rgb, 1.];
     for character in text.chars() {
         let glyph = font
             .glyphs
@@ -208,17 +166,12 @@ fn centered(
             .context("uncooked game-over glyph")?;
         let single = resonance_content::font::is_single_byte(character);
         let drawn = if single { single_width } else { 25. };
-        let [u, v, w, h] = glyph.rect.map(|v| v as f32);
-        batch.quad([x, y, x + drawn, y + 25.], [u, v, u + w, v + h], color);
+        batch.quad(bounds([x, y, drawn, 25.]), glyph_uv(glyph.rect), color);
         x += (if single { single_width / 17. } else { 1. }) * glyph.advance as f32;
     }
     let vertices = &mut batch.positions[start..];
     if !vertices.is_empty() {
-        let left = vertices.iter().map(|v| v[0]).fold(f32::INFINITY, f32::min);
-        let right = vertices
-            .iter()
-            .map(|v| v[0])
-            .fold(f32::NEG_INFINITY, f32::max);
+        let (left, right) = horizontal_extent(vertices);
         for vertex in vertices {
             vertex[0] -= (left + right) / 2.;
         }

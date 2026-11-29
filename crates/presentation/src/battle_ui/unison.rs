@@ -104,12 +104,11 @@ impl Artwork {
                     _ => None,
                 };
                 if let Some((name, duration)) = notice {
-                    self.notice_with_icon(
+                    self.notice(
                         combination.actors[0],
-                        &name,
+                        Notice::Unison(name),
                         duration,
                         battle,
-                        notice::Icon::Arte,
                     )?;
                 }
             }
@@ -193,25 +192,8 @@ impl Artwork {
                     let blocked = unison.blocked_slots & (1 << slot) != 0;
                     let intensity = if blocked { 48. } else { shade } / 128.;
                     let tint = [intensity, intensity, intensity, 1.];
-                    let action = [
-                        resonance_content::input::StandardAction::Confirm,
-                        resonance_content::input::StandardAction::Cancel,
-                        resonance_content::input::StandardAction::Alternate,
-                        resonance_content::input::StandardAction::Menu,
-                    ][slot];
-                    let [u, v, w, h] = crate::input_icons::action_rect_state(
-                        self.windows.input_atlas(),
-                        &self.settings.keymap,
-                        action,
-                        (tick >> 4) & 1 == 0,
-                        self.windows.prompt_device(),
-                    )
-                    .map(|v| v as f32);
-                    batches[BUTTON_ART + slot / 2].quad(
-                        [x, y, x + 32., y + 32.],
-                        [u, v, u + w, v + h],
-                        tint,
-                    );
+                    let uv = self.prompt(StandardAction::BATTLE[slot], (tick >> 4) & 1 == 0);
+                    batches[BUTTON_ART + slot / 2].quad([x, y, x + 32., y + 32.], uv, tint);
                     if let Some((actor, character)) = frame
                         .actors
                         .iter()
@@ -280,8 +262,7 @@ impl Artwork {
                     [x, y],
                 )?;
                 let right = x + width + (row.actors.len() + 1) as f32 * 32.;
-                party::backdrop(
-                    &mut batches[1],
+                batches[1].backdrop(
                     [left, y + 16., right, y + 28.],
                     self.art.combo.bar_colors[1],
                     3.,
@@ -341,17 +322,8 @@ fn label(batch: &mut Batch, font: &BitmapFont, name: &str, [x, y]: [f32; 2]) -> 
                     .glyphs
                     .get(&character)
                     .context("Unison label glyph is missing")?;
-                let [u, v, w, h] = glyph.rect.map(|v| v as f32);
-                batch.quad(
-                    [
-                        pen + offset,
-                        y + offset,
-                        pen + offset + 22.,
-                        y + offset + 28.,
-                    ],
-                    [u, v, u + w, v + h],
-                    color,
-                );
+                let rect = bounds([pen + offset, y + offset, 22., 28.]);
+                batch.quad(rect, glyph_uv(glyph.rect), color);
             }
             pen += advance(font, character);
         }

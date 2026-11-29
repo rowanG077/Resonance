@@ -21,7 +21,7 @@ use resonance_content::{
     field::{AmbientEmission, FieldAssets, HeatHaze},
 };
 use resonance_events::effect::{Blend, RotationOrder, SpriteOrientation};
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, sync::Arc};
 
 const EMOTES: usize = 0;
 const STATUS: usize = 1;
@@ -30,39 +30,102 @@ const STATUS: usize = 1;
 type SpriteMaterials = [[usize; 2]; 3];
 type Bindings = BTreeMap<(String, Blend, bool), usize>;
 
-struct Sprites<'a> {
-    server: &'a AssetServer,
-    surfaces: &'a mut Assets<TitleSurface>,
-    textures: &'a mut Vec<Handle<Image>>,
-    materials: &'a mut Vec<Handle<TitleSurface>>,
-    bindings: &'a mut Bindings,
+/// Scene defaults stay shared. Language changes and field overrides fork only
+/// the binding table, leaving the underlying textures and materials resident.
+#[derive(Clone)]
+pub(super) struct Sprites {
+    textures: Vec<Handle<Image>>,
+    materials: Vec<Handle<TitleSurface>>,
+    bindings: Bindings,
 }
+impl Sprites {
+    fn new(spec: &FieldEffects, server: &AssetServer, surfaces: &mut Assets<TitleSurface>) -> Self {
+        let textures = vec![
+            load_image(server, &spec.emote_texture, false),
+            load_image(server, &spec.status_texture, true),
+        ];
+        let materials = textures
+            .iter()
+            .map(|color| {
+                surfaces.add(TitleSurface {
+                    color: Some(color.clone()),
+                    // World symbols share the UI atlas, with linear sampling.
+                    sampling: Some(textures[EMOTES].clone()),
+                    blend: Some(Blend::Alpha),
+                    depth_test: false,
+                    depth_write: false,
+                    cull: resonance_content::CullFace::None,
+                    ..default()
+                })
+            })
+            .collect();
+        Self {
+            textures,
+            materials,
+            bindings: default(),
+        }
+    }
 
-impl Sprites<'_> {
-    fn register(&mut self, path: &str, blend: Blend, field_fog: bool) -> usize {
+    fn register(
+        bank: &mut Arc<Self>,
+        server: &AssetServer,
+        surfaces: &mut Assets<TitleSurface>,
+        path: &str,
+        blend: Blend,
+        field_fog: bool,
+    ) -> usize {
         let key = (path.to_owned(), blend, field_fog);
-        *self.bindings.entry(key).or_insert_with(|| {
-            let index = self.materials.len();
-            let color = load_image(self.server, path, false);
-            self.textures.push(color.clone());
-            self.materials.push(self.surfaces.add(TitleSurface {
-                color: Some(color.clone()),
-                sampling: Some(color),
-                field_fog,
-                blend: Some(blend),
-                clamp_color: true,
-                depth_test: true,
-                depth_write: false,
-                cull: resonance_content::CullFace::None,
-                ..default()
-            }));
-            index
+        if let Some(&index) = bank.bindings.get(&key) {
+            return index;
+        }
+        let bank = Arc::make_mut(bank);
+        let index = bank.materials.len();
+        let color = load_image(server, path, false);
+        bank.textures.push(color.clone());
+        bank.materials.push(surfaces.add(TitleSurface {
+            field_fog,
+            blend: Some(blend),
+            clamp_color: true,
+            depth_write: false,
+            cull: resonance_content::CullFace::None,
+            ..TitleSurface::textured(Some(color))
+        }));
+        bank.bindings.insert(key, index);
+        index
+    }
+
+    fn variants(
+        bank: &mut Arc<Self>,
+        server: &AssetServer,
+        surfaces: &mut Assets<TitleSurface>,
+        path: &str,
+    ) -> SpriteMaterials {
+        Blend::ALL.map(|mode| {
+            std::array::from_fn(|fog| Self::register(bank, server, surfaces, path, mode, fog != 0))
         })
     }
-
-    fn variants(&mut self, path: &str) -> SpriteMaterials {
-        Blend::ALL.map(|mode| std::array::from_fn(|fog| self.register(path, mode, fog != 0)))
+}
+impl std::ops::Deref for Artwork {
+    type Target = Sprites;
+    fn deref(&self) -> &Sprites {
+        &self.sprites
     }
+}
+
+fn sprite_blend(additive: bool) -> Blend {
+    if additive {
+        Blend::Additive
+    } else {
+        Blend::Alpha
+    }
+}
+
+fn resolve_blend(previous: &mut Blend, additive: bool, mode: Option<Blend>) -> Blend {
+    let mode = mode.unwrap_or_else(|| sprite_blend(additive));
+    if mode != Blend::Previous {
+        *previous = mode;
+    }
+    *previous
 }
 
 /// A billboard can point at the same image bank as a screen overlay. Select
@@ -76,18 +139,16 @@ pub(super) fn change_language(world: &mut World, changes: &[super::field_ui::Ove
     world.resource_scope(|world, mut art: Mut<Artwork>| {
         let art = &mut *art;
         let mut surfaces = world.resource_mut::<Assets<TitleSurface>>();
-        let mut sprites = Sprites {
-            server: &server,
-            surfaces: &mut surfaces,
-            textures: &mut art.textures,
-            materials: &mut art.materials,
-            bindings: &mut art.bindings,
-        };
         for change in changes {
             if let Some(path) = &change.path
                 && let Some(bank) = art.overlay_materials.get_mut(&change.resource)
             {
-                bank[change.index] = Some(sprites.variants(path));
+                bank[change.index] = Some(Sprites::variants(
+                    &mut art.sprites,
+                    &server,
+                    &mut surfaces,
+                    path,
+                ));
             }
         }
     });
@@ -161,9 +222,7 @@ pub(super) struct Artwork {
     drawn: std::collections::BTreeSet<Request>,
     drawn_tick: Option<u32>,
     spec: FieldEffects,
-    textures: Vec<Handle<Image>>,
-    materials: Vec<Handle<TitleSurface>>,
-    bindings: Bindings,
+    sprites: Arc<Sprites>,
     warm_mesh: Handle<Mesh>,
     draws: Vec<Vec<Draw>>,
     sprite_materials: BTreeMap<u16, SpriteMaterials>,
@@ -188,15 +247,7 @@ impl Artwork {
                     return None;
                 }
                 let recipe = self.spec.sprites.get(&effect.recipe)?;
-                let mut blend = effect.blend.unwrap_or(if recipe.additive {
-                    Blend::Additive
-                } else {
-                    Blend::Alpha
-                });
-                if blend == Blend::Previous {
-                    blend = previous_blend;
-                }
-                previous_blend = blend;
+                let blend = resolve_blend(&mut previous_blend, recipe.additive, effect.blend);
                 self.drawn(&Request::Billboard(*id), world.tick).then(|| {
                     serde_json::json!({
                         "id": id, "recipe": effect.recipe,
@@ -273,48 +324,15 @@ impl Artwork {
             base.spec.emote_texture == spec.emote_texture
                 && base.spec.status_texture == spec.status_texture
         });
-        let mut textures = base.map_or_else(
-            || {
-                vec![
-                    load_image(server, &spec.emote_texture, false),
-                    load_image(server, &spec.status_texture, true),
-                ]
-            },
-            |base| base.textures.clone(),
+        let mut sprites = base.map_or_else(
+            || Arc::new(Sprites::new(&spec, server, surfaces)),
+            |b| b.sprites.clone(),
         );
-        let emotes = textures[EMOTES].clone();
-        let status = textures[STATUS].clone();
-        let mut materials: Vec<_> = base.map_or_else(
-            || {
-                [emotes.clone(), status]
-                    .map(|color| {
-                        surfaces.add(TitleSurface {
-                            color: Some(color),
-                            // World symbols share the UI atlas, with linear sampling.
-                            sampling: Some(emotes.clone()),
-                            blend: Some(Blend::Alpha),
-                            depth_test: false,
-                            depth_write: false,
-                            cull: resonance_content::CullFace::None,
-                            ..default()
-                        })
-                    })
-                    .into()
-            },
-            |base| base.materials.clone(),
-        );
-        let mut bindings = base.map_or_else(BTreeMap::new, |base| base.bindings.clone());
-        let mut sprites = Sprites {
-            server,
-            surfaces,
-            textures: &mut textures,
-            materials: &mut materials,
-            bindings: &mut bindings,
-        };
+        let mut variants = |path: &str| Sprites::variants(&mut sprites, server, surfaces, path);
         let sprite_materials = spec
             .sprites
             .iter()
-            .map(|(&kind, recipe)| (kind, sprites.variants(&recipe.texture)))
+            .map(|(&kind, recipe)| (kind, variants(&recipe.texture)))
             .collect();
         let mut overlay_materials = BTreeMap::new();
         for (&resource, path) in field.into_iter().flat_map(|field| &field.overlays) {
@@ -325,25 +343,23 @@ impl Artwork {
                 overlay
                     .textures
                     .iter()
-                    .map(|t| t.as_ref().map(|t| sprites.variants(&t.images[0])))
+                    .map(|t| t.as_ref().map(|t| variants(&t.images[0])))
                     .collect(),
             );
         }
-        let mut ambient_bindings: Vec<_> = field
-            .into_iter()
-            .flat_map(|field| &field.environment.particles)
-            .map(|recipe| {
-                let blend = if recipe.sprite.additive {
-                    Blend::Additive
-                } else {
-                    Blend::Alpha
-                };
-                (
-                    recipe.clone(),
-                    sprites.register(&recipe.sprite.texture, blend, true),
-                )
-            })
-            .collect();
+        let mut ambient_bindings = Vec::new();
+        for recipe in field.into_iter().flat_map(|f| &f.environment.particles) {
+            let sprite = &recipe.sprite;
+            let material = Sprites::register(
+                &mut sprites,
+                server,
+                surfaces,
+                &sprite.texture,
+                sprite_blend(sprite.additive),
+                true,
+            );
+            ambient_bindings.push((recipe.clone(), material));
+        }
         for (recipe, material) in &mut ambient_bindings {
             if let AmbientEmission::Snow {
                 fog_color,
@@ -351,6 +367,7 @@ impl Artwork {
                 ..
             } = recipe.emission
             {
+                let materials = &mut Arc::make_mut(&mut sprites).materials;
                 let mut surface = surfaces.get(&materials[*material]).unwrap().clone();
                 surface.field_fog = false;
                 surface.fog_color = Vec4::from_array(fog_color.map(|v| f32::from(v) / 255.));
@@ -370,7 +387,7 @@ impl Artwork {
             .and_then(|field| field.environment.heat_haze.as_ref())
             .map(|recipe| {
                 let image = load_image(server, &recipe.sprite.texture, false);
-                textures.push(image.clone());
+                Arc::make_mut(&mut sprites).textures.push(image.clone());
                 (recipe.clone(), image)
             });
         let warm = Quad::new(
@@ -392,9 +409,7 @@ impl Artwork {
             drawn: Default::default(),
             drawn_tick: None,
             spec,
-            textures,
-            materials,
-            bindings,
+            sprites,
             warm_mesh: base.map_or_else(
                 || meshes.add(Quad::mesh(std::iter::once(&warm))),
                 |base| base.warm_mesh.clone(),
@@ -628,9 +643,9 @@ pub(super) fn render(
     let world = &state.get().events.world;
     art.drawn.clear();
     art.drawn_tick = Some(world.tick);
-    let Some(camera) = &world.field_camera else {
+    if world.field_camera.is_none() {
         return;
-    };
+    }
     if art.textures.iter().any(|h| !images.contains(h)) {
         for &id in world.billboards.keys() {
             applied.loading(Request::Billboard(id));
@@ -672,16 +687,13 @@ pub(super) fn render(
             (sprites, alpha)
         })
     });
-    let camera = prediction.as_ref().map_or_else(
-        || super::field_view::camera_transform(camera),
-        |p| p.camera_transform(camera),
-    );
+    let camera = crate::field_view::prediction::view(world, prediction.as_deref());
     let side = Vec3::new(camera.right().x, camera.right().y, 0.).normalize_or_zero();
     let forward = Vec3::Z.cross(side);
     let brightness = world.brightness();
     let future = prediction
-        .as_ref()
-        .and_then(|p| p.field().map(|f| (&f.events.world, p.alpha)));
+        .as_deref()
+        .and_then(crate::field_view::Prediction::future);
     let mut quads = Vec::new();
     art.ambient.render(
         world,
@@ -712,15 +724,7 @@ pub(super) fn render(
         let Some(recipe) = art.spec.sprites.get(&effect.recipe) else {
             continue;
         };
-        let mut mode = effect.blend.unwrap_or(if recipe.additive {
-            Blend::Additive
-        } else {
-            Blend::Alpha
-        });
-        if mode == Blend::Previous {
-            mode = previous_blend;
-        }
-        previous_blend = mode;
+        let mode = resolve_blend(&mut previous_blend, recipe.additive, effect.blend);
         let (materials, uv) = if let Some((resource, image)) = effect.texture {
             let Some(Some(materials)) = art
                 .overlay_materials
@@ -878,7 +882,7 @@ pub(super) fn render(
     sync_draws(
         &mut commands,
         &mut meshes,
-        &art.materials,
+        &art.sprites.materials,
         &mut art.draws,
         &quads,
     );
@@ -900,13 +904,19 @@ fn sync_draws(
     for (order, run) in quads.chunk_by(|a, b| (a.0, a.1) == (b.0, b.1)).enumerate() {
         let (pass, layer, _) = run[0];
         let order = DrawOrder(pass, order, 0);
-        let mesh = if let Some(draw) = draws[layer].get(used[layer]) {
-            *meshes.get_mut(&draw.mesh).unwrap() = Quad::mesh(run.iter().map(|(_, _, quad)| quad));
-            draw.mesh.clone()
+        let mesh = Quad::mesh(run.iter().map(|(_, _, quad)| quad));
+        if let Some(draw) = draws[layer].get_mut(used[layer]) {
+            *meshes.get_mut(&draw.mesh).unwrap() = mesh;
+            // The mesh asset changed in place; reinserting it marks the draw.
+            let mut entity = commands.entity(draw.entity);
+            entity.insert(Mesh3d(draw.mesh.clone()));
+            if !draw.visible || draw.order != order {
+                entity.insert((Visibility::Inherited, order));
+                draw.visible = true;
+                draw.order = order;
+            }
         } else {
-            meshes.add(Quad::mesh(run.iter().map(|(_, _, quad)| quad)))
-        };
-        if draws[layer].len() == used[layer] {
+            let mesh = meshes.add(mesh);
             let entity = commands
                 .spawn((
                     Transform::default(),
@@ -920,21 +930,10 @@ fn sync_draws(
                 .id();
             draws[layer].push(Draw {
                 entity,
-                mesh: mesh.clone(),
+                mesh,
                 order,
                 visible: true,
             });
-        }
-        let draw = &mut draws[layer][used[layer]];
-        // The mesh asset changed in place; reinserting it marks the draw.
-        draw.mesh = mesh.clone();
-        commands.entity(draw.entity).insert(Mesh3d(mesh));
-        if !draw.visible || draw.order != order {
-            commands
-                .entity(draw.entity)
-                .insert((Visibility::Inherited, order));
-            draw.visible = true;
-            draw.order = order;
         }
         used[layer] += 1;
     }

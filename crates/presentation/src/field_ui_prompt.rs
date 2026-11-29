@@ -1,6 +1,7 @@
 //! Field action hints reuse the prepared system atlas and bitmap font.
 use super::*;
-use crate::field_view::prediction::Endpoint;
+use crate::input_icons::{self, Atlas, PromptDevice};
+use resonance_content::input::{Keymap, StandardAction::*};
 
 impl Artwork {
     // The prompt and damage digits share a filtered copy of the dialogue symbols.
@@ -19,8 +20,7 @@ impl Artwork {
         }
     }
 
-    fn sample_prompt(&self, session: &FieldSession) -> Result<[Batch; 3]> {
-        let mut batches: [Batch; 3] = Default::default();
+    fn draw_action(&self, session: &FieldSession, batches: &mut [Batch; 3]) -> Result<()> {
         if session.allow_incomplete_scripts
             && session
                 .events
@@ -61,12 +61,7 @@ impl Artwork {
                         let width = f32::from(texels) * 0.75;
                         (width.trunc(), width, dialogue_uv(glyph.rect, Some(texels)))
                     } else {
-                        let [u, v, w, h] = glyph.rect.map(|v| v as f32);
-                        (
-                            glyph.advance as f32,
-                            24.,
-                            [u, v, u + w * 255. / 256., v + h * 255. / 256.],
-                        )
+                        (glyph.advance as f32, 24., inset_uv(glyph.rect))
                     })
                 })
                 .collect::<Result<Vec<_>>>()?;
@@ -81,7 +76,7 @@ impl Artwork {
             let left = anchor - width / scale;
             let revealed = (width * (f32::from(prompt.opacity) * 3. / 255.).min(1.)).trunc();
             let right = left + revealed / scale;
-            let color = [1., 1., 1., f32::from(prompt.opacity) / 255.];
+            let color = tint(prompt.opacity);
             batches[0].quad(
                 [left - 12., top + 8., right, top + 32.],
                 [208., v, 216., 224.],
@@ -92,14 +87,13 @@ impl Artwork {
                 [224., v, 240., 224.],
                 color,
             );
-            let [u, v, w, h] = crate::input_icons::action_rect_state(
+            let uv = input_icons::action_rect_state(
                 self.menu.input_atlas(),
                 party_keymap(&session.events.world),
-                resonance_content::input::StandardAction::Confirm,
+                Confirm,
                 session.effect_clock.tick() & 32 != 0,
                 self.menu.prompt_device(),
-            )
-            .map(|v| v as f32);
+            );
             let button = if wide {
                 // The input renderer draws a 37-pixel key at y=605.
                 let x = left - 39. / scale;
@@ -108,94 +102,81 @@ impl Artwork {
             } else {
                 [left - 30., top - 4., left + 2., top + 28.]
             };
-            batches[2].quad(button, [u, v, u + w, v + h], color);
+            batches[2].quad(button, glyph_uv(uv), color);
             let mut x = left;
             for (advance, width, uv) in glyphs {
                 batches[1].quad(
                     [x, top, x + width / scale, top + 24.],
                     uv,
-                    [1., 1., 1., f32::from(prompt.text_opacity) / 255.],
+                    tint(prompt.text_opacity),
                 );
                 x += advance / scale;
             }
         }
-        draw_skit_prompt(
-            &mut batches,
-            &self.font,
-            self.menu.input_atlas(),
-            session.skit_prompt(),
-            party_keymap(&session.events.world),
-            session.effect_clock.tick() & 32 != 0,
-            self.menu.prompt_device(),
-        )?;
-        Ok(batches)
+        Ok(())
     }
-    pub(super) fn render_prompt(
-        &mut self,
-        session: &FieldSession,
-        prediction: Option<&mut crate::field_view::Prediction>,
-        commands: &mut Commands,
-    ) -> Result<()> {
-        // Menus and skits retain the last field presentation, including its
-        // notifications. Their input remains owned by the modal scene.
-        if session.active_skit.is_some() || session.menu_is_open() {
-            return Ok(());
-        }
-        let mut batches = self.sample_prompt(session)?;
-        if let Some(prediction) = prediction
-            && let Some((next, alpha)) = prediction.try_scratch(Endpoint::field, |p, a| {
-                self.sample_prompt(p).map(|b| (b, a))
-            })
-        {
-            for (a, b) in batches.iter_mut().zip(&next) {
-                a.interpolate(b, alpha);
+
+    fn sample_prompt(&self, source: Source) -> Result<[Batch; 3]> {
+        let mut batches = Default::default();
+        let (world, tick, skit) = match source {
+            Source::Field(field) => {
+                self.draw_action(field, &mut batches)?;
+                (
+                    &field.events.world,
+                    field.effect_clock.tick(),
+                    field.skit_prompt(),
+                )
             }
-        }
-        self.upload_prompts(batches, commands)
-    }
-    fn sample_world_notifications(
-        &self,
-        session: &resonance_game::overworld::Session,
-    ) -> Result<[Batch; 3]> {
-        let mut batches: [Batch; 3] = Default::default();
-        let prompt = if session.active_skit.is_none()
-            && session.menu.is_none()
-            && session.prompt().is_none()
-        {
-            session.skit_prompt()
-        } else {
-            None
+            Source::World(scene, _) => {
+                let free =
+                    scene.active_skit.is_none() && scene.menu.is_none() && scene.prompt().is_none();
+                (
+                    &scene.events.world,
+                    scene.events.tick(),
+                    scene.skit_prompt().filter(|_| free),
+                )
+            }
+            Source::Title(_) => return Ok(batches),
         };
         draw_skit_prompt(
             &mut batches,
             &self.font,
             self.menu.input_atlas(),
-            prompt,
-            party_keymap(&session.events.world),
-            session.events.tick() & 32 != 0,
+            skit,
+            party_keymap(world),
+            tick & 32 != 0,
             self.menu.prompt_device(),
         )?;
         Ok(batches)
     }
-    pub(super) fn render_world_notifications(
+
+    pub(super) fn render_prompt(
         &mut self,
-        session: &resonance_game::overworld::Session,
-        prediction: Option<&mut crate::field_view::Prediction>,
+        source: Source,
+        prediction: Option<&mut Prediction>,
         commands: &mut Commands,
     ) -> Result<()> {
-        let mut batches = self.sample_world_notifications(session)?;
+        // Menus and skits retain the last field presentation, including its
+        // notifications. Their input remains owned by the modal scene.
+        if matches!(source, Source::Field(s) if s.active_skit.is_some() || s.menu_is_open()) {
+            return Ok(());
+        }
+        let mut batches = self.sample_prompt(source)?;
         if let Some(prediction) = prediction
-            && let Some((next, alpha)) = prediction.try_scratch(Endpoint::world, |p, a| {
-                self.sample_world_notifications(&p.session).map(|b| (b, a))
-            })
+            && let Some(Some((next, alpha))) = prediction.try_scratch(
+                |e| Some(e),
+                |e, a| {
+                    source
+                        .at_endpoint(e)
+                        .map(|next| self.sample_prompt(next).map(|b| (b, a)))
+                        .transpose()
+                },
+            )
         {
             for (batch, target) in batches.iter_mut().zip(&next) {
                 batch.interpolate(target, alpha);
             }
         }
-        self.upload_prompts(batches, commands)
-    }
-    fn upload_prompts(&mut self, batches: [Batch; 3], commands: &mut Commands) -> Result<()> {
         let texture = &self.spec.textures[0];
         let Some(hud) = &mut self.hud else {
             return Ok(());
@@ -214,68 +195,47 @@ impl Artwork {
 fn draw_skit_prompt(
     batches: &mut [Batch; 3],
     font: &BitmapFont,
-    atlas: &crate::input_icons::Atlas,
+    atlas: &Atlas,
     prompt: Option<resonance_game::field::SkitPrompt<'_>>,
-    keymap: &resonance_content::input::Keymap,
+    keymap: &Keymap,
     pressed: bool,
-    device: crate::input_icons::PromptDevice,
+    device: PromptDevice,
 ) -> Result<()> {
-    if let Some(prompt) = prompt {
-        let [u, v, w, h] = crate::input_icons::action_rect_state(
-            atlas,
-            keymap,
-            resonance_content::input::StandardAction::Skit,
-            pressed,
-            device,
-        )
-        .map(|v| v as f32);
-        batches[2].quad(
-            [12., 428., 44., 460.],
-            [u, v, u + w, v + h],
-            [1., 1., 1., f32::from(prompt.opacity) / 255.],
-        );
-        if let Some(input) = crate::input_icons::action_input(
-            keymap,
-            resonance_content::input::StandardAction::Skit,
-            device,
-        ) && !crate::input_icons::has_specific_icon(atlas, input)
-        {
-            let label = crate::input_icons::short_label(input);
-            let width = (24. / label.len().max(1) as f32).min(10.);
-            let mut x = 16.;
-            for character in label.chars() {
-                if let Some(glyph) = font.glyphs.get(&character) {
-                    let [u, v, w, h] = glyph.rect.map(|v| v as f32);
-                    batches[1].quad(
-                        [x, 439., x + width, 451.],
-                        [u, v, u + w, v + h],
-                        [
-                            if pressed { 0. } else { 1. },
-                            if pressed { 0. } else { 1. },
-                            if pressed { 0. } else { 1. },
-                            f32::from(prompt.opacity) / 255.,
-                        ],
-                    );
-                    x += width;
-                }
+    let Some(prompt) = prompt else { return Ok(()) };
+    let uv = input_icons::action_rect_state(atlas, keymap, Skit, pressed, device);
+    batches[2].quad([12., 428., 44., 460.], glyph_uv(uv), tint(prompt.opacity));
+    if let Some(input) = input_icons::action_input(keymap, Skit, device)
+        && !input_icons::has_specific_icon(atlas, input)
+    {
+        let label = input_icons::short_label(input);
+        let rgb = if pressed { 0. } else { 1. };
+        let width = (24. / label.len().max(1) as f32).min(10.);
+        let mut x = 16.;
+        for character in label.chars() {
+            if let Some(glyph) = font.glyphs.get(&character) {
+                batches[1].quad(
+                    [x, 439., x + width, 451.],
+                    glyph_uv(glyph.rect),
+                    [rgb, rgb, rgb, f32::from(prompt.opacity) / 255.],
+                );
+                x += width;
             }
         }
-        if prompt.title_visible {
-            let mut x = 56.;
-            for c in prompt.title.chars() {
-                let glyph = font
-                    .glyphs
-                    .get(&c)
-                    .with_context(|| format!("uncooked skit title glyph {c:?}"))?;
-                let [u, v, w, h] = glyph.rect.map(|v| v as f32);
-                batches[1].quad(
-                    [x, 432., x + 20., 456.],
-                    [u, v, u + w * 255. / 256., v + h * 255. / 256.],
-                    [1., 1., 1., f32::from(prompt.text_opacity) / 255.],
-                );
-                x = (x + glyph.advance as f32 * (5. / 6.)).trunc()
-                    + f32::from(resonance_content::font::is_single_byte(c));
-            }
+    }
+    if prompt.title_visible {
+        let mut x = 56.;
+        for c in prompt.title.chars() {
+            let glyph = font
+                .glyphs
+                .get(&c)
+                .with_context(|| format!("uncooked skit title glyph {c:?}"))?;
+            batches[1].quad(
+                [x, 432., x + 20., 456.],
+                inset_uv(glyph.rect),
+                tint(prompt.text_opacity),
+            );
+            x = (x + glyph.advance as f32 * (5. / 6.)).trunc()
+                + f32::from(resonance_content::font::is_single_byte(c));
         }
     }
     Ok(())

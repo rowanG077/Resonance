@@ -149,18 +149,14 @@ fn draw_inspection(
     .enumerate()
     {
         let text_y = joint[1] - 24. + row as f32 * 28.;
-        for (offset, colors) in [(2., [INSPECTION_SHADOW; 2]), (0., INSPECTION_VITALS[row])] {
-            text::italic(
-                &mut batches[INSPECTION_GLYPHS],
-                font,
-                &caption,
-                [text_x + offset, text_y + offset],
-                [16., 18.],
-                12.,
-                6.,
-                colors,
-            )?;
-        }
+        batches[INSPECTION_GLYPHS].shadowed(
+            font,
+            &caption,
+            [text_x, text_y],
+            ([16., 18.], 12., 6.),
+            (2., INSPECTION_SHADOW),
+            INSPECTION_VITALS[row],
+        )?;
     }
     Ok(())
 }
@@ -244,14 +240,11 @@ impl Artwork {
             .context("scan enemy name was not prepared")?
             .name;
         let [x, y, _, _] = scan_rect(scan, actor, fraction);
-        text::italic(
-            &mut batches[1],
+        batches[1].caption(
             &self.font,
             name,
             [x + 4., y + 4.],
-            [16., 22.],
-            text::Advance::Atlas(15, 24),
-            0.,
+            ([16., 22.], text::Advance::Atlas(15, 24), 0.),
             [[128, 128, 128, 255]; 2],
         )?;
         for (row, caption) in [
@@ -261,14 +254,11 @@ impl Artwork {
         .iter()
         .enumerate()
         {
-            text::italic(
-                &mut batches[0],
+            batches[0].caption(
                 &self.art.font,
                 caption,
                 [x + 8., y + 30. + row as f32 * 24.],
-                [14., 18.],
-                12.,
-                0.,
+                ([14., 18.], 12., 0.),
                 self.art.feedback.scan_vitals[row],
             )?;
         }
@@ -295,20 +285,12 @@ impl Artwork {
                 continue;
             }
             let u = if weak { 214. } else { 238. };
-            batches[11].quad(
-                [x + 4., top, x + 28., top + 24.],
-                [u, 136., u + 24., 160.],
-                [1.; 4],
-            );
+            batches[11].tile([x + 4., top], [u, 136., 24., 24.], [1.; 4]);
             let advance = AFFINITY_ICON_ADVANCES[elements.len() - 1];
             for (column, element) in elements.into_iter().enumerate() {
                 let left = x + 32. + (column as f32 * advance).floor();
                 let u = element as f32 * 24.;
-                batches[element + 2].quad(
-                    [left, top, left + 24., top + 24.],
-                    [u, 136., u + 24., 160.],
-                    [1.; 4],
-                );
+                batches[element + 2].tile([left, top], [u, 136., 24., 24.], [1.; 4]);
             }
             top += 24.;
         }
@@ -347,20 +329,6 @@ impl Artwork {
             )?;
         }
         layers::upload(&mut self.ui.scan, batches, commands)
-    }
-    pub fn item_notice_request(
-        &mut self,
-        actor: ActorId,
-        item: u16,
-        duration: u16,
-        frame: &BattleFrame,
-    ) -> Result<()> {
-        let name = self.menu_data.item_ui_text(item)?.name.clone();
-        self.notice_with_icon(actor, &name, duration, frame, notice::Icon::Item)
-    }
-
-    pub fn clear_menu(&mut self, commands: &mut Commands) {
-        self.windows.clear_page(commands);
     }
 }
 

@@ -16,31 +16,9 @@ pub(crate) struct Stats {
     pub created_joints: usize,
 }
 
-#[derive(Clone, Copy)]
-struct Pose {
-    bone: Option<usize>,
-    suffix: Mat4,
-}
-
-impl Pose {
-    fn sample(self, world: Mat4, bones: &[Matrix]) -> Result<GlobalTransform> {
-        let bone = self.bone.map_or(Ok(Mat4::IDENTITY), |index| {
-            bones
-                .get(index)
-                .map(Mat4::from_cols_array_2d)
-                .context("model particle draw bone outside sampled pose")
-        })?;
-        let matrix = world * bone * self.suffix;
-        ensure!(matrix.is_finite(), "invalid model particle transform");
-        Ok(GlobalTransform::from(bevy::math::Affine3A::from_mat4(
-            matrix,
-        )))
-    }
-}
-
 struct DrawRecipe {
     mesh: Handle<Mesh>,
-    pose: Pose,
+    pose: Joint,
     skin: Option<Skin>,
     base: TitleSurface,
     styles: BTreeMap<ModelStyle, TitleSurface>,
@@ -58,7 +36,7 @@ struct Template {
     sources: Vec<(PartSource, usize)>,
     required_bones: usize,
     suppressed: BTreeSet<usize>,
-    joints: Vec<Pose>,
+    joints: Vec<Joint>,
     draws: Vec<DrawRecipe>,
     state: TemplateState,
 }
@@ -316,14 +294,7 @@ impl Pool {
                     ))
                     .remove::<NoCpuCulling>();
                 if let Some(skin) = &recipe.skin {
-                    entity.insert(SkinnedMesh {
-                        inverse_bindposes: skin.inverse_bindposes.clone(),
-                        joints: skin
-                            .joints
-                            .iter()
-                            .map(|&joint| instance.joints[joint])
-                            .collect(),
-                    });
+                    entity.insert(skin.bind(&instance.joints));
                 } else {
                     entity.remove::<SkinnedMesh>();
                 }
@@ -389,41 +360,15 @@ impl Template {
         let mut draws = Vec::new();
         let mut joints = Vec::new();
         for (source, bone_offset) in &self.sources {
-            let gltf = assets
-                .gltfs
-                .get(&source.gltf)
+            let (layout, materials) = source
+                .resolve(assets, sampled, Some(toon), None, None)?
                 .context("missing loaded particle model")?;
-            ensure!(
-                gltf.meshes.len() == source.spec.scene.materials.len(),
-                "particle material count differs from geometry"
-            );
-            let materials = source.surfaces(&mut assets.images, sampled, Some(toon), None)?;
-            let scene = assets
-                .scenes
-                .get(gltf.scenes.first().context("model particle has no scene")?)
-                .context("missing loaded particle scene")?;
-            let layout = crate::model_asset::prepared(scene)?;
-            ensure!(
-                layout.bones.len() == source.spec.scene.bone_names.len(),
-                "particle skeleton differs from declared bones"
-            );
-            let pose = |node: &crate::model_asset::Node| Pose {
-                bone: node.bone.map(|bone| bone_offset + bone),
-                suffix: node.suffix,
-            };
+            let pose = |node| Joint::animated(node, *bone_offset);
             let mut joint_indices = BTreeMap::new();
             for node in &layout.nodes {
                 let Some(draw) = &node.draw else { continue };
                 let index = draw.slot.index(materials.len())?;
                 let base = materials[index].clone();
-                validate_draw_mesh(
-                    assets
-                        .meshes
-                        .get(&draw.mesh)
-                        .context("missing particle mesh")?,
-                    &base,
-                    draw.skin.is_some(),
-                )?;
                 let draw_pose = pose(node);
                 if draw_pose
                     .bone
@@ -431,36 +376,29 @@ impl Template {
                 {
                     continue;
                 }
-                let skin = draw
-                    .skin
-                    .as_ref()
-                    .map(|skin| -> Result<_> {
-                        ensure!(
-                            assets
-                                .inverse_bindposes
-                                .get(&skin.inverse_bindposes)
-                                .context("missing particle inverse bind poses")?
-                                .len()
-                                == skin.joints.len(),
-                            "particle skin binding count differs"
-                        );
-                        let indices = skin
-                            .joints
-                            .iter()
-                            .map(|&node| {
-                                *joint_indices.entry(node).or_insert_with(|| {
-                                    let index = joints.len();
-                                    joints.push(pose(&layout.nodes[node]));
-                                    index
-                                })
-                            })
-                            .collect();
-                        Ok(Skin {
-                            inverse_bindposes: skin.inverse_bindposes.clone(),
-                            joints: indices,
-                        })
+                let skin = if let Some(skin) = &draw.skin {
+                    let poses = assets
+                        .inverse_bindposes
+                        .get(&skin.inverse_bindposes)
+                        .context("missing particle inverse bind poses")?;
+                    ensure!(
+                        poses.len() == skin.joints.len(),
+                        "particle skin binding count differs"
+                    );
+                    let mut mapped = Vec::with_capacity(skin.joints.len());
+                    for &index in &skin.joints {
+                        mapped.push(*joint_indices.entry(index).or_insert_with(|| {
+                            joints.push(pose(&layout.nodes[index]));
+                            joints.len() - 1
+                        }));
+                    }
+                    Some(Skin {
+                        inverse_bindposes: skin.inverse_bindposes.clone(),
+                        joints: mapped,
                     })
-                    .transpose()?;
+                } else {
+                    None
+                };
                 draws.push(DrawRecipe {
                     mesh: draw.mesh.clone(),
                     pose: draw_pose,
@@ -473,10 +411,6 @@ impl Template {
                     order: source.spec.scene.materials[index].draw_order,
                 });
             }
-            ensure!(
-                layout.nodes.iter().any(|node| node.draw.is_some()) || gltf.meshes.is_empty(),
-                "particle scene has no declared mesh draws"
-            );
         }
         // A model may contain only attachment transforms, or have every draw
         // deliberately suppressed. Its sampled pose can still drive children.
@@ -502,20 +436,12 @@ fn appearance(
     );
     let uv = model_uv(particle.state.uv, particle.uv_offset);
     let uv_offsets = base.uv_offsets + Vec4::new(uv[0], uv[1], uv[0], uv[1]);
-    let surface = surfaces
-        .get(handle)
+    let mut surface = surfaces
+        .get_mut(handle)
         .context("missing model particle material")?;
-    if surface.ambient_scale != ambient
-        || surface.tint != tint
-        || surface.field_light != field_light
-        || surface.uv_offsets != uv_offsets
-    {
-        let mut surface = surfaces.get_mut(handle).unwrap();
-        surface.ambient_scale = ambient;
-        surface.tint = tint;
-        surface.field_light = field_light;
-        surface.uv_offsets = uv_offsets;
-    }
+    crate::materials::update_surface!(
+        surface, ambient_scale:ambient, tint:tint, field_light:field_light, uv_offsets:uv_offsets,
+    );
     Ok(())
 }
 
@@ -525,7 +451,7 @@ mod tests {
 
     use super::super::fixtures::{particle_model, particles};
     fn template(style: ModelStyle, skinned: bool) -> Template {
-        let pose = Pose {
+        let pose = Joint {
             bone: skinned.then_some(0),
             suffix: Mat4::IDENTITY,
         };

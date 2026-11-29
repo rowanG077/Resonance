@@ -46,7 +46,6 @@ pub(super) struct Trails {
     ribbons: BTreeMap<ResourceId, Ribbon>,
     history: BTreeMap<(ActorId, WeaponSlot), Trail>,
     ropes: Vec<StreamDraw>,
-    ready: bool,
 }
 impl Trails {
     pub fn load(
@@ -59,54 +58,43 @@ impl Trails {
         let mut ribbons = BTreeMap::new();
         for asset in assets {
             let resource = asset.resource;
-            let result = (|| -> Result<()> {
+            let load = || -> Result<Ribbon> {
                 ensure!(
                     (2..=3).contains(&asset.bones.len()),
                     "invalid weapon trail endpoints"
                 );
+                let textured = asset.material.texture.is_some();
                 ensure!(
                     !asset.textures.is_empty()
-                        && asset
-                            .textures
-                            .iter()
-                            .all(|texture| asset.material.texture.is_some() == texture.is_some()),
+                        && asset.textures.iter().all(|page| page.is_some() == textured),
                     "battle ribbon texture is missing"
                 );
-                let textures = asset
-                    .textures
-                    .into_iter()
-                    .map(|texture| {
-                        texture
-                            .map(|(mut image, sampler)| -> Result<_> {
-                                image.validate()?;
-                                sampler.validate()?;
-                                let handle = match wrapped_page(files, &mut image, &sampler)? {
-                                    Some(page) => server.add(page),
-                                    None => effects::load_sprite(server, common, &image, None),
-                                };
-                                Ok((handle, image, sampler))
-                            })
-                            .transpose()
-                    })
-                    .collect::<Result<Vec<_>>>()?;
-                ensure!(
-                    ribbons
-                        .insert(
-                            asset.resource,
-                            Ribbon {
-                                bones: asset.bones,
-                                material: asset.material,
-                                textures,
-                                draws: Vec::new(),
-                            }
-                        )
-                        .is_none(),
-                    "duplicate battle ribbon resource"
-                );
-                Ok(())
-            })();
-            if let Err(error) = result {
-                diagnostics.report(&format!("battle ribbon {resource}"), error)?;
+                let mut textures = Vec::with_capacity(asset.textures.len());
+                for page in asset.textures {
+                    let Some((mut image, sampler)) = page else {
+                        textures.push(None);
+                        continue;
+                    };
+                    image.validate()?;
+                    sampler.validate()?;
+                    let handle = match wrapped_page(files, &mut image, &sampler)? {
+                        Some(page) => server.add(page),
+                        None => effects::load_sprite(server, common, &image, None),
+                    };
+                    textures.push(Some((handle, image, sampler)));
+                }
+                Ok(Ribbon {
+                    bones: asset.bones,
+                    material: asset.material,
+                    textures,
+                    draws: Vec::new(),
+                })
+            };
+            let scope = format!("battle ribbon {resource}");
+            if let Some(ribbon) = diagnostics.attempt(&scope, load())?
+                && ribbons.insert(resource, ribbon).is_some()
+            {
+                diagnostics.report(&scope, anyhow::anyhow!("duplicate battle ribbon resource"))?;
             }
         }
         Ok(Self {
@@ -114,14 +102,7 @@ impl Trails {
             ribbons,
             history: BTreeMap::new(),
             ropes: Vec::new(),
-            ready: false,
         })
-    }
-    pub fn images(&self) -> impl Iterator<Item = &Handle<Image>> {
-        self.ribbons
-            .values()
-            .flat_map(|r| &r.textures)
-            .filter_map(|texture| texture.as_ref().map(|(h, _, _)| h))
     }
     pub fn images_mut(&mut self) -> impl Iterator<Item = &mut Handle<Image>> {
         self.ribbons
@@ -143,9 +124,18 @@ impl Trails {
         sampled: &mut crate::scene::SampledImages,
         report: &mut gpu::Report,
     ) -> Result<()> {
-        if self.ready {
+        if !self.ropes.is_empty() {
             return Ok(());
         }
+        let mesh = &assets.geometry_mesh.0;
+        let mut prepare = |surface: TitleSurface, draws: &mut Vec<StreamDraw>, count| {
+            report.prepare(gpu::View::Battle, mesh.id(), &surface, true, None);
+            let material = assets.surfaces.add(surface);
+            draws.extend(
+                (0..count)
+                    .map(|_| StreamDraw::spawn(commands, mesh.clone(), material.clone(), LAYER)),
+            );
+        };
         for ribbon in self.ribbons.values_mut() {
             for texture in &ribbon.textures {
                 let color = texture.as_ref().map(|(image, _, sampler)| {
@@ -170,46 +160,14 @@ impl Trails {
                     )
                     .unwrap()
                 });
-                let surface = assets.surfaces.add(TitleSurface {
-                    uv_regions: [texture.as_ref().and_then(|(_, page, _)| page.region), None],
-                    blend: Some(if ribbon.material.additive {
-                        Blend::Additive
-                    } else {
-                        Blend::Alpha
-                    }),
-                    depth_write: false,
-                    depth_equal: true,
-                    cull: resonance_content::CullFace::None,
-                    ..TitleSurface::textured(color)
-                });
-                ribbon.draws.push(StreamDraw::prepare(
-                    commands,
-                    &assets.geometry_mesh.0,
-                    surface,
-                    &assets.surfaces,
-                    report,
-                ));
+                let mut surface = trail_surface(ribbon.material.additive, false, color);
+                surface.uv_regions[0] = texture.as_ref().and_then(|(_, page, _)| page.region);
+                prepare(surface, &mut ribbon.draws, 1);
             }
         }
-        let surface = assets.surfaces.add(TitleSurface {
-            blend: Some(Blend::Alpha),
-            // Enable ordinary weapon depth writes before drawing the ribbon.
-            depth_write: true,
-            depth_equal: true,
-            cull: resonance_content::CullFace::None,
-            ..default()
-        });
         // Eight native actors, each with at most two ordinary weapon slots.
-        for _ in 0..16 {
-            self.ropes.push(StreamDraw::prepare(
-                commands,
-                &assets.geometry_mesh.0,
-                surface.clone(),
-                &assets.surfaces,
-                report,
-            ));
-        }
-        self.ready = true;
+        // Enable ordinary weapon depth writes before drawing the ribbon.
+        prepare(trail_surface(false, true, None), &mut self.ropes, 16);
         Ok(())
     }
 
@@ -224,116 +182,99 @@ impl Trails {
         for entity in self.entities() {
             commands.entity(entity).insert(Visibility::Hidden);
         }
+        let mut submit = |draw: &StreamDraw, data: Vertices, actor, slot, style| -> Result<()> {
+            let layer = weapon_layer(order.get(actor)?, slot, style, true);
+            draw.data.replace(data.packed());
+            commands
+                .entity(draw.entity)
+                .insert((Visibility::Inherited, DrawOrder(layer, 0, 0)));
+            Ok(())
+        };
         for (&(actor, slot), trail) in &self.history {
-            if trail.samples.is_empty() || !super::actor_visible(frame, actor) {
+            if trail.samples.is_empty() || !actor_visible(frame, actor) {
                 continue;
             }
-            let result = (|| -> Result<()> {
+            let mut draw = || {
                 let ribbon = &self.ribbons[&trail.resource];
                 let variant = if ribbon.material.texture.is_some() {
                     trail.variant
                 } else {
                     0
                 };
-                let size = ribbon
+                let texture = ribbon
                     .textures
                     .get(variant)
-                    .context("weapon trail material was not prepared")?
-                    .as_ref()
-                    .map_or([1, 1], |(_, image, _)| image.size);
-                let style = models
+                    .context("weapon trail material was not prepared")?;
+                let size = texture.as_ref().map_or([1; 2], |(_, page, _)| page.size);
+                let model = models
                     .get(&trail.resource)
-                    .context("missing trail weapon model")?
-                    .weapon_style;
+                    .context("missing trail weapon model")?;
                 let weapon = frame
                     .weapons
                     .iter()
-                    .find(|weapon| weapon.owner == actor && weapon.slot == Some(slot));
+                    .find(|w| w.owner == actor && w.slot == Some(slot));
                 let step = weapon.and_then(|w| trail.predicted_step(ribbon, sample, w));
-                let vertices = trail.vertices(ribbon, size, step.as_ref(), sample.alpha, weapon)?;
-                if vertices.is_empty() {
+                let data = trail.vertices(ribbon, size, step.as_ref(), sample.alpha, weapon)?;
+                if data.is_empty() {
                     return Ok(());
                 }
-                ribbon
+                let draw = ribbon
                     .draws
                     .get(variant)
-                    .context("weapon trail was not prepared")?
-                    .apply(
-                        vertices,
-                        DrawOrder(
-                            weapon_layer(order.get(actor)?, Some(slot), style, true),
-                            0,
-                            0,
-                        ),
-                        commands,
-                    );
-                Ok(())
-            })();
-            if let Err(error) = result {
-                self.diagnostics
-                    .report("battle weapon trail drawing", error)?;
-            }
+                    .context("weapon trail was not prepared")?;
+                submit(draw, data, actor, Some(slot), model.weapon_style)
+            };
+            self.diagnostics
+                .attempt("battle weapon trail drawing", draw())?;
         }
         let camera = frame.camera.context("battle rope has no camera")?;
         let fov = frame.vertical_fov_degrees().to_radians();
         let transform = crate::battle::camera_transform(camera);
         let eye = transform.translation;
-        let rotation = transform.rotation;
-        let mut rope_slot = 0;
+        let mut ropes = self.ropes.iter();
         for weapon in &frame.weapons {
-            if !weapon.visible
-                || !super::actor_visible(frame, weapon.owner)
-                || weapon.links.is_empty()
-            {
+            let owner = weapon.owner;
+            if !weapon.visible || !actor_visible(frame, owner) || weapon.links.is_empty() {
                 continue;
             }
-            let result = (|| -> Result<()> {
-                let draw = self
-                    .ropes
-                    .get(rope_slot)
+            let mut draw = || {
+                let draw = ropes
+                    .next()
                     .context("battle rope exceeds prepared weapon slots")?;
-                rope_slot += 1;
                 let actor = frame
                     .actors
-                    .get(weapon.owner.index())
+                    .get(owner.index())
                     .context("invalid battle rope owner")?;
-                let distance = eye.distance(Vec3::from_array(actor.position));
-                let width = crate::weapon_geometry::string_width(distance);
+                let width =
+                    crate::weapon_geometry::string_width(eye.distance(actor.position.into()));
                 let world = Mat4::from_cols_array_2d(&weapon.world);
+                let endpoint = |bone| -> Result<Vec3> {
+                    let matrix = weapon
+                        .bones
+                        .get(usize::from(bone))
+                        .context("invalid battle rope bone")?;
+                    Ok((world * Mat4::from_cols_array_2d(matrix)).transform_point3(Vec3::ZERO))
+                };
                 let mut data = Vertices::default();
                 for &[a, b] in &weapon.links {
-                    let endpoint = |bone| -> Result<Vec3> {
-                        let bone = weapon
-                            .bones
-                            .get(usize::from(bone))
-                            .context("invalid battle rope bone")?;
-                        Ok((world * Mat4::from_cols_array_2d(bone)).transform_point3(Vec3::ZERO))
-                    };
-                    data.line(endpoint(a)?, endpoint(b)?, eye, rotation, width, fov);
+                    data.line(
+                        endpoint(a)?,
+                        endpoint(b)?,
+                        eye,
+                        transform.rotation,
+                        width,
+                        fov,
+                    );
                 }
                 if data.is_empty() {
                     return Ok(());
                 }
-                draw.apply(
-                    data,
-                    DrawOrder(
-                        weapon_layer(
-                            order.get(weapon.owner)?,
-                            weapon.slot,
-                            models
-                                .get(&weapon.resource)
-                                .context("missing battle rope model")?
-                                .weapon_style,
-                            true,
-                        ),
-                        0,
-                        0,
-                    ),
-                    commands,
-                );
-                Ok(())
-            })();
-            if let Err(error) = result {
+                let model = models
+                    .get(&weapon.resource)
+                    .context("missing battle rope model")?;
+                submit(draw, data, owner, weapon.slot, model.weapon_style)
+            };
+            if let Err(error) = draw() {
                 self.diagnostics
                     .report(&format!("battle rope draw {}", weapon.resource), error)?;
             }
@@ -346,30 +287,24 @@ impl Trails {
         }
     }
 }
-impl StreamDraw {
-    fn prepare(
-        commands: &mut Commands,
-        mesh: &Handle<Mesh>,
-        material: Handle<TitleSurface>,
-        surfaces: &Assets<TitleSurface>,
-        report: &mut gpu::Report,
-    ) -> Self {
-        report.prepare(
-            gpu::View::Battle,
-            mesh.id(),
-            surfaces.get(&material).expect("prepared trail material"),
-            true,
-            None,
-        );
-        Self::spawn(commands, mesh.clone(), material, LAYER)
-    }
-    fn apply(&self, vertices: Vertices, order: DrawOrder, commands: &mut Commands) {
-        self.data.replace(vertices.packed());
-        commands
-            .entity(self.entity)
-            .insert((Visibility::Inherited, order));
+pub(super) fn trail_surface(
+    additive: bool,
+    depth_write: bool,
+    color: Option<Handle<Image>>,
+) -> TitleSurface {
+    TitleSurface {
+        blend: Some(if additive {
+            Blend::Additive
+        } else {
+            Blend::Alpha
+        }),
+        depth_write,
+        depth_equal: true,
+        cull: resonance_content::CullFace::None,
+        ..TitleSurface::textured(color)
     }
 }
+
 const HISTORY_SAMPLES: usize = 8;
 // Sub-tenth-unit endpoint drift is a held pose, not a new motion sample.
 const STILL_DISTANCE: f32 = 0.1;
@@ -401,16 +336,39 @@ fn samples_weapon(frame: &BattleFrame, actor: ActorId) -> bool {
         || frame.hourglass_actors.contains(actor) && frame.actors[actor.index()].hit_stop == 0
 }
 
-fn apply_duration(
-    duration: resonance_battle::WeaponTrailDuration,
-    remaining: u16,
-    counts_down: bool,
-) -> u16 {
-    if counts_down {
-        duration.after_countdown().apply(remaining)
-    } else {
-        duration.apply(remaining)
+/// A live hand and a predicted hand count down and replay the same ordered
+/// commands. A clear cuts the old path even if a later command restarts it.
+fn lifetime(
+    frame: &BattleFrame,
+    key: (ActorId, WeaponSlot),
+    paused: bool,
+    remaining: Option<u16>,
+) -> (bool, Option<u16>) {
+    let count = !paused && !frame.paused_actors.contains(&key.0);
+    let mut left = remaining.map(|ticks| ticks.saturating_sub(u16::from(count)));
+    let mut cleared = false;
+    for cue in &frame.cues {
+        match *cue {
+            Cue::ClearWeaponTrails { actor } if actor == key.0 => {
+                left = None;
+                cleared = true;
+            }
+            Cue::WeaponTrail {
+                actor,
+                slot,
+                duration,
+            } if (actor, slot) == key => {
+                let duration = if count {
+                    duration.after_countdown()
+                } else {
+                    duration
+                };
+                left = Some(duration.apply(left.unwrap_or_default()));
+            }
+            _ => {}
+        }
     }
+    (cleared, left)
 }
 
 impl Trail {
@@ -458,12 +416,12 @@ impl Trail {
             || !samples_weapon(next, actor)
             || next.recognized_result.is_some()
             || next.outcome.is_some()
-            || next.cues.iter().any(|cue| match cue {
-                Cue::ClearEffects => true,
-                Cue::ClearWeaponTrails { actor: owner } => *owner == actor,
-                _ => false,
-            })
+            || next.cues.iter().any(|cue| matches!(cue, Cue::ClearEffects))
         {
+            return None;
+        }
+        let (cleared, left) = lifetime(next, (actor, slot), false, Some(self.remaining));
+        if cleared {
             return None;
         }
         let owner_continues = || {
@@ -479,22 +437,7 @@ impl Trail {
                 && w.resource == self.resource
                 && super::interpolation::continuous_weapon(current, w, owner_continues)
         })?;
-        let counts_down = !next.paused_actors.contains(&actor);
-        let mut remaining = self.remaining.saturating_sub(u16::from(counts_down));
-        for cue in &next.cues {
-            if let Cue::WeaponTrail {
-                actor: owner,
-                slot: hand,
-                duration,
-                ..
-            } = *cue
-                && owner == actor
-                && hand == slot
-            {
-                remaining = apply_duration(duration, remaining, counts_down);
-            }
-        }
-        self.step(ribbon, weapon, remaining > 0).ok()
+        self.step(ribbon, weapon, left? > 0).ok()
     }
 
     fn vertices(
@@ -587,107 +530,75 @@ impl Trails {
             self.history.clear();
             return Ok(());
         }
-        let weapon = |actor, slot| {
-            frame.weapons.iter().find(|weapon| {
-                weapon.owner == actor
-                    && weapon.slot == Some(slot)
-                    && self.ribbons.contains_key(&weapon.resource)
-            })
-        };
-        let in_flight = |owner, slot| {
-            frame
+        let mut hands = BTreeMap::new();
+        for w in &frame.weapons {
+            if let Some(slot) = w.slot
+                && self.ribbons.contains_key(&w.resource)
+            {
+                hands.entry((w.owner, slot)).or_insert(w);
+            }
+        }
+        hands.retain(|_, w| w.visible);
+        self.history.retain(|key, _| hands.contains_key(key));
+        for (key @ (actor, slot), weapon) in hands {
+            let ribbon = &self.ribbons[&weapon.resource];
+            let old = self.history.get(&key).map(|trail| trail.remaining);
+            let (cleared, left) = lifetime(frame, key, paused, old);
+            if cleared {
+                self.history.remove(&key);
+            }
+            // Visible flights can outlive a hit clearing the ribbon. Their
+            // displayed pose is the baseline when the timer next restarts.
+            let flying = frame
                 .weapon_flights
                 .iter()
-                .any(|flight| flight.owner == owner && flight.slot == slot)
-        };
-        let counts_down = |actor| !paused && !frame.paused_actors.contains(&actor);
-        for (&(actor, _), trail) in &mut self.history {
-            if counts_down(actor) {
-                trail.remaining = trail.remaining.saturating_sub(1);
+                .any(|f| f.owner == actor && f.slot == slot);
+            if left.is_none() && !flying {
+                continue;
             }
-        }
-        for cue in &frame.cues {
-            if let Cue::ClearWeaponTrails { actor } = *cue {
-                self.history.retain(|(owner, _), _| *owner != actor);
-            } else if let Cue::WeaponTrail {
-                actor,
-                slot,
-                duration,
-            } = *cue
-                && let Some(weapon) = weapon(actor, slot)
-            {
-                let trail = self.history.entry((actor, slot)).or_insert_with(|| Trail {
+            let trail = self.history.entry(key).or_default();
+            if cleared || old.is_none() || weapon.resource != trail.resource {
+                *trail = Trail {
                     resource: weapon.resource,
-                    ..Default::default()
-                });
-                trail.remaining = apply_duration(duration, trail.remaining, counts_down(actor));
-            }
-        }
-        // A visible flight can outlive a hit that cleared its ribbon, including on launch.
-        // Its displayed pose is the baseline when the timer next restarts.
-        for flight in &frame.weapon_flights {
-            if let std::collections::btree_map::Entry::Vacant(entry) =
-                self.history.entry((flight.owner, flight.slot))
-                && let Some(weapon) =
-                    weapon(flight.owner, flight.slot).filter(|weapon| weapon.visible)
-            {
-                match self.ribbons[&weapon.resource].sample(weapon) {
-                    Ok(head) => {
-                        entry.insert(Trail {
-                            resource: weapon.resource,
-                            drained_head: Some(head),
-                            ..Default::default()
-                        });
+                    ..default()
+                };
+                if left.is_none() {
+                    trail.drained_head = self
+                        .diagnostics
+                        .attempt("battle weapon trail pose", ribbon.sample(weapon))?;
+                    if trail.drained_head.is_none() {
+                        self.history.remove(&key);
+                        continue;
                     }
-                    Err(error) => self.diagnostics.report("battle weapon trail pose", error)?,
                 }
             }
-        }
-        for (&(actor, slot), trail) in &mut self.history {
-            let Some(weapon) = weapon(actor, slot).filter(|weapon| weapon.visible) else {
-                trail.remaining = 0;
-                trail.drained_head = None;
-                trail.samples.clear();
-                continue;
-            };
-            if trail.resource != weapon.resource {
-                trail.resource = weapon.resource;
-                trail.drained_head = None;
-                trail.samples.clear();
-                trail.fade = 0;
-            }
-            trail.variant = self.ribbons[&trail.resource].variant(frame, actor);
-            if paused || !samples_weapon(frame, actor) {
-                continue;
-            }
-            let step = trail.step(&self.ribbons[&trail.resource], weapon, trail.remaining > 0);
-            match step {
-                Ok(step) => {
-                    trail.fade = step.fade;
-                    if let Some(head) = step.head {
-                        trail.drained_head = None;
-                        trail.samples.push_front(head);
-                    }
-                    if step.count == 0
-                        && let Some(head) = trail.samples.pop_front()
-                    {
-                        trail.drained_head = Some(head);
-                    }
-                    trail.samples.truncate(step.count);
-                }
-                Err(error) => {
-                    trail.remaining = 0;
+            trail.remaining = left.unwrap_or_default();
+            trail.variant = ribbon.variant(frame, actor);
+            if !paused && samples_weapon(frame, actor) {
+                let step = trail.step(ribbon, weapon, trail.remaining > 0);
+                let Some(step) = self.diagnostics.attempt("battle weapon trail pose", step)? else {
+                    self.history.remove(&key);
+                    continue;
+                };
+                trail.fade = step.fade;
+                if let Some(head) = step.head {
                     trail.drained_head = None;
-                    trail.samples.clear();
-                    self.diagnostics.report("battle weapon trail pose", error)?;
+                    trail.samples.push_front(head);
                 }
+                if step.count == 0
+                    && let Some(head) = trail.samples.pop_front()
+                {
+                    trail.drained_head = Some(head);
+                }
+                trail.samples.truncate(step.count);
+            }
+            if trail.remaining == 0
+                && trail.samples.is_empty()
+                && !(trail.drained_head.is_some() && flying)
+            {
+                self.history.remove(&key);
             }
         }
-        self.history.retain(|&(owner, slot), trail| {
-            trail.remaining > 0
-                || !trail.samples.is_empty()
-                || trail.drained_head.is_some() && in_flight(owner, slot)
-        });
         Ok(())
     }
 }
@@ -1017,7 +928,6 @@ mod tests {
                 .collect(),
             history: BTreeMap::new(),
             ropes: Vec::new(),
-            ready: false,
         };
         frame.weapons.push(WeaponFrame {
             tint: [255; 4],

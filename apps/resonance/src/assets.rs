@@ -58,8 +58,31 @@ pub(super) enum Operation {
     },
 }
 
+impl Args {
+    /// Select layers once for games and asset tools. Setup and GLB indexing
+    /// operate directly on the working directory without opening any mods.
+    pub(super) fn run_asset_command(&mut self) -> Result<bool> {
+        use Command::*;
+        if !self.no_default_mods
+            && !matches!(
+                self.command,
+                Some(Mod(_) | Assets(Operation::IndexGlb { .. }))
+            )
+        {
+            self.mods = library::select_mods(&self.mods_directory, &self.mods)?;
+        }
+        match (&self.command, &self.check_mods) {
+            (Some(_), Some(_)) => anyhow::bail!("choose either assets or --check-mods"),
+            (Some(command), None) => command.run(self)?,
+            (None, Some(path)) => check_mods(self, path.as_deref())?,
+            (None, None) => return Ok(false),
+        }
+        Ok(true)
+    }
+}
+
 impl Command {
-    pub(super) fn run(&self, args: &Args) -> Result<()> {
+    fn run(&self, args: &Args) -> Result<()> {
         match self {
             Self::Mod(ModCommand::Init { directory }) => {
                 library::check_mod_root(&args.mods_directory, directory)?;
@@ -126,7 +149,7 @@ fn save(path: &Path, base: &Path, asset: &Asset) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn check_mods(args: &Args, requested: Option<&str>) -> Result<()> {
+fn check_mods(args: &Args, requested: Option<&str>) -> Result<()> {
     let mut reported = false;
     let mut report = |library: &Library| -> Result<()> {
         resonance_game::menu::script::check(library)?;

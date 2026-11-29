@@ -1,9 +1,13 @@
 //! Finite, muted window-loop diagnostics using ordinary keyboard input systems.
+use crate::{Resolution, saves::CheckpointReplay};
+use anyhow::{Result, ensure};
 use bevy::{
     prelude::*,
     render::view::screenshot::{Screenshot, ScreenshotCaptured},
     window::PrimaryWindow,
 };
+use resonance_content::menu_data::AntiAliasing;
+use resonance_events::battle::Setup;
 use std::{
     path::{Path, PathBuf},
     sync::{
@@ -13,11 +17,7 @@ use std::{
     time::Instant,
 };
 
-pub fn run_window_probe(
-    root: &Path,
-    output: &Path,
-    resolution: crate::Resolution,
-) -> anyhow::Result<()> {
+pub fn run_window_probe(root: &Path, output: &Path, resolution: Resolution) -> Result<()> {
     run(root, output, resolution, Options::default())
 }
 
@@ -25,9 +25,9 @@ pub fn run_window_probe(
 pub fn run_offscreen_title(
     root: &Path,
     output: &Path,
-    resolution: crate::Resolution,
-    anti_aliasing: resonance_content::menu_data::AntiAliasing,
-) -> anyhow::Result<()> {
+    resolution: Resolution,
+    anti_aliasing: AntiAliasing,
+) -> Result<()> {
     run(
         root,
         output,
@@ -43,19 +43,19 @@ pub fn run_offscreen_title(
 /// A saved gameplay workload for a windowless, wall-clock render benchmark.
 pub struct ScenarioBenchmark<'a> {
     pub save: &'a Path,
-    pub encounter: Option<resonance_events::battle::Setup>,
-    pub replay: &'a crate::saves::CheckpointReplay,
+    pub encounter: Option<Setup>,
+    pub replay: &'a CheckpointReplay,
     pub seconds: u64,
     pub profile: bool,
-    pub anti_aliasing: resonance_content::menu_data::AntiAliasing,
+    pub anti_aliasing: AntiAliasing,
 }
 
 pub fn run_offscreen_benchmark(
     root: &Path,
     output: &Path,
-    resolution: crate::Resolution,
+    resolution: Resolution,
     scenario: ScenarioBenchmark<'_>,
-) -> anyhow::Result<()> {
+) -> Result<()> {
     run_scenario(root, output, resolution, scenario, true)
 }
 
@@ -64,20 +64,20 @@ pub fn run_offscreen_benchmark(
 pub fn run_window_benchmark(
     root: &Path,
     output: &Path,
-    resolution: crate::Resolution,
+    resolution: Resolution,
     scenario: ScenarioBenchmark<'_>,
-) -> anyhow::Result<()> {
+) -> Result<()> {
     run_scenario(root, output, resolution, scenario, false)
 }
 
 fn run_scenario(
     root: &Path,
     output: &Path,
-    resolution: crate::Resolution,
+    resolution: Resolution,
     scenario: ScenarioBenchmark<'_>,
     offscreen: bool,
-) -> anyhow::Result<()> {
-    anyhow::ensure!(
+) -> Result<()> {
+    ensure!(
         scenario.seconds >= 30,
         "benchmark requires at least 30 seconds"
     );
@@ -99,11 +99,11 @@ fn run_scenario(
 #[derive(Default)]
 struct Options<'a> {
     benchmark: Option<(u64, bool)>,
-    encounter: Option<(&'a Path, resonance_events::battle::Setup)>,
-    replay: Option<&'a crate::saves::CheckpointReplay>,
+    encounter: Option<(&'a Path, Setup)>,
+    replay: Option<&'a CheckpointReplay>,
     save: Option<&'a Path>,
     offscreen: bool,
-    anti_aliasing: Option<resonance_content::menu_data::AntiAliasing>,
+    anti_aliasing: Option<AntiAliasing>,
 }
 
 /// Measure a fixed render resolution through the live classroom or an encounter.
@@ -111,13 +111,13 @@ struct Options<'a> {
 pub fn run_frame_benchmark(
     root: &Path,
     output: &Path,
-    resolution: crate::Resolution,
+    resolution: Resolution,
     seconds: u64,
     profile: bool,
-    encounter: Option<(&Path, resonance_events::battle::Setup)>,
-    replay: Option<&crate::saves::CheckpointReplay>,
-) -> anyhow::Result<()> {
-    anyhow::ensure!(
+    encounter: Option<(&Path, Setup)>,
+    replay: Option<&CheckpointReplay>,
+) -> Result<()> {
+    ensure!(
         seconds >= 30,
         "benchmark requires at least 30 field seconds"
     );
@@ -134,12 +134,8 @@ pub fn run_frame_benchmark(
     )
 }
 
-fn run(
-    root: &Path,
-    output: &Path,
-    resolution: crate::Resolution,
-    options: Options<'_>,
-) -> anyhow::Result<()> {
+fn run(root: &Path, output: &Path, resolution: Resolution, options: Options<'_>) -> Result<()> {
+    let enabled = |name: &str| std::env::var_os(name).is_some();
     let Options {
         benchmark,
         encounter,
@@ -148,11 +144,18 @@ fn run(
         offscreen,
         anti_aliasing,
     } = options;
-    anyhow::ensure!(
-        replay.is_none() || encounter.is_some() || save.is_some(),
+    let save = encounter.as_ref().map(|(save, _)| *save).or(save);
+    let slots = output.join("slots");
+    let config = slots.join("config.toml");
+    let probe_path = output.join("probe.json");
+    let (seconds, profile) = benchmark.unwrap_or((50, false));
+    let diagnostics = !enabled("RESONANCE_PROBE_GPU_ONLY");
+    let republish = enabled("RESONANCE_BENCH_REPUBLISH");
+    ensure!(
+        replay.is_none() || save.is_some(),
         "replay requires a saved scene"
     );
-    anyhow::ensure!(!output.exists(), "window probe output already exists");
+    ensure!(!output.exists(), "window probe output already exists");
     std::fs::create_dir_all(output)?;
     if let Some(anti_aliasing) = anti_aliasing {
         let settings = resonance_content::menu_data::CustomizeSettings {
@@ -165,26 +168,20 @@ fn run(
             skit_notifications: false,
             ..Default::default()
         };
-        std::fs::create_dir_all(output.join("slots"))?;
-        std::fs::write(
-            output.join("slots/config.toml"),
-            toml::to_string_pretty(&settings)?,
-        )?;
+        std::fs::create_dir_all(&slots)?;
+        std::fs::write(&config, toml::to_string_pretty(&settings)?)?;
     }
-    std::fs::write(
-        output.join("probe.json"),
-        serde_json::to_vec_pretty(&serde_json::json!({
-            "resolution":resolution, "field_seconds":benchmark.map_or(50, |(seconds,_)|seconds),
-            "profile":benchmark.is_some_and(|(_,p)|p), "scheduler":"player", "direct_output":true,
-            "pass_diagnostics":benchmark.is_some_and(|(_,p)|p) && std::env::var_os("RESONANCE_PROBE_GPU_ONLY").is_none(),
-            "pid":std::process::id(), "silent":true, "fixed_render_resolution":true,
-            "forced_window_resize":benchmark.is_none(),
-            "offscreen":offscreen, "anti_aliasing":anti_aliasing,
-            "encounter":encounter.as_ref().map(|(save, setup)| serde_json::json!({"save":save,"setup":format!("{setup:?}")})),
-            "republish_each_frame":std::env::var_os("RESONANCE_BENCH_REPUBLISH").is_some(),
-            "replay":replay.is_some(),
-        }))?,
-    )?;
+    let mut metadata = serde_json::json!({
+        "resolution":resolution, "field_seconds":seconds,
+        "profile":profile, "scheduler":"player", "direct_output":true,
+        "pass_diagnostics":profile && diagnostics,
+        "pid":std::process::id(), "silent":true, "fixed_render_resolution":true,
+        "forced_window_resize":benchmark.is_none(),
+        "offscreen":offscreen, "anti_aliasing":anti_aliasing,
+        "encounter":encounter.as_ref().map(|(save, setup)| serde_json::json!({"save":save,"setup":format!("{setup:?}")})),
+        "republish_each_frame":republish, "replay":replay.is_some(),
+    });
+    std::fs::write(&probe_path, serde_json::to_vec_pretty(&metadata)?)?;
     let (mut app, _) = crate::build_app(
         crate::RunOptions {
             // `RESONANCE_BENCH_MODS=DIR[:DIR...]` enables mods, as the game's
@@ -193,26 +190,13 @@ fn run(
                 .map(|mods| std::env::split_paths(&mods).collect())
                 .unwrap_or_default(),
             saves: crate::saves::SaveOptions {
-                load: encounter
-                    .as_ref()
-                    .map(|(save, _)| save.to_path_buf())
-                    .or_else(|| save.map(Path::to_path_buf)),
-                directory: Some(output.join("slots")),
+                load: save.map(Path::to_path_buf),
+                directory: Some(slots),
             },
-            assets: root.into(),
-            capture_at: None,
-            paranoid: true,
-            presentation_start: None,
-            capture: None,
             reveal: true,
-            silent: true,
-            replay: None,
             skip_intro: true,
-            skip_battles: false,
-            allow_incomplete_scripts: false,
-            record_playthrough: None,
-            record_title_ticks: 1000,
-            speculative: std::env::var_os("RESONANCE_PROBE_SMOOTHING").is_some(),
+            speculative: enabled("RESONANCE_PROBE_SMOOTHING"),
+            ..crate::RunOptions::probe(root)
         },
         if offscreen {
             crate::DisplaySource::Offscreen(resolution)
@@ -221,129 +205,69 @@ fn run(
         },
     )?;
     if anti_aliasing.is_some() {
-        let preferences = crate::config::Preferences::load(output.join("slots/config.toml"))?;
+        let preferences = crate::config::Preferences::load(config)?;
         app.insert_resource(crate::anti_aliasing::AntiAliasingSettings(
             preferences.settings.anti_aliasing,
         ));
         app.insert_resource(preferences);
     }
-    let probe_path = output.join("probe.json");
-    app.add_systems(
-        Startup,
-        move |device: Res<bevy::render::renderer::RenderDevice>| {
-            let mut probe: serde_json::Value =
-                serde_json::from_slice(&std::fs::read(&probe_path).expect("probe metadata"))
-                    .expect("probe metadata JSON");
-            let limits = device.limits();
-            probe["thread_cpu_clock"] = super::thread_cpu::now().is_some().into();
-            probe["gpu_timestamp_slots"] = super::gpu_profile::SLOTS.into();
-            probe["compute_threads"] = bevy::tasks::ComputeTaskPool::get().thread_num().into();
-            probe["binding_limits"] = serde_json::json!({
-                "texture_arrays": device.features().contains(wgpu::Features::TEXTURE_BINDING_ARRAY),
-                "array_samplers_per_stage": limits.max_binding_array_sampler_elements_per_shader_stage,
-                "array_elements_per_stage": limits.max_binding_array_elements_per_shader_stage,
-                "storage_buffers_per_stage": limits.max_storage_buffers_per_shader_stage,
-            });
-            std::fs::write(&probe_path, serde_json::to_vec_pretty(&probe).unwrap())
-                .expect("record material binding mode");
-        },
-    );
-    app.add_systems(
-        Startup,
-        |options: Res<crate::RunOptions>,
-         window: Option<Single<&mut Window, With<PrimaryWindow>>>| {
-            if let Some(mut window) = window {
-                window.title = format!(
-                    "Resonance probe — smoothing {}",
-                    if options.speculative { "ON" } else { "OFF" }
-                );
-            }
-        },
-    );
-    let title_capture = std::env::var_os("RESONANCE_PROBE_TITLE_CAPTURE").is_some();
-    let speed_probe = std::env::var_os("RESONANCE_PROBE_SPEEDS").is_some();
+    let setup = move |device: Res<bevy::render::renderer::RenderDevice>,
+                      options: Res<crate::RunOptions>,
+                      window: Option<Single<&mut Window, With<PrimaryWindow>>>| {
+        let limits = device.limits();
+        metadata["thread_cpu_clock"] = super::thread_cpu::now().is_some().into();
+        metadata["gpu_timestamp_slots"] = super::gpu_profile::SLOTS.into();
+        metadata["compute_threads"] = bevy::tasks::ComputeTaskPool::get().thread_num().into();
+        metadata["binding_limits"] = serde_json::json!({
+            "texture_arrays": device.features().contains(wgpu::Features::TEXTURE_BINDING_ARRAY),
+            "array_samplers_per_stage": limits.max_binding_array_sampler_elements_per_shader_stage,
+            "array_elements_per_stage": limits.max_binding_array_elements_per_shader_stage,
+            "storage_buffers_per_stage": limits.max_storage_buffers_per_shader_stage,
+        });
+        std::fs::write(&probe_path, serde_json::to_vec_pretty(&metadata).unwrap())
+            .expect("record material binding mode");
+        if let Some(mut window) = window {
+            let smoothing = if options.speculative { "ON" } else { "OFF" };
+            window.title = if benchmark.is_some() {
+                "Resonance performance probe".into()
+            } else {
+                format!("Resonance probe — smoothing {smoothing}")
+            };
+        }
+    };
+    app.add_systems(Startup, setup);
+    let title_capture = enabled("RESONANCE_PROBE_TITLE_CAPTURE");
+    let speed_probe = enabled("RESONANCE_PROBE_SPEEDS");
     if title_capture {
         app.insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(
             std::time::Duration::from_nanos(4_170_833),
         ));
-        app.add_systems(Update, capture_title.after(crate::layout));
     }
     // `RESONANCE_PROBE_TITLE_SHOTS` saves the offscreen title every 60 ticks.
-    let title_shots = std::env::var_os("RESONANCE_PROBE_TITLE_SHOTS").is_some();
-    if title_shots {
-        app.add_systems(Update, capture_title_shots.after(crate::layout));
+    let title_shots = enabled("RESONANCE_PROBE_TITLE_SHOTS");
+    if title_capture || title_shots {
+        app.add_systems(Update, capture_title.after(crate::layout));
     }
-    let smoothing_profile = std::env::var_os("RESONANCE_PROBE_PROFILE").is_some();
-    if smoothing_profile || benchmark.is_some_and(|(_, profile)| profile) {
+    if profile || enabled("RESONANCE_PROBE_PROFILE") {
         super::smoothing_profile::enable();
+        super::render_profile::install(&mut app, diagnostics);
     }
-    if smoothing_profile || benchmark.is_some_and(|(_, profile)| profile) {
-        super::render_profile::install(
-            &mut app,
-            std::env::var_os("RESONANCE_PROBE_GPU_ONLY").is_none(),
-        );
+    if benchmark.is_some() && republish {
+        app.add_systems(Update, |battle: Option<ResMut<crate::battle::Owner>>| {
+            if let Some(mut battle) = battle {
+                battle.republish();
+            }
+        });
     }
-    if benchmark.is_some() {
-        app.add_systems(
-            Startup,
-            |window: Option<Single<&mut Window, With<PrimaryWindow>>>| {
-                if let Some(mut window) = window {
-                    window.title = "Resonance performance probe".into();
-                }
-            },
-        );
-        if std::env::var_os("RESONANCE_BENCH_REPUBLISH").is_some() {
-            app.add_systems(Update, |battle: Option<ResMut<crate::battle::Owner>>| {
-                if let Some(mut battle) = battle {
-                    battle.republish();
-                }
-            });
-        }
-    }
-    super::install(
-        &mut app,
-        super::PerformanceOptions {
-            overlay: false,
-            dump: Some(output.join("frames.jsonl")),
-        },
-        offscreen,
-    )?;
+    super::install_probe(&mut app, output, offscreen)?;
     let completed = Arc::new(AtomicBool::new(false));
     if let Some(replay) = replay {
         crate::saves::install_benchmark_replay(&mut app, replay, output, completed.clone())?;
     }
-    if let Some((_, setup)) = &encounter {
-        let setup = setup.clone();
-        let mut ready_since = None;
-        let mut requested = false;
+    if let Some((_, setup)) = encounter {
         // Effect replays begin at the saved scene, before its field script advances.
         // The ordinary entry benchmark retains its ten-second field baseline.
-        let field_seconds = if replay.is_some() { 0 } else { 10 };
-        app.add_systems(Update, move |world: &mut World| {
-            if requested
-                || !crate::new_game::scene_ready(world)
-                || !world.contains_resource::<crate::field_audio::Control>()
-            {
-                return;
-            }
-            let mut session = world.resource_mut::<crate::new_game::Session>();
-            if !session.is_field() || !session.field().player_has_control() {
-                return;
-            }
-            if ready_since
-                .get_or_insert_with(Instant::now)
-                .elapsed()
-                .as_secs()
-                >= field_seconds
-            {
-                session
-                    .events_mut()
-                    .world
-                    .request_battle(setup.clone())
-                    .expect("benchmark encounter");
-                requested = true;
-            }
-        });
+        crate::saves::encounter(&mut app, setup, Some(if replay.is_some() { 0 } else { 10 }));
     }
     let library = resonance_content::library::Library::open(root, &[])?;
     let entry_field = library.native_key::<resonance_content::field::document::Definition>(
@@ -358,18 +282,17 @@ fn run(
         source: None,
         output: output.into(),
         screenshots: 0,
-        benchmark,
-        checkpoint: encounter.is_some() || save.is_some(),
+        seconds: benchmark.map(|b| b.0),
+        checkpoint: save.is_some(),
         offscreen,
         replay: replay.is_some(),
         battle: None,
         measured_window: None,
         completed: completed.clone(),
-        title_only: speed_probe
-            || title_capture
-            || title_shots
-            || std::env::var_os("RESONANCE_PROBE_TITLE").is_some(),
+        title_only: speed_probe || title_capture || title_shots || enabled("RESONANCE_PROBE_TITLE"),
         speed_step: speed_probe.then_some(0),
+        atlas_sample: title_capture.then_some(0),
+        title_shot: title_shots.then_some(0),
     })
     .add_systems(
         PreUpdate,
@@ -379,69 +302,76 @@ fn run(
             .before(crate::gather_input)
             .before(crate::field_view::gather_controls),
     );
-    anyhow::ensure!(app.run() == AppExit::Success, "window probe failed");
-    anyhow::ensure!(
+    ensure!(app.run() == AppExit::Success, "window probe failed");
+    ensure!(
         completed.load(Ordering::Acquire),
         "window probe exited before completing its workload"
     );
     Ok(())
 }
 
-fn capture_title(
-    mut commands: Commands,
-    probe: Res<Probe>,
-    events: Option<Res<crate::Events>>,
-    fixed: Res<Time<Fixed>>,
-    mut captured: Local<u32>,
+fn screenshot(
+    commands: &mut Commands,
+    target: Screenshot,
+    path: PathBuf,
+    context: Option<&'static str>,
 ) {
-    let Some(events) = events else {
-        return;
-    };
-    let tick = events.0.tick();
-    // Both title lighting atlases change row at tick 617. Capture the interval
-    // around that boundary at four render samples per authoritative update.
-    if !(614..=620).contains(&tick) {
-        return;
-    }
-    let path = probe.output.join(format!(
-        "title-{tick}-{:03}-{:03}.png",
-        (fixed.overstep_fraction() * 1000.) as u32,
-        *captured
-    ));
-    *captured += 1;
-    commands
-        .spawn(Screenshot::primary_window())
-        .observe(move |event: On<ScreenshotCaptured>| {
-            crate::screenshot::write(&event.image, &path, None)
-                .expect("title diagnostic screenshot");
-        });
+    commands.spawn(target).observe(
+        move |event: On<ScreenshotCaptured>, mut exit: MessageWriter<AppExit>| {
+            let written = crate::screenshot::write(&event.image, &path, None);
+            if let Some(message) = context {
+                written.expect(message);
+            } else if let Err(error) = written {
+                error!("Fixed-resolution probe screenshot failed: {error:#}");
+                exit.write(AppExit::error());
+            }
+        },
+    );
 }
 
-fn capture_title_shots(
+fn capture_title(
     mut commands: Commands,
-    probe: Res<Probe>,
+    mut probe: ResMut<Probe>,
     events: Option<Res<crate::Events>>,
+    fixed: Res<Time<Fixed>>,
     framebuffer: Res<crate::Framebuffer>,
-    mut last: Local<Option<u32>>,
 ) {
-    let Some(events) = events else {
-        return;
-    };
+    let Some(events) = events else { return };
     let tick = events.0.tick();
-    if tick == 0 || !tick.is_multiple_of(60) || *last == Some(tick) {
-        return;
+    let probe = &mut *probe;
+    // Both title lighting atlases change row at tick 617. Capture the interval
+    // around that boundary at four render samples per authoritative update.
+    if let Some(sample) = &mut probe.atlas_sample
+        && (614..=620).contains(&tick)
+    {
+        let fraction = (fixed.overstep_fraction() * 1000.) as u32;
+        let path = probe
+            .output
+            .join(format!("title-{tick}-{fraction:03}-{sample:03}.png"));
+        *sample += 1;
+        screenshot(
+            &mut commands,
+            Screenshot::primary_window(),
+            path,
+            Some("title diagnostic screenshot"),
+        );
     }
-    *last = Some(tick);
-    let bevy::camera::RenderTarget::Image(image) = &framebuffer.0 else {
-        return;
-    };
-    let name = format!("shot{:04}", tick);
-    let path = probe.output.join(format!("{name}.png"));
-    commands
-        .spawn(Screenshot::image(image.handle.clone()))
-        .observe(move |event: On<ScreenshotCaptured>| {
-            crate::screenshot::write(&event.image, &path, None).expect("title shot");
-        });
+    if let Some(last) = &mut probe.title_shot
+        && tick != 0
+        && tick.is_multiple_of(60)
+        && *last != tick
+    {
+        *last = tick;
+        if let bevy::camera::RenderTarget::Image(image) = &framebuffer.0 {
+            let path = probe.output.join(format!("shot{tick:04}.png"));
+            screenshot(
+                &mut commands,
+                Screenshot::image(image.handle.clone()),
+                path,
+                Some("title shot"),
+            );
+        }
+    }
 }
 
 #[derive(Resource)]
@@ -449,12 +379,12 @@ struct Probe {
     entry_field: resonance_content::field::document::Key,
     started: Instant,
     field: Option<Instant>,
-    size: crate::Resolution,
+    size: Resolution,
     resize: u8,
     source: Option<AssetId<Image>>,
     output: PathBuf,
     screenshots: u8,
-    benchmark: Option<(u64, bool)>,
+    seconds: Option<u64>,
     checkpoint: bool,
     offscreen: bool,
     replay: bool,
@@ -463,6 +393,8 @@ struct Probe {
     completed: Arc<AtomicBool>,
     title_only: bool,
     speed_step: Option<u8>,
+    atlas_sample: Option<u32>,
+    title_shot: Option<u32>,
 }
 #[allow(clippy::too_many_arguments)] // Diagnostic input, field state, window and finite lifetime.
 fn drive(
@@ -480,6 +412,15 @@ fn drive(
     projections: Query<(&Projection, &bevy::camera::RenderTarget)>,
     battle: Option<Res<crate::battle::Owner>>,
 ) {
+    let probe = &mut *probe;
+    let mut complete = || {
+        probe.completed.store(true, Ordering::Release);
+        exit.write(AppExit::Success);
+    };
+    let elapsed = probe.started.elapsed().as_secs();
+    let measuring = probe.seconds.is_some();
+    let seconds = probe.seconds.unwrap_or(50);
+    let size = UVec2::new(probe.size.width, probe.size.height);
     if !probe.replay {
         input.reset_all();
     }
@@ -492,8 +433,7 @@ fn drive(
         && projections
             .iter()
             .filter(|(_, target)| {
-                matches!(target,
-            bevy::camera::RenderTarget::Image(image) if image.handle == targets.source)
+                matches!(target, bevy::camera::RenderTarget::Image(image) if image.handle == targets.source)
             })
             .all(|(p, _)| match p {
                 Projection::Custom(p) => p
@@ -501,7 +441,7 @@ fn drive(
                     .is_none_or(|p| (p.0.aspect_ratio - probe.size.aspect()).abs() < 0.00001),
                 _ => true,
             });
-    let forced_resize = probe.benchmark.is_none() && (1..=3).contains(&probe.resize);
+    let forced_resize = !measuring && (1..=3).contains(&probe.resize);
     let window_valid = if probe.offscreen {
         window.is_none()
     } else {
@@ -510,44 +450,41 @@ fn drive(
         })
     };
     let offscreen_valid = !probe.offscreen
-        || targets.output.as_ref().is_some_and(|output| {
-            images.get(output).is_some_and(|image| {
-                image.size() == UVec2::new(probe.size.width, probe.size.height)
-            })
-        });
+        || targets
+            .output
+            .as_ref()
+            .is_some_and(|output| images.get(output).is_some_and(|image| image.size() == size));
     if !stable || !window_valid || !offscreen_valid {
         error!("Fixed startup resolution/window policy changed during the probe");
         exit.write(AppExit::error());
         return;
     }
-    if probe.started.elapsed().as_secs() > probe.benchmark.map_or(180, |(s, _)| s + 150) {
+    if elapsed > probe.seconds.map_or(180, |s| s + 150) {
         error!("Window probe timed out");
         exit.write(AppExit::error());
         return;
     }
     if probe.title_only {
         if let Some(step) = probe.speed_step {
-            let seconds = probe.started.elapsed().as_secs();
-            if step < 4 && seconds >= 3 + u64::from(step) * 3 {
+            if step < 4 && elapsed >= 3 + u64::from(step) * 3 {
                 input.press(KeyCode::F10);
                 probe.speed_step = Some(step + 1);
             }
-            if probe.screenshots < 4 && seconds >= 4 + u64::from(probe.screenshots) * 3 {
+            if probe.screenshots < 4 && elapsed >= 4 + u64::from(probe.screenshots) * 3 {
                 let path = probe
                     .output
                     .join(format!("speed-{}.png", probe.screenshots));
-                commands.spawn(Screenshot::primary_window()).observe(
-                    move |event: On<ScreenshotCaptured>| {
-                        crate::screenshot::write(&event.image, &path, None)
-                            .expect("speed diagnostic screenshot");
-                    },
+                screenshot(
+                    &mut commands,
+                    Screenshot::primary_window(),
+                    path,
+                    Some("speed diagnostic screenshot"),
                 );
                 probe.screenshots += 1;
             }
         }
-        if probe.started.elapsed().as_secs() >= 20 {
-            probe.completed.store(true, Ordering::Release);
-            exit.write(AppExit::Success);
+        if elapsed >= 20 {
+            complete();
         }
         return;
     }
@@ -559,9 +496,7 @@ fn drive(
     }
     let window_size = window
         .as_ref()
-        .map_or(UVec2::new(probe.size.width, probe.size.height), |window| {
-            UVec2::new(window.physical_width(), window.physical_height())
-        });
+        .map_or(size, |w| w.resolution.physical_size());
     if probe
         .measured_window
         .is_some_and(|size| size != window_size)
@@ -583,21 +518,16 @@ fn drive(
         return;
     }
     if let Some(battle) = battle {
-        if battle.presenting()
-            && probe
-                .battle
-                .get_or_insert_with(Instant::now)
-                .elapsed()
-                .as_secs()
-                >= probe.benchmark.map_or(50, |(seconds, _)| seconds)
-        {
-            probe.completed.store(true, Ordering::Release);
-            exit.write(AppExit::Success);
+        if battle.presenting() {
+            let start = probe.battle.get_or_insert_with(Instant::now);
+            if start.elapsed().as_secs() >= seconds {
+                complete();
+            }
         }
         return;
     }
     let Some(session) = session else {
-        if probe.started.elapsed().as_secs() >= 20 && menu.0.tick.is_multiple_of(30) {
+        if elapsed >= 20 && menu.0.tick.is_multiple_of(30) {
             input.press(KeyCode::Enter);
         }
         return;
@@ -629,17 +559,14 @@ fn drive(
     {
         return;
     }
-    if probe.benchmark.is_some() {
+    if measuring {
         probe.measured_window.get_or_insert(window_size);
     }
-    let elapsed = probe
-        .field
-        .get_or_insert_with(|| {
-            info!("Window probe: classroom measurement started");
-            Instant::now()
-        })
-        .elapsed()
-        .as_secs();
+    let start = probe.field.get_or_insert_with(|| {
+        info!("Window probe: classroom measurement started");
+        Instant::now()
+    });
+    let elapsed = start.elapsed().as_secs();
     if tick.is_multiple_of(30)
         && field
             .dialogue
@@ -648,67 +575,61 @@ fn drive(
     {
         input.press(KeyCode::Enter);
     }
-    if let Some((seconds, _)) = probe.benchmark {
+    if measuring {
         if !probe.checkpoint && elapsed >= seconds {
-            probe.completed.store(true, Ordering::Release);
-            exit.write(AppExit::Success);
+            complete();
         }
         return;
     }
     let Some(mut window) = window else { return };
-    if probe.benchmark.is_none() {
-        let next = [
-            (34, "before"),
-            (37, "square"),
-            (40, "wide"),
-            (46, "restored"),
-        ]
-        .get(usize::from(probe.screenshots))
-        .copied();
-        if let Some((at, name)) = next
-            && elapsed >= at
-        {
-            let path = probe.output.join(format!("{name}.png"));
-            commands.spawn(Screenshot::primary_window()).observe(
-                move |event: On<ScreenshotCaptured>, mut exit: MessageWriter<AppExit>| {
-                    if let Err(error) = crate::screenshot::write(&event.image, &path, None) {
-                        error!("Fixed-resolution probe screenshot failed: {error:#}");
-                        exit.write(AppExit::error());
-                    }
-                },
-            );
-            probe.screenshots += 1;
+    // Advance the snapshot and resize schedules independently, at most once per frame.
+    let shots = [
+        (34, "before"),
+        (37, "square"),
+        (40, "wide"),
+        (46, "restored"),
+    ];
+    if let Some(&(at, name)) = shots.get(probe.screenshots as usize)
+        && elapsed >= at
+    {
+        let path = probe.output.join(format!("{name}.png"));
+        screenshot(&mut commands, Screenshot::primary_window(), path, None);
+        probe.screenshots += 1;
+    }
+    match (probe.resize, elapsed) {
+        (0, 35..) => {
+            // Diagnostic-only: allow the test window to change size to exercise
+            // a compositor override. Production never relaxes this policy.
+            window.resizable = true;
+            window.resize_constraints = default();
+            window.resolution.set_physical_resolution(900, 900);
+            probe.resize = 1;
+            info!("Window probe: imposed 900x900; game targets must stay fixed");
         }
+        (1, 38..) => {
+            window.resolution.set_physical_resolution(1200, 500);
+            probe.resize = 2;
+            info!("Window probe: imposed 1200x500; game targets must stay fixed");
+        }
+        (2, 41..) => {
+            window.set_minimized(true);
+            probe.resize = 3;
+            info!("Window probe: requested minimize");
+        }
+        (3, 43..) => {
+            window.set_minimized(false);
+            window.resizable = false;
+            window.resize_constraints = crate::display::window(probe.size).resize_constraints;
+            window
+                .resolution
+                .set_physical_resolution(probe.size.width, probe.size.height);
+            probe.resize = 4;
+            info!("Window probe: requested restore at startup size");
+        }
+        _ => {}
     }
-    if probe.benchmark.is_none() && elapsed >= 35 && probe.resize == 0 {
-        // Diagnostic-only: allow the test window to change size to exercise
-        // a compositor override. Production never relaxes this policy.
-        window.resizable = true;
-        window.resize_constraints = default();
-        window.resolution.set_physical_resolution(900, 900);
-        probe.resize = 1;
-        info!("Window probe: imposed 900x900; game targets must stay fixed");
-    } else if probe.benchmark.is_none() && elapsed >= 38 && probe.resize == 1 {
-        window.resolution.set_physical_resolution(1200, 500);
-        probe.resize = 2;
-        info!("Window probe: imposed 1200x500; game targets must stay fixed");
-    } else if probe.benchmark.is_none() && elapsed >= 41 && probe.resize == 2 {
-        window.set_minimized(true);
-        probe.resize = 3;
-        info!("Window probe: requested minimize");
-    } else if probe.benchmark.is_none() && elapsed >= 43 && probe.resize == 3 {
-        window.set_minimized(false);
-        window.resizable = false;
-        window.resize_constraints = crate::display::window(probe.size).resize_constraints;
-        window
-            .resolution
-            .set_physical_resolution(probe.size.width, probe.size.height);
-        probe.resize = 4;
-        info!("Window probe: requested restore at startup size");
-    }
-    if !probe.checkpoint && elapsed >= probe.benchmark.map_or(50, |(s, _)| s) {
+    if !probe.checkpoint && elapsed >= seconds {
         info!("Window probe complete");
-        probe.completed.store(true, Ordering::Release);
-        exit.write(AppExit::Success);
+        complete();
     }
 }

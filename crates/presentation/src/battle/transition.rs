@@ -84,7 +84,7 @@ impl State {
         self.entry_voice = scene
             .frame
             .as_ref()
-            .and_then(|frame| scene.feedback.take_entry_voice(frame));
+            .and_then(|frame| scene.sim.feedback.take_entry_voice(frame));
         scene.state = if self.reveal_ready() {
             SceneState::Active
         } else {
@@ -233,41 +233,28 @@ pub(super) fn begin(world: &mut World, seed: u64, request: &Request) -> Result<(
             None,
         );
     }
-    let entity = world
-        .spawn((
-            Mesh2d(mesh.clone()),
+    let plane = |mesh, material, z| {
+        (
+            Mesh2d(mesh),
             MeshMaterial2d(material),
-            Transform::default(),
+            Transform::from_xyz(0., 0., z),
             RenderLayers::layer(LAYER),
             NoFrustumCulling,
-        ))
-        .id();
+        )
+    };
+    let entity = world.spawn(plane(mesh.clone(), material, 0.)).id();
     // Show the formation color through the stationary gaps. Drawing it behind
     // the pieces lets the battlefield submit its first GPU frame underneath.
     let cracks = world
-        .spawn((
-            ChildOf(entity),
-            Mesh2d(cracks_mesh),
-            MeshMaterial2d(cracks_material),
-            Transform::from_xyz(0., 0., -1.),
-            RenderLayers::layer(LAYER),
-            NoFrustumCulling,
-        ))
+        .spawn((ChildOf(entity), plane(cracks_mesh, cracks_material, -1.)))
         .id();
-    let projection = overlay_projection(world.resource::<crate::display::Display>().0);
+    let display = world.resource::<crate::display::Display>().0;
     let camera = world
-        .spawn((
-            Camera2d,
-            Msaa::Off,
-            Camera {
-                order: -2,
-                is_active: false,
-                clear_color: ClearColorConfig::None,
-                ..default()
-            },
+        .spawn(overlay_camera(
             RenderTarget::Image(source.into()),
-            RenderLayers::layer(LAYER),
-            projection,
+            display,
+            -2,
+            LAYER,
         ))
         .id();
     let warmup = gpu::Shared::new(world);

@@ -39,11 +39,7 @@ pub(super) fn present(
     };
     let (a, b) = (preview_camera(current), preview_camera(next));
     let alpha = prediction.alpha;
-    let camera = Transform {
-        translation: a.translation.lerp(b.translation, alpha),
-        rotation: a.rotation.slerp(b.rotation, alpha),
-        ..a
-    };
+    let camera = crate::sparse_animation::affine::interpolate(a, b, alpha);
     let opacity = (f32::from(current.opacity)
         + (f32::from(next.opacity) - f32::from(current.opacity)) * alpha)
         / 255.;
@@ -82,7 +78,6 @@ pub(super) fn present(
                         .map(|(&(entity, _), pose)| (entity, pose)),
                 );
             }
-            let empty = BTreeMap::new();
             let mut dynamics = BTreeMap::new();
             let mut driven = BTreeMap::new();
             if let Some(primary) = viewer.parts.first()
@@ -94,16 +89,9 @@ pub(super) fn present(
                 actor.heading = next.yaw;
                 let mut world = resonance_events::GameWorld::default();
                 world.tick = menu.tick;
-                if let Some(pose) =
-                    rig.predict(&actor, &world, Vec3::splat(model.scale), None, roots, |e| {
-                        Some((
-                            helper
-                                .predicted_global(e, &locals, &authored, &empty, None)
-                                .ok()?,
-                            helper.predicted_has_affine(e, &locals),
-                        ))
-                    })
-                {
+                let sample = crate::secondary_motion::predicted(&helper, &locals, &authored);
+                let scale = Vec3::splat(model.scale);
+                if let Some(pose) = rig.predict(&actor, &world, scale, None, roots, sample) {
                     for part in viewer.parts.iter().filter(|p| p.attached_to.is_none()) {
                         if let Some(rig) = part.root.and_then(|root| rigs.get(root).ok()) {
                             pose.bind(rig, &mut dynamics, &mut driven);

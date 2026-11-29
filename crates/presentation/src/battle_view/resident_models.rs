@@ -22,13 +22,13 @@ impl Key {
         }
     }
 }
-struct Slot {
+pub(super) struct Slot {
     baseline: TitleSurface,
-    free: Option<Handle<TitleSurface>>,
+    handle: Handle<TitleSurface>,
 }
 #[derive(Default)]
 struct Pool {
-    entries: HashMap<Key, Vec<Slot>>,
+    entries: HashMap<Key, Vec<Lease>>,
     ready: bool,
     #[cfg(test)]
     hits: u64,
@@ -36,29 +36,16 @@ struct Pool {
 #[derive(Resource, Default, Clone)]
 pub(crate) struct ResidentModels(Arc<Mutex<Pool>>);
 
-pub(super) struct Lease {
-    pool: Arc<Mutex<Pool>>,
-    key: Key,
-    slot: usize,
-    handle: Handle<TitleSurface>,
-}
-impl Lease {
+/// Only the pool and the current owner retain a slot. Dropping a failed
+/// preparation releases its lease without another lock or a return queue.
+pub(super) type Lease = Arc<Slot>;
+impl Slot {
     pub fn reset(&self, surfaces: &mut Assets<TitleSurface>) {
-        let pool = self.pool.lock().unwrap();
-        let baseline = &pool.entries[&self.key][self.slot].baseline;
-        if surfaces.get(&self.handle) != Some(baseline)
+        if surfaces.get(&self.handle) != Some(&self.baseline)
             && let Some(mut surface) = surfaces.get_mut(&self.handle)
         {
-            *surface = baseline.clone();
+            *surface = self.baseline.clone();
         }
-    }
-}
-impl Drop for Lease {
-    fn drop(&mut self) {
-        let mut pool = self.pool.lock().unwrap();
-        let slot = &mut pool.entries.get_mut(&self.key).unwrap()[self.slot];
-        debug_assert!(slot.free.is_none());
-        slot.free = Some(self.handle.clone());
     }
 }
 
@@ -77,10 +64,10 @@ impl ResidentModels {
             return None;
         }
         let handle = surfaces.add(recipe.clone());
-        slots.push(Slot {
+        slots.push(Arc::new(Slot {
             baseline: recipe,
-            free: Some(handle.clone()),
-        });
+            handle: handle.clone(),
+        }));
         Some(handle)
     }
 
@@ -94,31 +81,20 @@ impl ResidentModels {
         if !pool.ready {
             return None;
         }
-        let (slot, handle) = pool
+        let lease = pool
             .entries
             .get_mut(&key)?
             .iter_mut()
-            .enumerate()
-            .find_map(|(index, slot)| {
-                (slot.baseline == *recipe)
-                    .then(|| slot.free.take().map(|handle| (index, handle)))
-                    .flatten()
-            })?;
+            .find_map(|slot| (Arc::get_mut(slot)?.baseline == *recipe).then(|| slot.clone()))?;
         #[cfg(test)]
         {
             pool.hits += 1;
         }
         drop(pool);
-        let lease = Lease {
-            pool: self.0.clone(),
-            key,
-            slot,
-            handle: handle.clone(),
-        };
         // Normal retirement resets while the field is on screen. This also
         // handles failed preparations whose leases were released by Drop.
         lease.reset(surfaces);
-        Some((handle, lease))
+        Some((lease.handle.clone(), lease))
     }
 
     pub(crate) fn finish_startup(&self) {
@@ -138,12 +114,12 @@ impl ResidentModels {
     pub(crate) fn check_returned(&self, surfaces: &Assets<TitleSurface>) -> Result<()> {
         let pool = self.0.lock().unwrap();
         for slot in pool.entries.values().flatten() {
-            let handle = slot
-                .free
-                .as_ref()
-                .context("resident model binding still leased")?;
             ensure!(
-                surfaces.get(handle) == Some(&slot.baseline),
+                Arc::strong_count(slot) == 1,
+                "resident model binding still leased"
+            );
+            ensure!(
+                surfaces.get(&slot.handle) == Some(&slot.baseline),
                 "resident model appearance was not reset"
             );
         }

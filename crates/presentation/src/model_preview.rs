@@ -1,9 +1,13 @@
 //! Prepared, animated catalogue models. Loading belongs to the paused menu.
-use crate::gpu_prepare as gpu;
 use crate::native::MeshMaterial2d;
 #[cfg(test)]
 use crate::native::MeshMaterial3d;
 use crate::sparse_animation::affine::Pose;
+use crate::{
+    draw_order::{DrawOrder, Layer},
+    field_view::visibility as visible_when,
+    gpu_prepare as gpu,
+};
 pub(super) mod material;
 mod motion;
 mod prediction;
@@ -145,11 +149,7 @@ impl Part {
                     .iter()
                     .any(|track| joints.contains(&usize::from(track.bone)) && track.hidden(frame))
             });
-            let desired = if hidden {
-                Visibility::Hidden
-            } else {
-                Visibility::Inherited
-            };
+            let desired = visible_when(!hidden);
             if visibility.get_mut(*entity)?.set_if_neq(desired) {
                 let mut report = shared.0.lock().unwrap();
                 let draw = MainEntity::from(*entity);
@@ -225,14 +225,13 @@ struct Viewer {
 }
 
 impl Viewer {
-    fn hide(&self, commands: &mut Commands) {
-        commands.entity(self.quad).insert(Visibility::Hidden);
+    fn activate(&self, commands: &mut Commands, active: bool) {
+        commands.entity(self.quad).insert(visible_when(active));
         commands
             .entity(self.camera)
             .entry::<Camera>()
-            .and_modify(|mut camera| camera.is_active = false);
+            .and_modify(move |mut camera| camera.is_active = active);
     }
-
     fn release(&mut self, commands: &mut Commands, shared: &gpu::Shared) {
         self.job = None;
         self.behavior = None;
@@ -246,7 +245,7 @@ impl Viewer {
         }
         self.retired.clear();
         self.dormant = None;
-        self.hide(commands);
+        self.activate(commands, false);
         *shared.0.lock().unwrap() = default();
     }
 }
@@ -327,18 +326,56 @@ struct AssetsForPreview<'w> {
     surfaces: ResMut<'w, Assets<Surface>>,
     composites: ResMut<'w, Assets<Composite>>,
 }
+/// Loading and playback use the same failure path. Only an optional model
+/// can be skipped, and menu ownership is released before its resources.
 #[derive(SystemParam)]
-struct PreviewContext<'w> {
-    source: Res<'w, source::Source>,
-    server: Res<'w, AssetServer>,
-    resident: Option<Res<'w, crate::loading::Resident>>,
+struct Controller<'w, 's> {
+    commands: Commands<'w, 's>,
+    viewer: ResMut<'w, Viewer>,
+    state: State<'w>,
     shared: Res<'w, gpu::Shared>,
+    failures: crate::field_view::Failures<'w, 's>,
 }
-#[derive(SystemParam)]
-struct PreviewEntities<'w, 's> {
-    children: Query<'w, 's, &'static Children>,
-    nodes: Query<'w, 's, (&'static Name, &'static Transform, &'static ChildOf)>,
-    instances: Query<'w, 's, &'static crate::model_asset::Instance>,
+impl Controller<'_, '_> {
+    fn run(
+        mut self,
+        update: impl FnOnce(&mut Viewer, &mut State, &mut Commands, &gpu::Shared) -> Result<()>,
+    ) {
+        let result = update(
+            &mut self.viewer,
+            &mut self.state,
+            &mut self.commands,
+            &self.shared,
+        );
+        if let Err(error) = result {
+            fail(
+                error,
+                self.state.menu_mut(),
+                &mut self.viewer,
+                &mut self.commands,
+                &self.shared,
+                &mut self.failures,
+            );
+        }
+    }
+}
+
+fn fail(
+    error: anyhow::Error,
+    menu: Option<&mut resonance_game::menu::Menu>,
+    viewer: &mut Viewer,
+    commands: &mut Commands,
+    shared: &gpu::Shared,
+    failures: &mut crate::field_view::Failures,
+) {
+    if !failures.skip("model preview", error) {
+        return;
+    }
+    if let Some(menu) = menu {
+        menu.busy = false;
+    }
+    viewer.status = PreviewStatus::Unavailable;
+    viewer.release(commands, shared);
 }
 
 fn setup(
@@ -479,28 +516,25 @@ fn layout(
         (size.ui_size() / Vec2::new(640., 480.)).extend(1.);
 }
 
+#[allow(clippy::too_many_arguments)]
 fn prepare(
-    mut commands: Commands,
-    mut state: State,
-    mut viewer: ResMut<Viewer>,
+    controller: Controller,
     mut assets: AssetsForPreview,
-    context: PreviewContext,
-    entities: PreviewEntities,
-    mut failures: crate::field_view::Failures,
+    source: Res<source::Source>,
+    resident: Option<Res<crate::loading::Resident>>,
+    instances: Query<&crate::model_asset::Instance>,
+    children: Query<&Children>,
+    nodes: Query<(&Name, &Transform, &ChildOf)>,
 ) {
-    let server = &context.server;
-    let source = &context.source;
-    let shared = &context.shared;
-    let children = &entities.children;
-    let nodes = &entities.nodes;
-    let result = (|| -> Result<()> {
+    let server = assets.models.server.clone();
+    controller.run(|viewer,state,commands,shared| {
         let Some(menu) = state.menu().filter(|m| m.preview().is_some()) else {
             // Reopening a scripted preview must prepare its selected source again.
             if viewer.behavior.take().is_some() || viewer.status == PreviewStatus::Unavailable {
                 viewer.requested = None;
             }
             viewer.behavior_tick = None;
-            viewer.hide(&mut commands);
+            viewer.activate(commands,false);
             return Ok(());
         };
         let selected = menu.preview().unwrap();
@@ -511,11 +545,7 @@ fn prepare(
             }
             return Ok(());
         }
-        commands.entity(viewer.quad).insert(Visibility::Inherited);
-        commands
-            .entity(viewer.camera)
-            .entry::<Camera>()
-            .and_modify(|mut c| c.is_active = true);
+        viewer.activate(commands,true);
         if same_selection && viewer.status == PreviewStatus::Ready {
             return Ok(());
         }
@@ -536,8 +566,7 @@ fn prepare(
                 }
             }
             viewer.retired = std::mem::take(&mut viewer.parts);
-            let library = context
-                .resident
+            let library = resident
                 .as_ref()
                 .context("missing scene content")?
                 .files
@@ -587,7 +616,7 @@ fn prepare(
                 .map(|spec| Part {
                     art: crate::model_asset::Part::load_in(
                         spec.scene.clone(),
-                        server,
+                        &server,
                         &crate::loading::LoadTasks::default(),
                         &path,
                     ),
@@ -625,16 +654,16 @@ fn prepare(
             }
             let mut ready = true;
             for image in part.textures.iter().chain(&part.toon) {
-                ready &= crate::field_view::image_ready(server, &assets.models.images, image)?;
+                ready &= crate::field_view::image_ready(&server, &assets.models.images, image)?;
             }
             if !ready {
                 continue;
             }
-            part.instantiate(&mut commands, &mut assets, &record, index, shared)?;
+            part.instantiate(commands, &mut assets, &record, index, shared)?;
         }
         if !viewer.parts.is_empty()
             && viewer.parts.iter().all(|p| p.root.is_some())
-            && let Ok(primary) = entities.instances.get(viewer.parts[0].root.unwrap())
+            && let Ok(primary) = instances.get(viewer.parts[0].root.unwrap())
         {
             for part in &viewer.parts {
                 if let Some(bone) = &part.attached_to {
@@ -661,51 +690,24 @@ fn prepare(
                     .opacity = 1.;
             }
         }
-        ensure!(
-            viewer.status == PreviewStatus::Ready || viewer.started.elapsed().as_secs() < 60,
-            "model preview preparation timed out for {:?}: parts {:?}; pending draws {:?}",
-            record.id,
-            viewer
-                .parts
-                .iter()
-                .map(|p| (
-                    &p.art.spec.mesh,
-                    p.root,
-                    p.root.is_some(),
-                    server.get_load_state(p.art.gltf.id())
-                ))
-                .collect::<Vec<_>>(),
-            viewer
-                .parts
-                .iter()
-                .filter_map(|p| p.root)
-                .flat_map(|root| {
-                    children
-                        .iter_descendants(root)
-                        .filter(|&entity| shared.0.lock().unwrap().pending.contains(&entity.into()))
-                        .map(|entity| {
-                            nodes
-                                .get(entity)
-                                .map(|(name, _, _)| name.as_str())
-                                .unwrap_or("unnamed")
-                                .to_owned()
-                        })
-                        .collect::<Vec<_>>()
-                })
-                .collect::<Vec<_>>()
-        );
+        if viewer.status!=PreviewStatus::Ready && viewer.started.elapsed().as_secs()>=60{
+            let report=shared.0.lock().unwrap();
+            let mut loading=Vec::new();
+            let mut pending=Vec::new();
+            for p in &viewer.parts{
+                let state=server.get_load_state(p.art.gltf.id());
+                loading.push((&p.art.spec.mesh,p.root,p.root.is_some(),state));
+                let Some(root)=p.root else{continue};
+                for entity in children.iter_descendants(root){
+                    if report.pending.contains(&entity.into()) {
+                        pending.push(nodes.get(entity).map_or("unnamed",|(name,_,_)|name.as_str()));
+                    }
+                }
+            }
+            anyhow::bail!("model preview preparation timed out for {:?}: parts {loading:?}; pending draws {pending:?}",record.id);
+        }
         Ok(())
-    })();
-    if let Err(error) = result {
-        fail(
-            error,
-            state.menu_mut(),
-            &mut viewer,
-            &mut commands,
-            shared,
-            &mut failures,
-        );
-    }
+    });
 }
 
 impl Part {
@@ -718,19 +720,16 @@ impl Part {
         shared: &gpu::Shared,
     ) -> Result<()> {
         let spec = &record.preview.parts[part];
-        for (index, mut base) in self.art.surfaces().enumerate() {
-            base.field_fog = false;
-            base.uv_offsets =
-                Vec4::from_array(spec.uv_offsets.get(index).copied().unwrap_or([0.; 4]));
-            base.toon_ramp = self.art.spec.materials[index]
-                .color
-                .is_some()
-                .then(|| self.toon.clone())
-                .flatten();
-            base.field_light = preview_light(Vec3::new(0., 0., record.preview.elevation));
+        let light = preview_light(Vec3::new(0., 0., record.preview.elevation));
+        self.materials = self.art.materials(|i, material, mut base| {
+            base.uv_offsets = Vec4::from_array(spec.uv_offsets.get(i).copied().unwrap_or_default());
+            if material.color.is_some() {
+                base.toon_ramp = self.toon.clone();
+            }
+            base.field_light = light;
             base.shade_colors = [49., 66.].map(|v| Vec3::splat(v / 255.).extend(1.));
-            self.materials.push(assets.surfaces.add(base));
-        }
+            assets.surfaces.add(base)
+        });
         self.clip = spec.selected_clip()?.map(|(index, _)| index);
         let (root, instance) = self.art.spawn(
             commands,
@@ -768,18 +767,8 @@ impl Part {
                 && self
                     .art
                     .hides_material(i, |name| record.preview.hidden_geometry.contains(name));
-            draw.insert((
-                crate::draw_order::DrawOrder(
-                    crate::draw_order::Layer::Scene(scene.materials[i].draw_order),
-                    0,
-                    0,
-                ),
-                if hidden {
-                    Visibility::Hidden
-                } else {
-                    Visibility::Inherited
-                },
-            ));
+            let order = DrawOrder(Layer::Scene(scene.materials[i].draw_order), 0, 0);
+            draw.insert((order, visible_when(!hidden)));
             if !hidden {
                 if !animated.is_empty() {
                     let joints = instance
@@ -801,48 +790,37 @@ impl Part {
     }
 }
 
-#[allow(clippy::too_many_arguments)] // Animation stores and the optional-preview failure boundary.
 fn animate(
-    mut commands: Commands,
-    mut state: State,
-    mut viewer: ResMut<Viewer>,
+    controller: Controller,
     mut transforms: Query<&mut Transform>,
     mut visibility: Query<&mut Visibility>,
     mut affine: ResMut<crate::sparse_animation::affine::Locals>,
     mut surfaces: ResMut<Assets<Surface>>,
-    shared: Res<gpu::Shared>,
-    mut failures: crate::field_view::Failures,
     mut poses: Local<Vec<Pose>>,
 ) {
-    let Some(menu) = state.menu() else {
-        return;
-    };
-    let Some(preview) = menu.preview() else {
-        return;
-    };
-    if viewer.parts.is_empty() {
-        return;
-    }
-    let result = (|| -> Result<()> {
+    controller.run(|viewer, state, _, shared| {
+        let Some(menu) = state.menu() else {
+            return Ok(());
+        };
+        let Some(preview) = menu.preview() else {
+            return Ok(());
+        };
+        if viewer.parts.is_empty() {
+            return Ok(());
+        }
+        let model = &viewer.record.as_ref().unwrap().preview;
         if viewer.behavior_tick != Some(menu.tick) {
             viewer.overrides = evaluate_behavior(viewer.behavior.as_ref(), menu)?;
             viewer.behavior_tick = Some(menu.tick);
         }
-        let translation = preview_translation(
-            &viewer.overrides,
-            viewer.record.as_ref().unwrap().preview.elevation,
-        );
+        let translation = preview_translation(&viewer.overrides, model.elevation);
         *transforms
             .get_mut(viewer.camera)
             .context("preview camera is missing")? = preview_camera(preview);
         // Each ready part must be sampled before dynamics initialize, even while
         // another part is still loading.
-        for (index, part) in viewer
-            .parts
-            .iter()
-            .enumerate()
-            .filter(|(_, part)| part.root.is_some())
-        {
+        for (index, part) in viewer.parts.iter().enumerate() {
+            let Some(root) = part.root else { continue };
             for (index, handle) in part.materials.iter().enumerate() {
                 let surface = &mut surfaces
                     .get_mut(handle)
@@ -861,15 +839,10 @@ fn animate(
                     )
                 };
             }
-            let root_pose = part.sample_pose(
-                preview,
-                &viewer.record.as_ref().unwrap().preview,
-                &viewer.overrides,
-                index,
-                &mut poses,
-            )?;
-            part.update_visibility(preview, &mut visibility, &shared)?;
-            *transforms.get_mut(part.root.context("prepared preview root missing")?)? = root_pose;
+            let root_pose =
+                part.sample_pose(preview, model, &viewer.overrides, index, &mut poses)?;
+            part.update_visibility(preview, &mut visibility, shared)?;
+            *transforms.get_mut(root)? = root_pose;
             for (&(entity, rest), &pose) in part.binding.0.iter().zip(poses.iter()) {
                 let mut local = rest;
                 affine.set(entity, &mut local, pose);
@@ -877,17 +850,7 @@ fn animate(
             }
         }
         Ok(())
-    })();
-    if let Err(error) = result {
-        fail(
-            error,
-            state.menu_mut(),
-            &mut viewer,
-            &mut commands,
-            &shared,
-            &mut failures,
-        );
-    }
+    });
 }
 
 fn evaluate_behavior(
@@ -928,24 +891,6 @@ fn preview_translation(pose: &PoseOverrides, elevation: f32) -> Vec3 {
 
 fn preview_light(translation: Vec3) -> Vec4 {
     (translation + Vec3::new(-600., -600., 1400.)).extend(192.)
-}
-
-fn fail(
-    error: anyhow::Error,
-    menu: Option<&mut resonance_game::menu::Menu>,
-    viewer: &mut Viewer,
-    commands: &mut Commands,
-    shared: &gpu::Shared,
-    failures: &mut crate::field_view::Failures,
-) {
-    if !failures.skip("model preview", error) {
-        return;
-    }
-    if let Some(menu) = menu {
-        menu.busy = false;
-    }
-    viewer.status = PreviewStatus::Unavailable;
-    viewer.release(commands, shared);
 }
 
 #[cfg(test)]

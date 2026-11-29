@@ -1,11 +1,19 @@
 //! Party HUD composed on bitmap UI surfaces.
 use super::*;
+use crate::battle::Notice;
 use anyhow::ensure;
 use resonance_battle::{Activity, ActorId, BattleFrame, Side};
-use resonance_content::battle_ui::Art;
+use resonance_content::{battle_ui::Art, input::StandardAction};
 use std::collections::BTreeMap;
 use symphonia_constants::PartyCharacterId as Character;
 
+fn hide_hud(frame: &BattleFrame) -> bool {
+    frame.summon.as_ref().is_some_and(|s| s.hide_hud)
+        || frame
+            .enemy_presentation
+            .as_ref()
+            .is_some_and(|s| s.hide_hud)
+}
 fn show_combat_indicators(frame: &BattleFrame) -> bool {
     frame.recognized_result.is_none()
         && frame
@@ -167,7 +175,7 @@ pub(crate) struct Artwork {
     dialogue: std::sync::Arc<DialogueArt>,
     menu_data: std::sync::Arc<resonance_content::menu_data::MenuData>,
     session: std::sync::Arc<resonance_content::session::SessionData>,
-    windows: menu::MenuArtwork,
+    pub(crate) windows: menu::MenuArtwork,
     settings: resonance_content::menu_data::CustomizeSettings,
     results: Option<results::Results>,
     spoken_line: Option<results::SpokenLine>,
@@ -191,12 +199,7 @@ struct PendingImage {
     required: bool,
 }
 
-pub(crate) struct TransitionPrediction<'a> {
-    pub cover: Option<&'a resonance_battle::TransitionFrame>,
-    pub letterbox: u16,
-    pub hourglass_remaining: u16,
-    pub alpha: f32,
-}
+pub(crate) type TransitionPrediction<'a> = (&'a crate::battle::prediction::Endpoint, f32);
 
 #[derive(Clone, Copy, Default)]
 pub(crate) struct HudTime<'a> {
@@ -225,6 +228,16 @@ impl HudTime<'_> {
 }
 
 impl Artwork {
+    fn prompt(&self, action: StandardAction, pressed: bool) -> [f32; 4] {
+        glyph_uv(crate::input_icons::action_rect_state(
+            self.windows.input_atlas(),
+            &self.settings.keymap,
+            action,
+            pressed,
+            self.windows.prompt_device(),
+        ))
+    }
+
     fn character_role(
         &self,
         key: &resonance_content::characters::Key,
@@ -473,13 +486,6 @@ impl Artwork {
         }
     }
 
-    pub(crate) fn menu_images_ready(
-        &self,
-        images: &Assets<Image>,
-        server: &AssetServer,
-    ) -> Result<bool> {
-        self.windows.drawn_images_ready(images, server)
-    }
     fn layers(&self) -> impl Iterator<Item = &HudLayer> {
         self.ui
             .iter()
@@ -518,12 +524,7 @@ impl Artwork {
             self.layers().all(|layer| layer.rendered.is_some()),
             "battle HUD was not prepared"
         );
-        if frame.summon.as_ref().is_some_and(|summon| summon.hide_hud)
-            || frame
-                .enemy_presentation
-                .as_ref()
-                .is_some_and(|scene| scene.hide_hud)
-        {
+        if hide_hud(frame) {
             self.hide_for_event(commands);
             // Boss introductions hide the combat HUD, but keep the spoken line.
             // Without a results page these layers contain only its caption.
@@ -550,25 +551,25 @@ impl Artwork {
         Ok(())
     }
 
-    pub(crate) fn render_command_script(
-        &mut self,
-        frame: &resonance_game::menu::script::Frame,
-        time: HudTime,
-        commands: &mut Commands,
-    ) -> Result<()> {
-        self.windows
-            .render_commands(Some(frame), Some(&self.settings), time.tick, commands)
-    }
-
     pub(crate) fn render_command_page(
         &mut self,
-        candidate: &resonance_game::battle::results::Candidate,
-        core: &resonance_battle::Battle,
-        command: &resonance_game::battle::command::Frame,
+        editor: Option<(
+            &resonance_game::battle::results::Candidate,
+            &resonance_battle::Battle,
+            &resonance_game::battle::command::Frame,
+        )>,
         time: HudTime,
         script: &resonance_game::menu::script::Frame,
         commands: &mut Commands,
     ) -> Result<()> {
+        let Some((candidate, core, command)) = editor else {
+            return self.windows.render_commands(
+                Some(script),
+                Some(&self.settings),
+                time.tick,
+                commands,
+            );
+        };
         use resonance_game::{battle::command::View, menu::Page};
         let future = time
             .next
@@ -626,12 +627,7 @@ impl Artwork {
         commands: &mut Commands,
     ) -> Result<()> {
         let batches = self.ui.ribbons.each_mut().map(HudLayer::begin);
-        let batches = if frame.summon.as_ref().is_some_and(|summon| summon.hide_hud)
-            || frame
-                .enemy_presentation
-                .as_ref()
-                .is_some_and(|scene| scene.hide_hud)
-        {
+        let batches = if hide_hud(frame) {
             batches
         } else {
             self.ribbon_motion.draw(
@@ -721,7 +717,7 @@ impl Artwork {
         for layer in self.layers_mut() {
             layer.show(false, commands);
         }
-        self.clear_menu(commands);
+        self.windows.clear_page(commands);
     }
 
     pub fn settings(&mut self, settings: resonance_content::menu_data::CustomizeSettings) {
@@ -771,25 +767,32 @@ impl Artwork {
         };
         let mut cover = frame.map(rgba);
         let mut letterbox = f32::from(letterbox);
-        if let Some(next) = prediction {
-            let flash = self.next_flash_age(next.hourglass_remaining).map(flash_at);
-            let future = next.cover.or(flash.as_ref());
+        if let Some((next, alpha)) = prediction {
+            let flash = self
+                .next_flash_age(next.frame.hourglass_remaining)
+                .map(flash_at);
+            let future = next.cover.as_ref().or(flash.as_ref());
             let same_color = frame.zip(future).is_none_or(|(a, b)| a.color == b.color);
             if same_color {
                 cover = match (cover, future.map(rgba)) {
-                    (Some(a), Some(b)) => Some(a.lerp(b, next.alpha)),
+                    (Some(a), Some(b)) => Some(a.lerp(b, alpha)),
                     (Some(mut a), None) => {
-                        a.w *= 1. - next.alpha;
+                        a.w *= 1. - alpha;
                         Some(a)
                     }
                     (None, Some(mut b)) => {
-                        b.w *= next.alpha;
+                        b.w *= alpha;
                         Some(b)
                     }
                     _ => None,
                 };
             }
-            letterbox += (f32::from(next.letterbox) - letterbox) * next.alpha;
+            let future_height = next
+                .frame
+                .enemy_presentation
+                .as_ref()
+                .map_or(0, |opening| opening.letterbox);
+            letterbox += (f32::from(future_height) - letterbox) * alpha;
         }
         let layer = &mut self.ui.transition;
         // Technical Smash keeps its own fade over the white victory transition.
@@ -841,8 +844,7 @@ impl Artwork {
         if let Some(color) = cover.filter(|color| color.w > 0.) {
             batch.quad(self.resolution.ui_rect(), [0.5; 4], color.to_array());
         }
-        layer.upload(batch, commands)?;
-        Ok(())
+        layer.upload(batch, commands)
     }
 
     pub fn despawn(self, world: &mut World) {

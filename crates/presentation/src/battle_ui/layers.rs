@@ -126,10 +126,8 @@ impl HudLayer {
     }
 
     pub(super) fn prepare(&mut self, commands: &mut Commands) {
-        if self.rendered.is_some() {
-            return;
-        }
-        self.rendered = Some(Layer::new(self.material.clone(), self.depth, commands));
+        self.rendered
+            .get_or_insert_with(|| Layer::new(self.material.clone(), self.depth, commands));
     }
     /// Return the empty buffers retained after the last successful publication.
     /// Draws own the batch until completion, so a failed draw leaves the GPU unchanged.
@@ -236,25 +234,46 @@ impl Palette<'_> {
     }
 }
 
-pub(super) struct UiLayers {
-    pub(super) portraits: [HudLayer; 9],
-    pub(super) petrified_portraits: [HudLayer; 9],
-    pub(super) stat_icons: [HudLayer; 10],
-    pub(super) rhythm_prompt: HudLayer,
-    pub(super) unison: Vec<HudLayer>,
-    pub(super) gauges: HudLayer,
-    pub(super) font: HudLayer,
-    pub(super) patterned_vitals: HudLayer,
-    pub(super) reserved_commands: HudLayer,
-    pub(super) commands: [HudLayer; 4],
-    pub(super) ribbons: [HudLayer; 3],
-    pub(super) results: [HudLayer; 5],
-    pub(super) notice: Vec<HudLayer>,
-    pub(super) labels: [HudLayer; 2],
-    pub(super) floating: HudLayer,
-    pub(super) recovery: HudLayer,
-    pub(super) scan: Vec<HudLayer>,
-    pub(super) transition: HudLayer,
+/// Allocation, binding and warmup must walk the same layers in the same order.
+macro_rules! hud_layers {
+    (
+        groups { $($group:ident: $ty:ty,)* }
+        singles { $($layer:ident),* $(,)? }
+    ) => {
+        pub(super) struct UiLayers {
+            $(pub(super) $group: $ty,)*
+            $(pub(super) $layer: HudLayer,)*
+        }
+        impl UiLayers {
+            pub(super) fn iter(&self) -> impl Iterator<Item = &HudLayer> {
+                [$(self.$group.as_slice(),)*].into_iter().flatten()
+                    .chain([$(&self.$layer,)*])
+            }
+            pub(super) fn iter_mut(&mut self) -> impl Iterator<Item = &mut HudLayer> {
+                [$(self.$group.as_mut_slice(),)*].into_iter().flatten()
+                    .chain([$(&mut self.$layer,)*])
+            }
+        }
+    };
+}
+
+hud_layers! {
+    groups {
+        portraits: [HudLayer; 9],
+        petrified_portraits: [HudLayer; 9],
+        stat_icons: [HudLayer; 10],
+        unison: Vec<HudLayer>,
+        commands: [HudLayer; 4],
+        ribbons: [HudLayer; 3],
+        results: [HudLayer; 5],
+        notice: Vec<HudLayer>,
+        labels: [HudLayer; 2],
+        scan: Vec<HudLayer>,
+    }
+    singles {
+        rhythm_prompt, gauges, font, patterned_vitals, reserved_commands,
+        floating, recovery, transition,
+    }
 }
 impl UiLayers {
     pub(super) fn load(palette: &mut Palette, art: &Art, enemies: &[EnemyHud]) -> Self {
@@ -318,52 +337,5 @@ impl UiLayers {
             stat_icons,
             rhythm_prompt: palette.prompt.clone(),
         }
-    }
-
-    pub(super) fn iter(&self) -> impl Iterator<Item = &HudLayer> {
-        self.portraits
-            .iter()
-            .chain(&self.petrified_portraits)
-            .chain(&self.stat_icons)
-            .chain(&self.unison)
-            .chain(&self.commands)
-            .chain(&self.ribbons)
-            .chain(&self.results)
-            .chain(&self.notice)
-            .chain(&self.labels)
-            .chain(&self.scan)
-            .chain([
-                &self.rhythm_prompt,
-                &self.gauges,
-                &self.font,
-                &self.patterned_vitals,
-                &self.reserved_commands,
-                &self.floating,
-                &self.recovery,
-                &self.transition,
-            ])
-    }
-    pub(super) fn iter_mut(&mut self) -> impl Iterator<Item = &mut HudLayer> {
-        self.portraits
-            .iter_mut()
-            .chain(&mut self.petrified_portraits)
-            .chain(&mut self.stat_icons)
-            .chain(&mut self.unison)
-            .chain(&mut self.commands)
-            .chain(&mut self.ribbons)
-            .chain(&mut self.results)
-            .chain(&mut self.notice)
-            .chain(&mut self.labels)
-            .chain(&mut self.scan)
-            .chain([
-                &mut self.rhythm_prompt,
-                &mut self.gauges,
-                &mut self.font,
-                &mut self.patterned_vitals,
-                &mut self.reserved_commands,
-                &mut self.floating,
-                &mut self.recovery,
-                &mut self.transition,
-            ])
     }
 }

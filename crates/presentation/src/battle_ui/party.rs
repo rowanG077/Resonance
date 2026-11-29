@@ -86,9 +86,9 @@ fn status_badges(batches: &mut [Batch], active: ConditionSet, [x, y]: [f32; 2], 
             };
             let left = left + 4.;
             let top = top + 2. - phase * 2.;
-            batches[arrow as usize].quad(
-                [left, top, left + SIZE, top + SIZE],
-                [u, 56., u + SIZE, 80.],
+            batches[arrow as usize].tile(
+                [left, top],
+                [u, 56., SIZE, SIZE],
                 [1., 1., 1., ARROW_ALPHA],
             );
         }
@@ -121,8 +121,7 @@ pub(super) fn formation_number(
         .glyphs
         .get(&['1', '2', '3', '4'][row])
         .context("missing formation number")?;
-    let [u, v, w, h] = glyph.rect.map(|n| n as f32);
-    let uv = [u, v, u + w, v + h];
+    let uv = glyph_uv(glyph.rect);
     batch.quad([x + 2., y + 2., x + 22., y + 26.], uv, [0., 0., 0., 0.5]);
     batch.quad([x, y, x + 20., y + 24.], uv, tint);
     Ok(())
@@ -235,55 +234,6 @@ fn hp_colors(actor: &resonance_battle::ActorFrame, normal: [[u8; 4]; 2]) -> [[u8
     }
 }
 
-/// Four corners use the same order as the authored color data: TL, TR, BL, BR.
-pub(super) fn slanted_quad(
-    batch: &mut Batch,
-    rect: [f32; 4],
-    uv: [f32; 4],
-    skew: f32,
-    colors: [[u8; 4]; 4],
-) {
-    let start = batch.positions.len();
-    batch.quad(rect, uv, [1.; 4]);
-    batch.positions[start][0] += skew;
-    batch.positions[start + 1][0] += skew;
-    for (vertex, color) in [0, 1, 3, 2].into_iter().zip(colors) {
-        batch.colors[start + vertex] = hud_color(color);
-    }
-}
-
-/// A colored strip with separately feathered edges and optional slant.
-pub(super) fn backdrop(
-    batch: &mut Batch,
-    [left, top, right, bottom]: [f32; 4],
-    colors: [[u8; 4]; 4],
-    edge: f32,
-    skew: f32,
-) {
-    let clear = colors.map(|[r, g, b, _]| [r, g, b, 0]);
-    for (rect, colors) in [
-        ([left, top, right, bottom], colors),
-        (
-            [left + skew, top - edge, right + skew, top],
-            [clear[0], clear[1], colors[0], colors[1]],
-        ),
-        (
-            [left - skew, bottom, right - skew, bottom + edge],
-            [colors[2], colors[3], clear[2], clear[3]],
-        ),
-        (
-            [left - edge, top, left, bottom],
-            [clear[0], colors[0], clear[2], colors[2]],
-        ),
-        (
-            [right, top, right + edge, bottom],
-            [colors[1], clear[1], colors[3], clear[3]],
-        ),
-    ] {
-        slanted_quad(batch, rect, [0.5; 4], skew, colors);
-    }
-}
-
 fn gauge_width(percent: i16) -> f32 {
     f32::from(percent.clamp(0, 100) * BAR_SIZE[0] as i16 / 100)
 }
@@ -298,22 +248,18 @@ fn bar(
 ) {
     let rect = |width| [x, y, x + width, y + BAR_SIZE[1]];
     let [left, top, right, bottom] = rect(BAR_SIZE[0]);
-    slanted_quad(
-        batch,
+    batch.strip(
         [left + 1., top + 4., right + 1., bottom + 4.],
-        [0.5; 4],
         8.,
         [colors.shadow; 4],
     );
     let current = gauge_width(current);
     if current > 0. {
-        slanted_quad(batch, rect(current), [0.5; 4], 8., colors.bars[row]);
+        batch.strip(rect(current), 8., colors.bars[row]);
     }
     if trail_width > current {
-        slanted_quad(
-            batch,
+        batch.strip(
             [x + current, y, x + trail_width, y + BAR_SIZE[1]],
-            [0.5; 4],
             8.,
             [colors.trail; 4],
         );
@@ -331,16 +277,7 @@ fn vital(
 ) -> Result<()> {
     let text = format!("{:4}", value.clamp(0, 9999));
     let draw = |batch: &mut Batch, pos, colors| {
-        text::italic(
-            batch,
-            font,
-            &text,
-            pos,
-            NUMBER_SIZE,
-            NUMBER_ADVANCE,
-            10.,
-            colors,
-        )
+        batch.caption(font, &text, pos, (NUMBER_SIZE, NUMBER_ADVANCE, 10.), colors)
     };
     draw(batch, [x + 1., y + 1.], [shadow; 2])?;
     let target = if pattern_offset.is_some() {
@@ -364,22 +301,14 @@ fn vital(
 
 fn reserve_label(batch: &mut Batch, art: &Art, x: f32, phase: f32) -> Result<()> {
     let alpha = (160. + 80. * (phase * 6.).to_radians().sin()) as u8;
-    for (offset, colors) in [
-        (2., [[0, 0, 0, alpha / 2]; 2]),
-        (0., [[112, 112, 48, alpha], [96, 96, 128, alpha]]),
-    ] {
-        text::italic(
-            batch,
-            &art.font,
-            &art.captions.reserve,
-            [x - 4. + offset, TOP + 34. + offset],
-            [13., 16.],
-            10.,
-            8.,
-            colors,
-        )?;
-    }
-    Ok(())
+    batch.shadowed(
+        &art.font,
+        &art.captions.reserve,
+        [x - 4., TOP + 34.],
+        ([13., 16.], 10., 8.),
+        (2., [0, 0, 0, alpha / 2]),
+        [[112, 112, 48, alpha], [96, 96, 128, alpha]],
+    )
 }
 
 fn cast_target_label(
@@ -408,18 +337,14 @@ fn cast_target_label(
         (&player, x, [player_color, [128, 128, 128, alpha]]),
     ] {
         let scale = text::fit_columns(label, 7);
-        for (offset, colors) in [(2., [[0, 0, 0, colors[0][3] / 2]; 2]), (0., colors)] {
-            text::italic(
-                batch,
-                &art.font,
-                label,
-                [left + offset, TOP + offset],
-                [14. * scale, 16.],
-                11. * scale,
-                6.,
-                colors,
-            )?;
-        }
+        batch.shadowed(
+            &art.font,
+            label,
+            [left, TOP],
+            ([14. * scale, 16.], 11. * scale, 6.),
+            (2., [0, 0, 0, colors[0][3] / 2]),
+            colors,
+        )?;
     }
     Ok(())
 }
@@ -509,15 +434,9 @@ impl Artwork {
                 && !actor.cast_releasing
             {
                 let top = TOP + 48.;
-                let [u, v, w, h] = crate::input_icons::action_rect_state(
-                    self.windows.input_atlas(),
-                    &self.settings.keymap,
-                    resonance_content::input::StandardAction::Confirm,
-                    !(self.numbers.presentation_tick / 8).is_multiple_of(2),
-                    self.windows.prompt_device(),
-                )
-                .map(|v| v as f32);
-                rhythm_prompt.quad([x, top, x + 32., top + 32.], [u, v, u + w, v + h], [1.; 4]);
+                let pressed = !(self.numbers.presentation_tick / 8).is_multiple_of(2);
+                let uv = self.prompt(StandardAction::Confirm, pressed);
+                rhythm_prompt.quad([x, top, x + 32., top + 32.], uv, [1.; 4]);
             }
             if actor.control_label_ticks != 0 {
                 let name = match actor.control {
@@ -527,21 +446,14 @@ impl Artwork {
                     resonance_battle::Control::Enemy => anyhow::bail!("invalid party control mode"),
                 };
                 let scale = text::fit_columns(name, 8);
-                for (offset, colors) in [
-                    (2., [self.art.commands.shadow_color; 2]),
-                    (0., [[64, 128, 64, 255], [128, 128, 128, 255]]),
-                ] {
-                    text::italic(
-                        &mut reserved_commands,
-                        &self.art.font,
-                        name,
-                        [x + 28. + offset, TOP - 1. + offset],
-                        [16. * scale, 16.],
-                        12. * scale,
-                        4.,
-                        colors,
-                    )?;
-                }
+                reserved_commands.shadowed(
+                    &self.art.font,
+                    name,
+                    [x + 28., TOP - 1.],
+                    ([16. * scale, 16.], 12. * scale, 4.),
+                    (2., self.art.commands.shadow_color),
+                    [[64, 128, 64, 255], [128, 128, 128, 255]],
+                )?;
             }
             let tick = self.numbers.presentation_tick;
             if let Some(cursor) = actor.cast_target {

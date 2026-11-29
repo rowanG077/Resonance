@@ -3,8 +3,10 @@
 use super::*;
 use crate::battle_view::interpolation::{color, continuous_model, continuous_weapon, pairs};
 use crate::sparse_animation::affine::{Matrices, MatrixEndpoint};
-use resonance_battle::{ParticleFrame, ParticleGeometry, ParticleOriginAttachment};
-use resonance_content::animation::{Matrix, pose::Palette};
+use resonance_battle::{
+    EffectModelParent as Attachment, ParticleFrame, ParticleGeometry, ParticleOriginAttachment,
+};
+use resonance_content::animation::{Matrix, multiply, pose::Palette};
 
 fn scalar(a: f32, b: f32, t: f32) -> f32 {
     a + (b - a) * t
@@ -66,8 +68,7 @@ impl Skeleton {
                 shift: Vec3::ZERO,
                 joints: Vec::new(),
             });
-            let [from, to] = endpoints
-                .map(|(bones, world)| resonance_content::animation::multiply(*world, bones[index]));
+            let [from, to] = endpoints.map(|(bones, world)| multiply(*world, bones[index]));
             chain.joints.push((index, MatrixEndpoint::new(&from, &to)));
         }
         Self {
@@ -321,23 +322,21 @@ impl Cache {
                     }
                 }
             }
-            let parent = pair.parent.and_then(|parent| match parent {
-                Parent::Actor { index, bone } => {
-                    let model = &self.frame.models[index];
-                    model.bones.get(bone).map(|b| (model.world, *b))
-                }
-                Parent::Particle { index, bone } => parents[index]
-                    .model
-                    .as_ref()
-                    .and_then(|m| m.bones.get(bone).map(|b| (m.world, *b))),
+            let parent = pair.parent.and_then(|parent| {
+                let (world, bones, bone) = match parent {
+                    Parent::Actor { index, bone } => {
+                        let m = &self.frame.models[index];
+                        (m.world, &m.bones, bone)
+                    }
+                    Parent::Particle { index, bone } => {
+                        let m = parents[index].model.as_ref()?;
+                        (m.world, &m.bones, bone)
+                    }
+                };
+                Some(multiply(world, *bones.get(bone)?))
             });
-            if let Some((world, bone)) = parent
-                && let Some(attachment) = model.attachment
-            {
-                model.world = resonance_content::animation::multiply(
-                    resonance_content::animation::multiply(world, bone),
-                    attachment.local,
-                );
+            if let (Some(parent), Some(attachment)) = (parent, model.attachment) {
+                model.world = multiply(parent, attachment.local);
             }
             if let Some(skeleton) = &mut pair.skeleton {
                 skeleton.sample_bones(t, &model.world, &mut model.bones);
@@ -452,23 +451,21 @@ impl Cache {
                     }
                     skeleton
                 });
-            let parent = out
-                .model
-                .as_ref()
-                .and_then(|model| model.attachment)
-                .and_then(|attachment| match attachment.parent {
-                    resonance_battle::EffectModelParent::Actor { actor, bone } => self
-                        .frame
-                        .models
-                        .iter()
-                        .position(|model| model.actor == actor)
-                        .map(|index| Parent::Actor { index, bone }),
-                    resonance_battle::EffectModelParent::Particle { particle, bone } => self
-                        .particles
-                        .binary_search_by_key(&particle, |parent| parent.id)
-                        .ok()
-                        .map(|index| Parent::Particle { index, bone }),
-                });
+            let parent = out.model.as_ref().and_then(|model| {
+                Some(match model.attachment?.parent {
+                    Attachment::Actor { actor, bone } => {
+                        let index = self.frame.models.iter().position(|m| m.actor == actor)?;
+                        Parent::Actor { index, bone }
+                    }
+                    Attachment::Particle { particle, bone } => {
+                        let index = self
+                            .particles
+                            .binary_search_by_key(&particle, |p| p.id)
+                            .ok()?;
+                        Parent::Particle { index, bone }
+                    }
+                })
+            });
             self.particles.push(out);
             self.pairs.push(ParticlePair {
                 from: i,
@@ -483,46 +480,36 @@ impl Cache {
 }
 fn geometry(a: &ParticleGeometry, b: &ParticleGeometry, out: &mut ParticleGeometry, t: f32) {
     use ParticleGeometry::*;
-    match (a, b, out) {
-        (Size { value: a, .. }, Size { value: b, .. }, Size { value: out, .. })
-        | (Spiral { value: a, .. }, Spiral { value: b, .. }, Spiral { value: out, .. }) => {
-            *out = vector(*a, *b, t)
-        }
-        (Quad { vertices: a, .. }, Quad { vertices: b, .. }, Quad { vertices: out, .. }) => {
-            for i in 0..4 {
-                out[i] = vector(a[i], b[i], t);
+    // Missing or changed shape data keeps the committed geometry. Interpolate
+    // only the authored visual fields, never widths or dynamics of a held trail.
+    macro_rules! field {
+        ($shape:ident, $field:ident, $blend:expr) => {
+            if let (
+                $shape { $field: left, .. },
+                $shape { $field: right, .. },
+                $shape { $field: dst, .. },
+            ) = (a, b, &mut *out)
+            {
+                *dst = $blend(*left, *right, t);
             }
+        };
+    }
+    field!(Size, value, vector);
+    field!(Spiral, value, vector);
+    field!(BillboardTrail, size, vector);
+    field!(BillboardTrail, radius, scalar);
+    field!(Quad, vertices, |a: [[f32; 3]; 4], b: [[f32; 3]; 4], t| {
+        std::array::from_fn(|i| vector(a[i], b[i], t))
+    });
+    if let (
+        MotionTrail { points: a, .. },
+        MotionTrail { points: b, .. },
+        MotionTrail { points: out, .. },
+    ) = (a, b, out)
+    {
+        for ((p, &from), &to) in out.iter_mut().zip(a).zip(b) {
+            *p = vector(from, to, t);
         }
-        (
-            MotionTrail { points: a, .. },
-            MotionTrail { points: b, .. },
-            MotionTrail { points: out, .. },
-        ) => {
-            for ((p, &from), &to) in out.iter_mut().zip(a).zip(b) {
-                *p = vector(from, to, t);
-            }
-        }
-        (
-            BillboardTrail {
-                size: a,
-                radius: ar,
-                ..
-            },
-            BillboardTrail {
-                size: b,
-                radius: br,
-                ..
-            },
-            BillboardTrail {
-                size: out,
-                radius: r,
-                ..
-            },
-        ) => {
-            *out = vector(*a, *b, t);
-            *r = scalar(*ar, *br, t);
-        }
-        _ => {}
     }
 }
 

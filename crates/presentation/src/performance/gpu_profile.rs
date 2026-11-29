@@ -63,14 +63,9 @@ impl Shared {
     /// latest one and losing results when several callbacks run in one poll.
     pub fn take(&self) -> Sample {
         let mut pending = self.0.lock().unwrap();
-        let frames = std::mem::take(&mut pending.sample.frames);
         Sample {
-            frames,
-            supported: pending.sample.supported,
-            completed: pending.sample.completed,
-            invalid: pending.sample.invalid,
-            skipped: pending.sample.skipped,
-            dropped: pending.sample.dropped,
+            frames: std::mem::take(&mut pending.sample.frames),
+            ..pending.sample
         }
     }
 }
@@ -131,26 +126,33 @@ fn begin(
             device.features().contains(required) && period_ns.is_finite() && period_ns > 0.;
         shared.0.lock().unwrap().sample.supported = Some(supported);
         if supported {
+            use wgpu::BufferUsages as Usage;
             let device = device.wgpu_device();
+            let buffer = |label, size, usage| {
+                device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some(label),
+                    size,
+                    usage,
+                    mapped_at_creation: false,
+                })
+            };
             profiler.gpu = Some(Gpu {
                 queries: device.create_query_set(&wgpu::QuerySetDescriptor {
                     label: Some("resonance/frame-timestamps"),
                     ty: wgpu::QueryType::Timestamp,
                     count: (SLOTS * 2) as u32,
                 }),
-                resolve: device.create_buffer(&wgpu::BufferDescriptor {
-                    label: Some("resonance/frame-query-resolve"),
-                    size: wgpu::QUERY_RESOLVE_BUFFER_ALIGNMENT * SLOTS as u64,
-                    usage: wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC,
-                    mapped_at_creation: false,
-                }),
+                resolve: buffer(
+                    "resonance/frame-query-resolve",
+                    wgpu::QUERY_RESOLVE_BUFFER_ALIGNMENT * SLOTS as u64,
+                    Usage::QUERY_RESOLVE | Usage::COPY_SRC,
+                ),
                 slots: std::array::from_fn(|_| Slot {
-                    readback: device.create_buffer(&wgpu::BufferDescriptor {
-                        label: Some("resonance/frame-query-readback"),
-                        size: 16,
-                        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-                        mapped_at_creation: false,
-                    }),
+                    readback: buffer(
+                        "resonance/frame-query-readback",
+                        16,
+                        Usage::COPY_DST | Usage::MAP_READ,
+                    ),
                     free: Arc::new(AtomicBool::new(true)),
                 }),
                 period_ns,
@@ -193,15 +195,11 @@ fn end(mut profiler: ResMut<Profiler>, shared: Res<Shared>, mut context: RenderC
     };
     let gpu = profiler.gpu.as_ref().unwrap();
     let slot = &gpu.slots[active.slot];
+    let query = (active.slot * 2) as u32;
     let offset = active.slot as u64 * wgpu::QUERY_RESOLVE_BUFFER_ALIGNMENT;
     let encoder = context.command_encoder();
-    encoder.write_timestamp(&gpu.queries, (active.slot * 2 + 1) as u32);
-    encoder.resolve_query_set(
-        &gpu.queries,
-        (active.slot * 2) as u32..(active.slot * 2 + 2) as u32,
-        &gpu.resolve,
-        offset,
-    );
+    encoder.write_timestamp(&gpu.queries, query + 1);
+    encoder.resolve_query_set(&gpu.queries, query..query + 2, &gpu.resolve, offset);
     encoder.copy_buffer_to_buffer(&gpu.resolve, offset, &slot.readback, 0, 16);
     let buffer = slot.readback.clone();
     let free = slot.free.clone();

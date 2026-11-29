@@ -1,7 +1,9 @@
 //! Prepared texture banks and per-instance screen quads in native UI coordinates.
 use super::*;
+use crate::field_view::prediction::Endpoint;
 use anyhow::ensure;
 use bevy::image::ImageFilterMode;
+use resonance_content::input_prompts::{FIELD_BANK_PATH, FIELD_GLYPHS, PANEL_GLYPHS};
 use resonance_content::{
     TextureWrap,
     effect::OverlayArt,
@@ -10,9 +12,13 @@ use resonance_content::{
 };
 use resonance_events::{GameWorld, OverlayKind};
 
+#[derive(Default)]
+struct Slot {
+    size: [u32; 2],
+    surface: Option<Handle<Surface>>,
+}
 struct Bank {
-    sizes: Vec<[u32; 2]>,
-    surfaces: Vec<Option<Handle<Surface>>>,
+    slots: Vec<Slot>,
     controls: bool,
     ending: bool,
 }
@@ -21,9 +27,8 @@ pub(super) struct Artwork {
     banks: BTreeMap<u32, Bank>,
     images: Vec<Handle<Image>>,
     pub layers: Vec<Layer>,
-    pub warm: Vec<Layer>,
     prepared: bool,
-    pub(super) input_atlas: Option<std::sync::Arc<crate::input_icons::Atlas>>,
+    pub(super) input_atlas: Option<Arc<Atlas>>,
 }
 
 pub(crate) struct Change {
@@ -37,11 +42,11 @@ pub(crate) struct Change {
 impl Change {
     pub(crate) fn capture(
         overlays: &BTreeMap<i32, String>,
-        previous: &resonance_content::prepared::Files,
+        previous: &Files,
         snapshot: &mut resonance_content::library::Snapshot,
-        formats: bevy::image::CompressedImageFormats,
+        formats: CompressedImageFormats,
     ) -> Result<Vec<Self>> {
-        use resonance_content::{input_prompts, preparation::ASSET_LIMIT};
+        use resonance_content::preparation::ASSET_LIMIT;
         let mut changes = Vec::new();
         for (&resource, path) in overlays {
             let old = OverlayArt::load(path, |path| previous.read(path))?;
@@ -51,9 +56,7 @@ impl Change {
                 "active overlay slots changed: {path}"
             );
             for (index, (old, new)) in old.textures.into_iter().zip(new.textures).enumerate() {
-                if path == input_prompts::FIELD_BANK_PATH
-                    && !input_prompts::PANEL_GLYPHS.contains(&index)
-                {
+                if path == FIELD_BANK_PATH && !PANEL_GLYPHS.contains(&index) {
                     continue;
                 }
                 ensure!(
@@ -109,126 +112,115 @@ impl Artwork {
             let Some(bank) = self.banks.get_mut(&change.resource) else {
                 continue;
             };
-            bank.sizes[change.index] = change.size;
+            let slot = &mut bank.slots[change.index];
+            slot.size = change.size;
             if change.path.is_none() && change.sampling.is_none() {
                 continue;
             }
-            let Some(mut surface) = bank.surfaces[change.index]
-                .as_ref()
-                .and_then(|id| surfaces.get_mut(id))
+            let Some(mut surface) = slot.surface.as_ref().and_then(|id| surfaces.get_mut(id))
             else {
                 continue;
             };
             if let Some(path) = &change.path {
                 let image = server.load(path.clone());
-                surface.source = image.clone();
-                surface.frame_mask = image.clone();
-                surface.color_mask = image;
+                let sampling = surface.sampling.clone();
+                surface.rebind(&image, &sampling);
             }
             if let Some(descriptor) = &change.sampling {
-                surface.sampling = images.add(Image {
-                    sampler: ImageSampler::Descriptor(descriptor.clone()),
-                    ..default()
-                });
+                surface.sampling = sampling_image(images, descriptor);
             }
         }
+        self.retain_images(surfaces);
+    }
+
+    fn retain_images(&mut self, surfaces: &Assets<Surface>) {
+        let mut seen = BTreeSet::new();
         self.images = self
             .banks
             .values()
-            .flat_map(|bank| bank.surfaces.iter().flatten())
-            .filter_map(|id| surfaces.get(id))
-            .flat_map(|surface| [surface.source.clone(), surface.sampling.clone()])
+            .flat_map(|b| &b.slots)
+            .filter_map(|s| surfaces.get(s.surface.as_ref()?))
+            .flat_map(|s| [&s.source, &s.sampling])
+            .filter(|image| seen.insert(image.id()))
+            .cloned()
             .collect();
     }
-
     pub fn load(
         overlays: &BTreeMap<i32, String>,
         read: impl Fn(&str) -> Result<Vec<u8>>,
         server: &AssetServer,
         materials: &mut Assets<Surface>,
         images: &mut Assets<Image>,
-        inputs: &crate::input_icons::Prepared,
+        inputs: &input_icons::Prepared,
     ) -> Result<Self> {
         let mut banks = BTreeMap::new();
-        let mut loaded = Vec::new();
         let mut samplers: Vec<(ImageSamplerDescriptor, Handle<Image>)> = Vec::new();
-        let mut input_atlas = None;
-        let mut input_surface = None;
+        let mut prompts = None;
         for (&id, path) in overlays {
-            let controls = path == resonance_content::input_prompts::FIELD_BANK_PATH;
-            if controls && input_surface.is_none() {
-                let atlas = inputs.atlas.clone();
-                let image = inputs.image.clone();
-                loaded.push(image.clone());
-                input_surface = Some(materials.add(Surface::plain(image)));
-                input_atlas = Some(atlas);
-            }
+            let controls = path == FIELD_BANK_PATH;
             let art = OverlayArt::load(path, &read)?;
             art.validate()?;
-            let mut surfaces = Vec::new();
-            let mut sizes = Vec::new();
-            if controls {
-                ensure!(
-                    art.textures.len() == resonance_content::input_prompts::FIELD_GLYPHS,
-                    "invalid scripted input bank"
-                );
-            }
+            ensure!(
+                !controls || art.textures.len() == FIELD_GLYPHS,
+                "invalid scripted input bank"
+            );
+            let mut slots = Vec::with_capacity(art.textures.len());
             for (index, texture) in art.textures.iter().enumerate() {
-                if controls && !resonance_content::input_prompts::PANEL_GLYPHS.contains(&index) {
-                    sizes.push([24, 24]);
-                    surfaces.push(input_surface.clone());
+                if controls && !PANEL_GLYPHS.contains(&index) {
+                    let prompt = prompts
+                        .get_or_insert_with(|| materials.add(Surface::plain(inputs.image.clone())));
+                    slots.push(Slot {
+                        size: [24; 2],
+                        surface: Some(prompt.clone()),
+                    });
                     continue;
                 }
                 let Some(texture) = texture else {
-                    surfaces.push(None);
-                    sizes.push([0, 0]);
+                    slots.push(Slot::default());
                     continue;
                 };
-                sizes.push(
-                    texture
-                        .size
-                        .context("overlay bank needs an authored size")?,
-                );
+                let size = texture
+                    .size
+                    .context("overlay bank needs an authored size")?;
                 let descriptor = sampler(&texture.sampler)?;
                 // Equal pixel files can have different native sampling. A tiny
                 // separate sampler image avoids changing a shared image asset.
                 let sampling = match samplers.iter().find(|(s, _)| *s == descriptor) {
                     Some((_, image)) => image.clone(),
                     None => {
-                        let image = images.add(Image {
-                            sampler: ImageSampler::Descriptor(descriptor.clone()),
-                            ..Image::default()
-                        });
+                        let image = sampling_image(images, &descriptor);
                         samplers.push((descriptor, image.clone()));
-                        loaded.push(image.clone());
                         image
                     }
                 };
-                let source: Handle<Image> = server.load(texture.images[0].clone());
-                loaded.push(source.clone());
-                surfaces.push(Some(materials.add(Surface {
+                let source = server.load(texture.images[0].clone());
+                let material = materials.add(Surface {
                     sampling,
                     ..Surface::plain(source)
-                })));
+                });
+                slots.push(Slot {
+                    size,
+                    surface: Some(material),
+                });
             }
             banks.insert(
                 id as u32,
                 Bank {
-                    sizes,
-                    surfaces,
+                    slots,
                     controls,
                     ending: path.starts_with("ui/ending/"),
                 },
             );
         }
-        Ok(Self {
+        let mut art = Self {
             banks,
-            images: loaded,
+            images: Vec::new(),
             layers: Vec::new(),
-            warm: Vec::new(),
             prepared: false,
-            input_atlas,
-        })
+            input_atlas: prompts.map(|_| inputs.atlas.clone()),
+        };
+        art.retain_images(materials);
+        Ok(art)
     }
 
     pub fn images(&self) -> impl Iterator<Item = &Handle<Image>> {
@@ -243,28 +235,27 @@ impl Artwork {
         if self.prepared {
             return;
         }
-        for surface in self
-            .banks
-            .values()
-            .flat_map(|bank| bank.surfaces.iter().flatten())
-        {
-            self.warm.push(allocate(surface.clone(), commands));
+        // Warm one canvas per material and reuse those same entities for
+        // live overlays. Every input glyph shares one prompt atlas.
+        let mut seen = BTreeSet::new();
+        for slot in self.banks.values().flat_map(|bank| &bank.slots) {
+            if let Some(surface) = &slot.surface
+                && seen.insert(surface.id())
+            {
+                self.layers.push(Layer::new(surface.clone(), 2., commands));
+            }
         }
         self.prepared = true;
     }
 
     pub fn despawn(&mut self, world: &mut World) {
-        for layer in self.layers.drain(..).chain(self.warm.drain(..)) {
+        for layer in self.layers.drain(..) {
             world.despawn(layer.entity);
         }
         self.prepared = false;
     }
 
-    fn sample(
-        &self,
-        world: &GameWorld,
-        device: crate::input_icons::PromptDevice,
-    ) -> Result<(Vec<Draw>, Vec<i32>)> {
+    fn sample(&self, world: &GameWorld, device: PromptDevice) -> Result<(Vec<Draw>, Vec<i32>)> {
         ensure!(self.prepared, "field overlays were not prepared");
         let keymap = super::party_keymap(world);
         let mut draws = Vec::new();
@@ -278,7 +269,7 @@ impl Artwork {
                 .with_context(|| format!("uncooked overlay resource {resource:#x}"))?;
             let alpha = overlay.alpha(world.tick);
             let mut emit = |piece, texture: usize, rect, uv, color, scale, depth: f32| {
-                if bank.surfaces.get(texture).is_some_and(Option::is_some)
+                if bank.slots.get(texture).is_some_and(|s| s.surface.is_some())
                     && actor.visible
                     && !actor.appearance.model_hidden
                     && (0. ..=200.).contains(&depth)
@@ -296,49 +287,40 @@ impl Artwork {
             match &overlay.kind {
                 OverlayKind::Sprite(sprite) => {
                     let texture = usize::from(sprite.image);
-                    let size = *bank
-                        .sizes
+                    let slot = bank
+                        .slots
                         .get(texture)
                         .context("overlay texture index is outside its bank")?;
                     let mut color = overlay.rgba.map(|v| f32::from(v) / 255.);
                     color[3] = f32::from(alpha) / 255.;
-                    let rect = centered_rect(overlay.size, size);
+                    let rect = centered_rect(overlay.size, slot.size);
                     let depth = actor.position[2] + sprite.depth as i16 as f32 * sprite.scale[2];
-                    if bank.controls
-                        && !resonance_content::input_prompts::PANEL_GLYPHS.contains(&texture)
-                    {
+                    let mut sprite = |slot, rect, uv| {
+                        emit(
+                            Piece::Sprite(slot),
+                            texture,
+                            rect,
+                            uv,
+                            color,
+                            sprite.scale,
+                            depth,
+                        )
+                    };
+                    if bank.controls && !PANEL_GLYPHS.contains(&texture) {
                         let atlas = self
                             .input_atlas
                             .as_ref()
                             .context("scripted input atlas missing")?;
-                        for (slot, prompt) in crate::input_icons::controller_quads(
+                        let prompts = input_icons::controller_quads(
                             atlas, keymap, texture, rect, true, device,
-                        )?
-                        .into_iter()
-                        .enumerate()
-                        {
-                            let [u, v, w, h] = prompt.uv.map(|v| v as f32);
-                            let [aw, ah] = atlas.size.map(|v| v as f32);
-                            emit(
-                                Piece::Sprite(slot),
-                                texture,
-                                prompt.rect,
-                                [u / aw, v / ah, (u + w) / aw, (v + h) / ah],
-                                color,
-                                sprite.scale,
-                                depth,
-                            );
+                        )?;
+                        for (slot, prompt) in prompts.into_iter().enumerate() {
+                            let uv = glyph_uv(prompt.uv);
+                            let uv = from_fn(|i| uv[i] / atlas.size[i % 2] as f32);
+                            sprite(slot, prompt.rect, uv);
                         }
                     } else {
-                        emit(
-                            Piece::Sprite(0),
-                            texture,
-                            rect,
-                            [0., 0., 255. / 256., 255. / 256.],
-                            color,
-                            sprite.scale,
-                            depth,
-                        );
+                        sprite(0, rect, [0., 0., 255. / 256., 255. / 256.]);
                     }
                 }
                 OverlayKind::LocationCaption { .. } => {
@@ -347,7 +329,7 @@ impl Artwork {
                         "unsupported location caption presentation: {overlay:?}"
                     );
                     resonance_events::caption::frame(
-                        bank.sizes.iter().copied(),
+                        bank.slots.iter().map(|slot| slot.size),
                         world.tick.saturating_sub(overlay.born) as usize,
                         |sprite| {
                             // The controller replaces reveal opacity while fading out.
@@ -357,7 +339,7 @@ impl Artwork {
                                 sprite.texture,
                                 sprite.rect,
                                 sprite.uv,
-                                [1., 1., 1., f32::from(opacity) / 255.],
+                                tint(opacity),
                                 [1.; 3],
                                 actor.position[2],
                             );
@@ -372,17 +354,16 @@ impl Artwork {
     pub fn render(
         &mut self,
         world: &GameWorld,
-        prediction: Option<&mut crate::field_view::Prediction>,
+        prediction: Option<&mut Prediction>,
         commands: &mut Commands,
-        device: crate::input_icons::PromptDevice,
+        device: PromptDevice,
         widescreen: bool,
     ) -> Result<Vec<i32>> {
         let (mut draws, handled) = self.sample(world, device)?;
         if let Some(prediction) = prediction
-            && let Some((mut next, alpha)) = prediction
-                .try_scratch(crate::field_view::prediction::Endpoint::field, |p, a| {
-                    self.sample(&p.events.world, device).map(|(d, _)| (d, a))
-                })
+            && let Some((mut next, alpha)) = prediction.try_scratch(Endpoint::field, |p, a| {
+                self.sample(&p.events.world, device).map(|(d, _)| (d, a))
+            })
         {
             interpolate(&mut draws, &mut next, alpha);
         }
@@ -406,23 +387,20 @@ impl Artwork {
                     [*x, *y] = widescreen_mesh_position([320. + *x, 240. - *y]);
                 }
             }
-            let surface = bank.surfaces[draw.texture].as_ref().unwrap().clone();
+            let surface = bank.slots[draw.texture].surface.as_ref().unwrap();
             if index == self.layers.len() {
                 // All material/vertex-layout combinations were warmed before play.
-                self.layers.push(allocate(surface.clone(), commands));
+                self.layers.push(Layer::new(surface.clone(), 2., commands));
             }
             let layer = &mut self.layers[index];
-            layer.bind(&surface, commands);
+            layer.bind(surface, commands);
             layer.publish_ref(&draw.batch, [1, 1], commands);
-            commands.entity(layer.entity).insert(Transform::from_xyz(
-                0.,
-                0.,
-                2. + index as f32 / (count + 1) as f32,
-            ));
+            let depth = 2. + index as f32 / (count + 1) as f32;
+            commands
+                .entity(layer.entity)
+                .insert(Transform::from_xyz(0., 0., depth));
         }
-        for layer in &mut self.layers[count..] {
-            layer.show(false, commands);
-        }
+        Layer::hide(&mut self.layers[count..], commands);
         Ok(handled)
     }
 }
@@ -433,14 +411,16 @@ fn sampler(source: &Sampler) -> Result<ImageSamplerDescriptor> {
         source.lod.bias == 0. && !source.lod.edge,
         "overlay LOD bias and edge LOD need shader support"
     );
+    use ImageFilterMode::{Linear, Nearest};
     let (min_filter, mipmap_filter, mipmapped) = match source.min_filter {
-        Filter::Nearest => (ImageFilterMode::Nearest, ImageFilterMode::Nearest, false),
-        Filter::Linear => (ImageFilterMode::Linear, ImageFilterMode::Nearest, false),
-        Filter::NearestMipmapNearest => (ImageFilterMode::Nearest, ImageFilterMode::Nearest, true),
-        Filter::LinearMipmapNearest => (ImageFilterMode::Linear, ImageFilterMode::Nearest, true),
-        Filter::NearestMipmapLinear => (ImageFilterMode::Nearest, ImageFilterMode::Linear, true),
-        Filter::LinearMipmapLinear => (ImageFilterMode::Linear, ImageFilterMode::Linear, true),
+        Filter::Nearest => (Nearest, Nearest, false),
+        Filter::Linear => (Linear, Nearest, false),
+        Filter::NearestMipmapNearest => (Nearest, Nearest, true),
+        Filter::LinearMipmapNearest => (Linear, Nearest, true),
+        Filter::NearestMipmapLinear => (Nearest, Linear, true),
+        Filter::LinearMipmapLinear => (Linear, Linear, true),
     };
+    let lod = |value| if mipmapped { f32::from(value) } else { 0. };
     let wrap = |mode| match mode {
         TextureWrap::Clamp => ImageAddressMode::ClampToEdge,
         TextureWrap::Repeat => ImageAddressMode::Repeat,
@@ -451,21 +431,13 @@ fn sampler(source: &Sampler) -> Result<ImageSamplerDescriptor> {
         address_mode_v: wrap(source.wrap[1]),
         min_filter,
         mag_filter: if matches!(source.mag_filter, Filter::Nearest) {
-            ImageFilterMode::Nearest
+            Nearest
         } else {
-            ImageFilterMode::Linear
+            Linear
         },
         mipmap_filter,
-        lod_min_clamp: if mipmapped {
-            f32::from(source.lod.min)
-        } else {
-            0.
-        },
-        lod_max_clamp: if mipmapped {
-            f32::from(source.lod.max)
-        } else {
-            0.
-        },
+        lod_min_clamp: lod(source.lod.min),
+        lod_max_clamp: lod(source.lod.max),
         ..default()
     })
 }
@@ -507,7 +479,7 @@ fn sort(draws: &mut [Draw]) {
 }
 
 fn centered_rect(size: [i32; 2], image: [u32; 2]) -> [f32; 4] {
-    let [width, height] = std::array::from_fn(|i| {
+    let [width, height] = from_fn(|i| {
         if size[i] == -1 {
             image[i] as i32
         } else {
@@ -531,8 +503,7 @@ fn quad(
     scale: [f32; 3],
     angle: f32,
 ) -> Batch {
-    let mut batch = Batch::default();
-    batch.quad(rect, uv, color);
+    let mut batch = Batch::single(rect, uv, color);
     let (sin, cos) = angle.to_radians().sin_cos();
     for vertex in &mut batch.positions {
         let [x, y] = [vertex[0] + 320., 240. - vertex[1]];
@@ -542,8 +513,14 @@ fn quad(
     batch
 }
 
-fn allocate(material: Handle<Surface>, commands: &mut Commands) -> Layer {
-    Layer::new(material, 2., commands)
+fn sampling_image(
+    images: &mut Assets<Image>,
+    descriptor: &ImageSamplerDescriptor,
+) -> Handle<Image> {
+    images.add(Image {
+        sampler: ImageSampler::Descriptor(descriptor.clone()),
+        ..default()
+    })
 }
 
 #[cfg(test)]
@@ -612,11 +589,13 @@ mod tests {
             if prompts::PANEL_GLYPHS.contains(&id) {
                 continue;
             }
-            assert_eq!(bank.sizes[id], [24, 24]);
-            assert_eq!(bank.surfaces[id], bank.surfaces[0]);
+            assert_eq!(bank.slots[id].size, [24, 24]);
+            assert_eq!(bank.slots[id].surface, bank.slots[0].surface);
             assert!(!reads.borrow().contains(&format!("legacy/{id}.ktx2")));
         }
-        let surface = materials.get(bank.surfaces[0].as_ref().unwrap()).unwrap();
+        let surface = materials
+            .get(bank.slots[0].surface.as_ref().unwrap())
+            .unwrap();
         assert_eq!(
             server.get_path(surface.source.id()).unwrap().to_string(),
             prompts::IMAGE_PATH

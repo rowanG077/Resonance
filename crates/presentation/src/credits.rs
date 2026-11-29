@@ -21,30 +21,17 @@ mod named_tests;
 #[path = "credits_tests.rs"]
 mod tests;
 
-struct Draw {
-    batch: Batch,
-    size: [u32; 2],
-    material: Handle<Surface>,
-}
-
 fn surface(image: &Handle<Image>, opaque: bool) -> Surface {
     Surface {
-        source: image.clone(),
-        sampling: image.clone(),
-        frame_mask: image.clone(),
-        color_mask: image.clone(),
-        coverage: default(),
-        interpolation: UiInterpolation::Center,
         opaque,
-        additive: false,
-        texture_effect: default(),
+        ..Surface::plain(image.clone())
     }
 }
 
 pub(super) struct Artwork {
     manifest: Manifest,
     images: Vec<Handle<Image>>,
-    draws: Vec<Draw>,
+    draws: Vec<(Handle<Surface>, [u32; 2], Batch)>,
     audio: Audio,
     background: Option<StreamReader>,
     pub layers: Vec<Layer>,
@@ -114,47 +101,36 @@ impl Prepared {
         materials: &mut Assets<Surface>,
         image_assets: &mut Assets<Image>,
     ) -> Artwork {
-        let Self {
-            manifest,
-            batches,
-            pictures,
-            audio,
-            background,
-        } = self;
-        let font = &field.font;
-        let mut images = Vec::new();
-        let mut surfaces = Vec::new();
-        for picture in pictures {
-            let image = image_assets.add(picture);
-            surfaces.push(materials.add(surface(&image, false)));
-            images.push(image);
-        }
+        let font_size = [field.font.width, field.font.height];
         let black = materials.add(surface(field.font_image(), true));
-        let draws = batches
+        let font = field.dialogue.surfaces[FONT_ATLAS].clone();
+        let images: Vec<_> = self
+            .pictures
             .into_iter()
-            .enumerate()
-            .map(|(i, batch)| Draw {
-                batch,
-                size: if i < 2 {
-                    [font.width, font.height]
-                } else {
-                    let picture = &manifest.pictures[i - 2];
-                    [picture.width, picture.height]
-                },
-                material: match i {
-                    0 => black.clone(),
-                    1 => field.dialogue.surfaces[FONT_ATLAS].clone(),
-                    _ => surfaces[i - 2].clone(),
-                },
-            })
-            .filter(|draw| !draw.batch.is_empty())
+            .map(|image| image_assets.add(image))
+            .collect();
+        let pictures = images
+            .iter()
+            .zip(&self.manifest.pictures)
+            .map(|(image, spec)| {
+                (
+                    materials.add(surface(image, false)),
+                    [spec.width, spec.height],
+                )
+            });
+        let draws = [(black, font_size), (font, font_size)]
+            .into_iter()
+            .chain(pictures)
+            .zip(self.batches)
+            .filter(|(_, batch)| !batch.is_empty())
+            .map(|((material, size), batch)| (material, size, batch))
             .collect();
         Artwork {
-            manifest,
+            manifest: self.manifest,
             images,
             draws,
-            audio,
-            background,
+            audio: self.audio,
+            background: self.background,
             layers: Vec::new(),
         }
     }
@@ -166,15 +142,12 @@ impl Artwork {
     }
 
     pub fn prepare(&mut self, commands: &mut Commands) {
-        if !self.layers.is_empty() {
-            return;
-        }
-        for (i, draw) in self.draws.drain(..).enumerate() {
+        for (i, (material, size, batch)) in self.draws.drain(..).enumerate() {
             self.layers.push(Layer::with_batch(
-                draw.material,
+                material,
                 UI_DEPTH + i as f32,
-                draw.batch,
-                draw.size,
+                batch,
+                size,
                 commands,
             ));
         }
@@ -250,20 +223,14 @@ impl Background {
         let material = world
             .resource_mut::<Assets<Surface>>()
             .add(surface(&texture, true));
-        let mut batch = Batch::default();
-        batch.quad(
+        let batch = Batch::single(
             [0., 0., WIDTH as f32, HEIGHT as f32],
             [0., 0., w as f32, h as f32],
             [1.; 4],
         );
         let mut commands = world.commands();
-        let movie = Layer::with_batch(
-            material.clone(),
-            UI_DEPTH + 0.5,
-            batch,
-            [w, h],
-            &mut commands,
-        );
+        let depth = UI_DEPTH + 0.5;
+        let movie = Layer::with_batch(material.clone(), depth, batch, [w, h], &mut commands);
         // Draw above the text and all (u8-indexed) picture layers.
         let trim = Layer::new(material, UI_DEPTH + 258., &mut commands);
         Ok(Self {
@@ -352,20 +319,22 @@ fn layout(
 ) -> Result<Vec<Batch>> {
     let program = &manifest.program;
     let [width, height] = program.style.glyph_size.map(f32::from);
-    let advance = |c: char| -> Result<f32> {
-        if program.style.movie_column_x.is_some()
-            && let Some(&advance) = widths.get(&c)
-        {
-            return Ok((f32::from(advance) * width / 48.).trunc());
-        }
-        Ok(font
+    let glyph = |c: char| -> Result<_> {
+        let glyph = font
             .glyphs
             .get(&c)
-            .with_context(|| format!("uncooked credits glyph {c:?}"))?
-            .advance as f32
-            * width
-            / height)
+            .with_context(|| format!("uncooked credits glyph {c:?}"))?;
+        let crop = program
+            .style
+            .movie_column_x
+            .and_then(|_| widths.get(&c).copied());
+        let step = crop.map_or(glyph.advance as f32 * width / height, |pixels| {
+            (f32::from(pixels) * width / 48.).trunc()
+        });
+        let cell = if crop.is_some() { step } else { width };
+        Ok((step, cell, dialogue_uv(glyph.rect, crop)))
     };
+    let tint = program.style.color.map(|v| f32::from(v) / 255.);
     let mut batches = vec![Batch::default(); 2 + manifest.pictures.len()];
     batches[0].quad(
         [0., 0., WIDTH as f32, HEIGHT as f32],
@@ -378,21 +347,8 @@ fn layout(
         match op {
             Operation::Text { text } => {
                 for c in text.chars() {
-                    let glyph = font
-                        .glyphs
-                        .get(&c)
-                        .with_context(|| format!("uncooked credits glyph {c:?}"))?;
-                    let step = advance(c)?;
-                    let crop = program
-                        .style
-                        .movie_column_x
-                        .and_then(|_| widths.get(&c).copied());
-                    let cell = if crop.is_some() { step } else { width };
-                    batches[1].quad(
-                        [x, y, x + cell, y + height],
-                        dialogue_uv(glyph.rect, crop),
-                        program.style.color.map(|v| f32::from(v) / 255.),
-                    );
+                    let (step, cell, uv) = glyph(c)?;
+                    batches[1].quad(bounds([x, y, cell, height]), uv, tint);
                     x += step;
                 }
             }
@@ -404,7 +360,7 @@ fn layout(
                     match op {
                         Operation::Text { text } => {
                             for c in text.chars() {
-                                length += advance(c)?;
+                                length += glyph(c)?.0;
                             }
                         }
                         Operation::Tab => length += f32::from(program.style.tab_width),

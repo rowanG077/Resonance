@@ -143,12 +143,20 @@ impl State<'_> {
     }
 }
 
+pub(super) fn visibility(show: bool) -> Visibility {
+    if show {
+        Visibility::Inherited
+    } else {
+        Visibility::Hidden
+    }
+}
 pub(super) struct FieldPlugin;
 #[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
 pub(super) struct FieldPreparation;
 impl Plugin for FieldPlugin {
     fn build(&self, app: &mut App) {
         prediction::install(app);
+        schedule_controls(app, gather_controls);
         app.add_plugins(FieldRendering)
             .init_resource::<Controls>()
             .add_systems(
@@ -157,18 +165,6 @@ impl Plugin for FieldPlugin {
                     .after(super::movie::update)
                     .after(load_live)
                     .run_if(super::battle::field_presenting),
-            )
-            .add_systems(
-                PreUpdate,
-                gather_controls
-                    .after(bevy::input::InputSystems)
-                    .run_if(not(resource_exists::<super::saves::ScenarioInput>)),
-            )
-            .add_systems(
-                FixedPreUpdate,
-                gather_controls
-                    .after(bevy::input::InputSystems)
-                    .run_if(resource_exists::<super::saves::ScenarioInput>),
             )
             .add_systems(
                 FixedUpdate,
@@ -213,7 +209,8 @@ impl Plugin for FieldPlugin {
 struct FieldRendering;
 impl Plugin for FieldRendering {
     fn build(&self, app: &mut App) {
-        app.init_resource::<super::field_weapons::EquipmentCache>();
+        use super::{field_animation as animation, field_pose as model, field_weapons as weapons};
+        app.init_resource::<weapons::EquipmentCache>();
         super::field_ui::install(app);
         super::materials::install(app);
         super::sparse_animation::affine::install(app);
@@ -227,63 +224,44 @@ impl Plugin for FieldRendering {
             .init_resource::<Applied>()
             .add_systems(
                 PostUpdate,
-                (super::field_model_particles::sync, camera, panorama::render)
-                    .chain()
-                    .after(super::field_animation::sample)
-                    .before(super::field_animation::face_camera)
-                    // The loading cover and scene fades scale the brightness
-                    // this publishes.
-                    .before(super::loading::black_hold)
-                    .run_if(field_art_ready)
-                    .run_if(has_session)
-                    .run_if(super::battle::field_presenting),
-            )
-            .add_systems(
-                PostUpdate,
-                pose.before(super::field_animation::sample)
-                    .run_if(field_art_ready)
-                    .run_if(has_session)
-                    .run_if(super::battle::field_presenting),
-            )
-            .add_systems(
-                PostUpdate,
-                sample_poses()
-                    .before(super::field_animation::face_camera)
-                    .run_if(field_art_ready)
-                    .run_if(has_session)
-                    .run_if(super::battle::field_presenting),
-            )
-            .add_systems(
-                PostUpdate,
                 (
-                    super::field_animation::face_camera,
-                    super::field_pose::bones,
-                    super::secondary_motion::apply,
                     (
-                        super::field_animation::prepare_prediction,
-                        super::field_weapons::render,
-                        super::field_weapons::physics_endpoints(),
-                        super::field_animation::present::<false>,
-                        super::field_pose::attachments,
-                        super::field_weapons::present(),
+                        pose,
+                        sample_poses(),
+                        super::field_model_particles::sync,
+                        camera,
+                        panorama::render,
                     )
-                        .chain(),
-                    super::field_weapons::strings,
-                    super::field_weapons::publish,
-                    super::field_pose::finish_models,
-                    shadows::pose,
-                    super::field_effects::render,
-                    fog,
-                    water::render,
-                    actor_layers,
-                    ui,
+                        .chain()
+                        // The loading cover and scene fades scale this brightness.
+                        .before(super::loading::black_hold),
+                    (
+                        animation::face_camera,
+                        model::bones,
+                        super::secondary_motion::apply,
+                        animation::prepare_prediction,
+                        weapons::render,
+                        weapons::physics_endpoints(),
+                        animation::present::<false>,
+                        model::attachments,
+                        weapons::present(),
+                        weapons::strings,
+                        weapons::publish,
+                        model::finish_models,
+                        shadows::pose,
+                        super::field_effects::render,
+                        fog,
+                        water::render,
+                        actor_layers,
+                        ui,
+                    )
+                        .chain()
+                        // Publish rewritten effect/shadow meshes before render
+                        // extraction sees their newly visible entities.
+                        .before(bevy::asset::AssetEventSystems)
+                        .before(bevy::transform::TransformSystems::Propagate),
                 )
                     .chain()
-                    .after(super::field_animation::sample)
-                    // Publish rewritten effect/shadow meshes before render
-                    // extraction sees their newly visible entities.
-                    .before(bevy::asset::AssetEventSystems)
-                    .before(bevy::transform::TransformSystems::Propagate)
                     .run_if(field_art_ready)
                     .run_if(has_session)
                     .run_if(super::battle::field_presenting),
@@ -305,17 +283,17 @@ fn field_art_ready(art: Option<Res<Art>>) -> bool {
     art.is_some_and(|art| art.ready)
 }
 
+// Battle return can remove actors after Update's preparation. Reconcile
+// render entities before evaluating the resumed pose.
 fn sample_poses() -> bevy::ecs::schedule::ScheduleConfigs<bevy::ecs::system::ScheduleSystem> {
     (
-        // Battle return can remove actors after Update's scene preparation.
-        // Reconcile render entities before any resumed pose evaluation.
-        retire_instances.run_if(resource_exists::<Art>),
-        shadows::sync.run_if(resource_exists::<Art>),
-        super::field_animation::sample.run_if(resource_exists::<Art>),
+        retire_instances,
+        shadows::sync,
+        super::field_animation::sample,
     )
         .chain()
+        .run_if(resource_exists::<Art>)
 }
-
 fn scene_systems() -> bevy::ecs::schedule::ScheduleConfigs<bevy::ecs::system::ScheduleSystem> {
     (
         prediction::update,
@@ -570,27 +548,6 @@ impl Art {
     pub(super) fn shadow_binding(&self) -> Option<(Handle<Mesh>, Handle<TitleSurface>)> {
         self.shadows.binding()
     }
-    pub(super) fn secondary_parts(&self, resource: u32) -> impl Iterator<Item = usize> + '_ {
-        self.models
-            .get(&resource)
-            .into_iter()
-            .flatten()
-            .enumerate()
-            .filter(|(_, part)| part.spec.secondary_motion.has_active_chains())
-            .map(|(index, _)| index)
-    }
-    pub(super) fn has_mouth(&self, resource: u32) -> bool {
-        self.models
-            .get(&resource)
-            .and_then(|parts| parts.first())
-            .and_then(|part| part.spec.appearance.as_ref())
-            .is_some_and(|a| a.mouth.is_some())
-    }
-    pub(super) fn has_eyes(&self, resource: u32) -> bool {
-        self.models
-            .get(&resource)
-            .is_some_and(|parts| parts.iter().any(|part| part.has_eye_material))
-    }
 }
 
 pub(super) fn shadow_diagnostic(world: &mut World) -> serde_json::Value {
@@ -649,10 +606,20 @@ pub(super) fn save_point_diagnostic(world: &World) -> serde_json::Value {
     }).collect::<Vec<_>>())
 }
 
+pub(super) fn retire_models<M: Component>(world: &mut World) {
+    let roots: Vec<_> = world
+        .query_filtered::<Entity, With<M>>()
+        .iter(world)
+        .collect();
+    for root in roots {
+        world.despawn(root);
+    }
+}
+
 /// A warm restart keeps meshes, clips, textures and compiled materials alive.
 pub(super) fn reset_live(world: &mut World) {
     super::field_weapons::retire(world);
-    super::field_model_particles::retire(world);
+    retire_models::<super::field_model_particles::Part>(world);
     if let Some(mut art) = world.get_resource_mut::<Art>() {
         art.retaining_output = false;
         art.model_revision = Arc::new(());
@@ -737,7 +704,7 @@ pub(super) fn retire_live(world: &mut World) {
         for entity in std::mem::take(&mut art.instances).into_values().flatten() {
             world.despawn(entity);
         }
-        super::field_model_particles::retire(world);
+        retire_models::<super::field_model_particles::Part>(world);
         ui.despawn(world);
         effects.despawn(world);
         art.retaining_output = false;
@@ -833,21 +800,58 @@ fn load_live(
     controls.clear_actions();
 }
 
+pub(super) fn schedule_controls<M>(
+    app: &mut App,
+    system: impl IntoScheduleConfigs<bevy::ecs::system::ScheduleSystem, M> + Copy,
+) {
+    let replay = resource_exists::<super::saves::ScenarioInput>;
+    app.add_systems(
+        PreUpdate,
+        system.after(bevy::input::InputSystems).run_if(not(replay)),
+    )
+    .add_systems(
+        FixedPreUpdate,
+        system.after(bevy::input::InputSystems).run_if(replay),
+    );
+}
+
+#[derive(SystemParam)]
+pub(super) struct Devices<'w, 's> {
+    keys: Res<'w, ButtonInput<KeyCode>>,
+    pub pads: Query<'w, 's, &'static Gamepad>,
+    previous: Local<'s, BTreeSet<resonance_content::input::PhysicalInput>>,
+}
+impl Devices<'_, '_> {
+    pub fn read(&mut self) -> crate::input::PhysicalState {
+        use crate::input::PhysicalState;
+        let mut physical = PhysicalState::keyboard(&self.keys);
+        for pad in &self.pads {
+            physical.merge(&PhysicalState::gamepad(pad));
+        }
+        physical.track_edges(&mut self.previous);
+        physical
+    }
+}
+impl crate::input::PhysicalState {
+    pub(super) fn orders(&self, map: &resonance_content::input::Keymap) -> Vec2 {
+        use resonance_content::input::StandardAction::*;
+        let down = |action| f32::from(self.down(map, action));
+        Vec2::new(
+            down(OrderRight) - down(OrderLeft),
+            down(OrderUp) - down(OrderCancel),
+        )
+    }
+}
 pub(super) fn gather_controls(
-    (input, pads): (Res<ButtonInput<KeyCode>>, Query<&Gamepad>),
+    mut devices: Devices,
     mut controls: ResMut<Controls>,
     testing: Option<Res<super::testing::Controls>>,
     mut session: Option<ResMut<super::new_game::Session>>,
     mut title: Option<ResMut<super::saves::title::TitleMenu>>,
     preferences: Option<Res<super::config::Preferences>>,
-    mut previous_inputs: Local<std::collections::BTreeSet<resonance_content::input::PhysicalInput>>,
 ) {
     use resonance_content::input::StandardAction as A;
-    let mut physical = crate::input::PhysicalState::keyboard(&input);
-    for pad in &pads {
-        physical.merge(&crate::input::PhysicalState::gamepad(pad));
-    }
-    physical.track_edges(&mut previous_inputs);
+    let physical = devices.read();
     if testing.is_some_and(|c| c.paused || c.skipping) {
         *controls = Controls::default();
         return;
@@ -899,13 +903,8 @@ pub(super) fn gather_controls(
     controls.input.position_pressed[0] |= preview.x < -0.5 && previous_x >= -0.5;
     controls.input.position_pressed[1] |= preview.x > 0.5 && previous_x <= 0.5;
     controls.input.preview_direction = preview.to_array();
-    let digital = Vec2::new(
-        f32::from(physical.down(&map, A::OrderRight))
-            - f32::from(physical.down(&map, A::OrderLeft)),
-        f32::from(physical.down(&map, A::OrderUp)) - f32::from(physical.down(&map, A::OrderCancel)),
-    );
     let previous_direction = controls.input.direction;
-    controls.input.direction = (physical.movement(&map) + digital)
+    controls.input.direction = (physical.movement(&map) + physical.orders(&map))
         .clamp_length_max(1.)
         .to_array();
     let mut held = Buttons::default();
@@ -1173,82 +1172,72 @@ fn ui(
         .map(|session| &session.0)
         .or_else(|| live.as_ref().map(|session| session.field()))
         .expect("field UI session");
+    use Request::*;
+    let world = &field.events.world;
     if !art.ready(&images) {
-        if field
-            .events
-            .world
+        if world
             .damage_numbers
             .samples(field.events.tick())
             .next()
             .is_some()
         {
-            applied.loading(Request::FieldDamage);
+            applied.loading(FieldDamage);
         }
         if field.menu_is_open() {
-            applied.loading(Request::Menu);
+            applied.loading(Menu);
         }
-        for &id in field.events.world.overlays.keys() {
-            applied.loading(Request::Overlay(id));
-            applied.loading(Request::Actor(id, 0));
+        for &id in world.overlays.keys() {
+            applied.record([Overlay(id), Actor(id, 0)], false);
         }
-        for &slot in field.events.world.dialogue.keys() {
-            applied.loading(Request::Dialogue(slot));
-            applied.loading(Request::Choice(slot));
+        for &slot in world.dialogue.keys() {
+            applied.record([Dialogue(slot), Choice(slot)], false);
         }
         return;
     }
-    art.attached_positions = roots
-        .iter()
-        .filter(|(_, part, _)| {
-            part.part == 0
-                && field
-                    .events
-                    .world
-                    .field_model_actor(part.actor)
-                    .is_some_and(|actor| actor.attachment.is_some())
-        })
-        .filter_map(|(root, part, _)| {
-            transforms
-                .compute_global_transform(root)
-                .ok()
-                .map(|transform| (part.actor, transform.translation()))
-        })
-        .collect();
-    let heads = roots
-        .iter()
+    let position = |entity| {
+        transforms
+            .compute_global_transform(entity)
+            .ok()
+            .map(|t| t.translation())
+    };
+    art.attached_positions.clear();
+    let mut heads = BTreeMap::new();
+    for (root, part, rig) in &roots {
+        if part.part != 0 {
+            continue;
+        }
+        let id = part.actor;
+        if world
+            .field_model_actor(id)
+            .is_some_and(|a| a.attachment.is_some())
+            && let Some(at) = position(root)
+        {
+            art.attached_positions.insert(id, at);
+        }
         // A streamed actor's bind pose is not the dialogue attachment pose.
         // Sample this tick's animation before retaining the attachment height.
-        .filter(|(_, part, rig)| part.part == 0 && rig.sampled)
-        .filter_map(|(root, part, _)| {
-            children
+        let is_head = |&entity: &Entity| {
+            names
+                .get(entity)
+                .is_ok_and(|n| n.as_str().starts_with("head"))
+        };
+        if rig.sampled
+            && let Some(at) = children
                 .iter_descendants(root)
-                .find(|&entity| {
-                    names
-                        .get(entity)
-                        .is_ok_and(|name| name.as_str().starts_with("head"))
-                })
-                .and_then(|entity| {
-                    transforms
-                        .compute_global_transform(entity)
-                        .ok()
-                        .map(|pose| pose.translation())
-                })
-                .map(|position| (part.actor, position))
-        })
-        .collect();
-    match art.render_overlays(
-        &field.events.world,
-        prediction.as_deref_mut(),
-        &mut commands,
-    ) {
+                .find(is_head)
+                .and_then(position)
+        {
+            heads.insert(id, at);
+        }
+    }
+    match art.render_overlays(world, prediction.as_deref_mut(), &mut commands) {
         Ok(handled) => {
             for id in handled {
-                applied.ack(Request::Overlay(id));
-                applied.ack(Request::Actor(id, 0));
+                applied.record([Overlay(id), Actor(id, 0)], true);
             }
         }
-        Err(error) => {
-            if !failures.skip("field overlay rendering", error) {
+        Err(e) => {
+            if !failures.skip("field overlay rendering", e) {
                 return;
             }
         }
@@ -1264,12 +1253,9 @@ fn ui(
         &images,
         &server,
     ) {
-        Ok(true) => {
-            if field.menu_is_open() {
-                applied.ack(Request::Menu);
-            }
-        }
-        Ok(false) => applied.loading(Request::Menu),
+        Ok(true) if field.menu_is_open() => applied.ack(Menu),
+        Ok(true) => {}
+        Ok(false) => applied.loading(Menu),
         Err(error) => {
             let field = checkpoint
                 .as_mut()
@@ -1280,25 +1266,21 @@ fn ui(
             return;
         }
     }
-    match art.render_skit(
-        field,
+    let skit = art.render_skit(
+        crate::field_ui::Source::Field(field),
         prediction.as_deref(),
         &mut commands,
         &mut images,
         &mut materials,
         &server,
-    ) {
-        Ok(true) => {}
-        Ok(false) => {
-            applied.loading(Request::Skit);
-            return;
-        }
-        Err(error) => {
-            failures.fatal("field skit rendering", error);
-            return;
-        }
+    );
+    let Some(ready) = failures.require("field skit rendering", skit) else {
+        return;
+    };
+    if !ready {
+        return applied.loading(Skit);
     }
-    match art.render(
+    if let Err(error) = art.render(
         field,
         credits.as_deref_mut(),
         prediction.as_deref_mut(),
@@ -1306,34 +1288,27 @@ fn ui(
         &mut commands,
         &mut materials,
     ) {
-        Err(error) => {
-            failures.skip("field dialogue rendering", error);
+        failures.skip("field dialogue rendering", error);
+        return;
+    }
+    if art.damage_visible() {
+        applied.ack(FieldDamage);
+    }
+    if field.active_skit.is_some() {
+        applied.ack(Skit);
+    }
+    let (world, dialogue) = field.dialogue_scene();
+    for (&slot, request) in &world.dialogue {
+        if !request.operation.is_pending() {
+            continue;
         }
-        Ok(()) => {
-            if art.damage_visible() {
-                applied.ack(Request::FieldDamage);
-            }
-            if field.active_skit.is_some() {
-                applied.ack(Request::Skit);
-            }
-            let (world, dialogue) = field.dialogue_scene();
-            for (&slot, request) in &world.dialogue {
-                if !request.operation.is_pending() {
-                    continue;
-                }
-                if request.opening_actor.is_some() {
-                    applied.ack(Request::Dialogue(slot));
-                } else if dialogue
-                    .get(&slot)
-                    .is_some_and(|p| !p.closed && p.operation.id() == request.operation.id())
-                {
-                    applied.ack(Request::Dialogue(slot));
-                    applied.ack(Request::Choice(slot));
-                } else {
-                    applied.loading(Request::Dialogue(slot));
-                    applied.loading(Request::Choice(slot));
-                }
-            }
+        if request.opening_actor.is_some() {
+            applied.ack(Dialogue(slot));
+        } else {
+            let ready = dialogue
+                .get(&slot)
+                .is_some_and(|p| !p.closed && p.operation.id() == request.operation.id());
+            applied.record([Dialogue(slot), Choice(slot)], ready);
         }
     }
 }
@@ -1443,12 +1418,7 @@ fn load_costumes(
             && !art.models.contains_key(&actor.resource)
             && !art.failed_models.contains(&actor.resource)
         {
-            let parts = actor
-                .parts
-                .iter()
-                .cloned()
-                .map(|part| Part::load(part, &server, &art.loads))
-                .collect();
+            let parts = Part::group(&actor.parts, &server, &art.loads);
             art.models.insert(actor.resource, parts);
             art.begin_model_load(&resident);
         }
@@ -1497,14 +1467,7 @@ fn load_art_selected(
 ) -> Art {
     let loads = super::loading::LoadTasks::default();
     let models = model_parts(manifest, include)
-        .map(|(resource, parts)| {
-            let parts = parts
-                .iter()
-                .cloned()
-                .map(|part| Part::load(part, server, &loads))
-                .collect();
-            (resource, parts)
-        })
+        .map(|(resource, parts)| (resource, Part::group(parts, server, &loads)))
         .collect();
     Art {
         cache: Weak::new(),
@@ -1744,24 +1707,19 @@ fn instances(
             .enumerate()
             .flat_map(|(index, part)| (0..passes).map(move |pass| (index, part, pass)))
             .map(|(index, part, pass)| {
-                let materials = part
-                    .surfaces()
-                    .zip(&part.spec.materials)
-                    .map(|(mut surface, spec)| {
-                        // Field lighting and tint are applied by the pose system.
-                        surface.additive_light = false;
-                        surface.tint = Vec4::ONE;
-                        if !art.unlit {
-                            surface.toon_ramp = art.toon_ramp_for(resource, index, spec, None);
-                        }
-                        if save_point {
-                            surface.blend = Some(Blend::Additive);
-                            // The circle's translucent shell is visible from both sides.
-                            surface.cull = resonance_content::CullFace::None;
-                        }
-                        surfaces.add(surface)
-                    })
-                    .collect();
+                let materials = part.field_materials(&mut surfaces, |surface, spec| {
+                    // Field lighting and tint are applied by the pose system.
+                    surface.additive_light = false;
+                    surface.tint = Vec4::ONE;
+                    if !art.unlit {
+                        surface.toon_ramp = art.toon_ramp_for(resource, index, spec, None);
+                    }
+                    if save_point {
+                        surface.blend = Some(Blend::Additive);
+                        // The circle's translucent shell is visible from both sides.
+                        surface.cull = resonance_content::CullFace::None;
+                    }
+                });
                 let mut actor_part = ActorPart::new(id, actor, index, pass, materials);
                 let (root, model) = part.spawn(&mut commands, Transform::default());
                 if index == 0 {
@@ -1786,17 +1744,16 @@ fn instances(
 }
 
 fn retire_instances(mut commands: Commands, mut art: ResMut<Art>, session: State) {
-    let removed: Vec<_> = art
-        .instances
-        .keys()
-        .filter(|id| !session.get().events.world.actors.contains_key(id))
-        .copied()
-        .collect();
-    for id in removed {
-        for entity in art.instances.remove(&id).unwrap() {
+    let actors = &session.get().events.world.actors;
+    art.instances.retain(|id, entities| {
+        if actors.contains_key(id) {
+            return true;
+        }
+        for &entity in entities.iter() {
             commands.entity(entity).despawn();
         }
-    }
+        false
+    });
 }
 /// Authored root placement shared by committed and speculative presentation.
 /// An echo retains its own snapshot even when its old slot expires.

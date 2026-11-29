@@ -70,91 +70,77 @@ pub(super) fn shadows(
 }
 
 pub(super) fn validate(declaration: &Declaration) -> Result<()> {
-    if let Declaration::ModelParticle { visual, .. } = declaration {
-        ensure!(
-            visual.blend <= 2,
-            "model particle blend {} is unsupported",
-            visual.blend
-        );
+    use ParticleShape::*;
+    let (kind, blend) = match declaration {
+        Declaration::ModelParticle { visual, .. } => ("model particle", visual.blend),
+        _ => ("particle", declaration.particle_visual()?.blend),
+    };
+    ensure!(blend <= 2, "{kind} blend {blend} is unsupported");
+    if matches!(declaration, Declaration::ModelParticle { .. }) {
         return Ok(());
     }
     let visual = declaration.particle_visual()?;
-    let template = declaration.template()?;
-    ensure!(
-        visual.blend <= 2,
-        "particle blend {} is unsupported",
-        visual.blend
-    );
-    match &visual.geometry {
-        ParticleShape::Unsupported { reason } => bail!("{reason}"),
-        ParticleShape::Ring { segments, .. }
-        | ParticleShape::Disc { segments, .. }
-        | ParticleShape::Shell { segments, .. } => {
-            ensure!(*segments > 0, "particle has no geometry segments");
+    let state = &declaration.template()?.state;
+    let segmented = state.geometry_count > 0;
+    let single = visual.copies == 0;
+    let segments = |count| {
+        ensure!(count > 0, "particle has no geometry segments");
+        Ok(())
+    };
+    let panels = |layout| {
+        ensure!(
+            !matches!(layout, UvLayout::AlternatingHalves { panels_per_half: 0 }),
+            "particle UV layout has no panels per half"
+        );
+        Ok(())
+    };
+    match visual.geometry {
+        Unsupported { ref reason } => bail!("{reason}"),
+        Ring {
+            segments: n,
+            uv_layout,
+            ..
         }
-        ParticleShape::Sphere { columns } | ParticleShape::Hemisphere { columns } => {
-            ensure!(*columns > 0, "sphere has no columns")
+        | Shell {
+            segments: n,
+            uv_layout,
+            ..
+        } => {
+            segments(n)?;
+            panels(uv_layout)?;
         }
-        ParticleShape::VertexQuad { copy_axis, .. } => {
-            ensure!(*copy_axis < 3, "invalid particle copy axis")
+        Disc { segments: n, .. } => segments(n)?,
+        Sphere { columns } | Hemisphere { columns } => {
+            ensure!(columns > 0, "sphere has no columns")
         }
-        ParticleShape::Ribbon { depth } => {
-            let valid = match template.state.geometry {
+        VertexQuad { copy_axis, .. } => ensure!(copy_axis < 3, "invalid particle copy axis"),
+        Ribbon { depth } => {
+            let valid = match state.geometry {
                 ParticleGeometry::Ribbon { jitter, .. } => jitter >= 0.,
                 ParticleGeometry::MotionTrail { .. } => !depth && !visual.ground_relative,
                 _ => false,
             };
-            ensure!(valid && visual.copies == 0, "invalid ribbon geometry");
+            ensure!(valid && single, "invalid ribbon geometry");
+            segments(state.geometry_count)?;
         }
-        ParticleShape::TriangleBand | ParticleShape::SquareBand => {
-            ensure!(
-                matches!(template.state.geometry, ParticleGeometry::Size { .. })
-                    && visual.copies == 0,
-                "invalid polygon band geometry"
-            );
+        TriangleBand | SquareBand => {
+            let sized = matches!(state.geometry, ParticleGeometry::Size { .. });
+            ensure!(sized && single, "invalid polygon band geometry");
         }
-        ParticleShape::RadialQuads { .. } => {
-            ensure!(
-                template.state.geometry_count > 0 && visual.copies == 0,
-                "invalid radial quad geometry"
-            );
-        }
-        ParticleShape::Spiral {
+        RadialQuads { .. } => ensure!(segmented && single, "invalid radial quad geometry"),
+        Spiral {
             radius_step,
             segment_offset,
             steps_per_segment,
-            ..
+            uv_layout,
         } => {
-            ensure!(
-                *steps_per_segment > 0
-                    && radius_step.is_finite()
-                    && segment_offset.iter().all(|v| v.is_finite()),
-                "invalid spiral geometry"
-            );
+            let finite = radius_step.is_finite() && segment_offset.iter().all(|v| v.is_finite());
+            ensure!(steps_per_segment > 0 && finite, "invalid spiral geometry");
+            panels(uv_layout)?;
+            segments(state.geometry_count)?;
         }
-        _ => {}
-    }
-    if let ParticleShape::Ring { uv_layout, .. }
-    | ParticleShape::Shell { uv_layout, .. }
-    | ParticleShape::Spiral { uv_layout, .. } = &visual.geometry
-        && let UvLayout::AlternatingHalves { panels_per_half } = uv_layout
-    {
-        ensure!(
-            *panels_per_half > 0,
-            "particle UV layout has no panels per half"
-        );
-    }
-    if matches!(
-        visual.geometry,
-        ParticleShape::Orbit
-            | ParticleShape::BillboardTrail
-            | ParticleShape::Spiral { .. }
-            | ParticleShape::Ribbon { .. }
-    ) {
-        ensure!(
-            template.state.geometry_count > 0,
-            "particle has no geometry segments"
-        );
+        Orbit | BillboardTrail => segments(state.geometry_count)?,
+        Quad | NoDraw => {}
     }
     Ok(())
 }
@@ -172,18 +158,13 @@ pub(super) fn particle(
         declaration.template()?.owner_bone.is_some() == bone_world.is_some(),
         "particle owner bone is not bound"
     );
-    fill_geometry(
-        data,
-        &particle.state,
-        declaration,
-        if bone_world.is_some() {
-            0.
-        } else {
-            particle.heading
-        },
-        Uv::particle(particle, texture_size),
-        camera,
-    )?;
+    let heading = if bone_world.is_some() {
+        0.
+    } else {
+        particle.heading
+    };
+    let uv = Uv::particle(particle, texture_size);
+    fill_geometry(data, &particle.state, declaration, heading, uv, camera)?;
     if data.is_empty() {
         return Ok(());
     }
@@ -395,11 +376,7 @@ fn fill_geometry(
         }
         Sphere { columns } | Hemisphere { columns } => {
             let hemisphere = matches!(p.geometry, Hemisphere { .. });
-            let first_row = if hemisphere {
-                SPHERE_LATITUDE_BANDS / 2
-            } else {
-                0
-            };
+            let first_row = u8::from(hemisphere) * (SPHERE_LATITUDE_BANDS / 2);
             let row_count = SPHERE_LATITUDE_BANDS - first_row;
             for row in 0..row_count {
                 let colors = [row, row + 1].map(|r| segment_color(state, gradient, r, row_count));
@@ -518,39 +495,38 @@ fn band(out: &mut Vertices, state: &ParticleState, p: &ParticleVisual, basis: Ma
     use ParticleShape::*;
     let size = dimensions(state);
     let colors = particle_colors(state);
-    let (segments, layout, flared, elliptical) = match p.geometry {
-        TriangleBand | SquareBand => {
-            let (segments, phase) = if p.geometry == TriangleBand {
-                (3, -30.)
-            } else {
-                (4, -45.)
-            };
-            let depth = size.x * if p.anchored { 1. } else { 0.5 };
-            let edge = |corner: u8| {
-                let direction =
-                    circle(phase + 360. / f32::from(segments) * f32::from(corner % segments));
-                [size.z, size.z + size.y].map(|radius| basis * (direction * radius).extend(depth))
-            };
-            for (_, points) in panels(segments, edge) {
-                out.strip(points, colors, uv);
-            }
-            return;
+    if matches!(p.geometry, TriangleBand | SquareBand) {
+        let (segments, phase) = if p.geometry == TriangleBand {
+            (3, -30.)
+        } else {
+            (4, -45.)
+        };
+        let depth = size.x * if p.anchored { 1. } else { 0.5 };
+        let edge = |corner: u8| {
+            let angle = phase + 360. / f32::from(segments) * f32::from(corner % segments);
+            [size.z, size.z + size.y].map(|r| basis * (circle(angle) * r).extend(depth))
+        };
+        for (_, points) in panels(segments, edge) {
+            out.strip(points, colors, uv);
         }
+        return;
+    }
+    let (segments, layout, shell, elliptical, flared) = match p.geometry {
         Ring {
             segments,
             uv_layout,
             flared,
             ..
-        } => (segments, uv_layout, flared, false),
+        } => (segments, uv_layout, false, false, flared),
         Shell {
             segments,
             uv_layout,
             elliptical,
-        } => (segments, uv_layout, false, elliptical),
+            ..
+        } => (segments, uv_layout, true, elliptical, false),
         _ => unreachable!("only polygon bands, rings, and shells use band geometry"),
     };
     let [height, width, radius] = size.to_array();
-    let shell = matches!(p.geometry, Shell { .. });
     let sweep = if shell { 180. } else { 360. };
     let inner = Vec2::new(radius, if flared { height } else { radius });
     let outer = inner + Vec2::new(if elliptical { 0. } else { width }, width);
@@ -716,22 +692,15 @@ fn world_orientation(angles: Vec3, heading: f32) -> Mat3 {
 }
 
 fn orientation(p: &ParticleVisual, angles: Vec3, heading: f32, camera: Mat3) -> Mat3 {
-    if matches!(
-        p.orientation,
-        Orientation::FixedWorld | Orientation::FollowMotion
-    ) {
-        Mat3::from_rotation_y(angles.y * DEGREES)
-            * Mat3::from_rotation_x(angles.x * DEGREES)
-            * Mat3::from_rotation_z(angles.z * DEGREES)
-    } else if p.orientation == Orientation::Billboard {
-        camera * Mat3::from_rotation_z(angles.z * DEGREES)
-    } else if p.orientation == Orientation::Camera {
-        camera
-            * Mat3::from_rotation_y(angles.y * DEGREES)
-            * Mat3::from_rotation_x(angles.x * DEGREES)
-            * Mat3::from_rotation_z(angles.z * DEGREES)
-    } else {
-        world_orientation(angles, heading)
+    use Orientation::*;
+    let x = || Mat3::from_rotation_x(angles.x * DEGREES);
+    let y = || Mat3::from_rotation_y(angles.y * DEGREES);
+    let z = || Mat3::from_rotation_z(angles.z * DEGREES);
+    match p.orientation {
+        FixedWorld | FollowMotion => y() * x() * z(),
+        Billboard => camera * z(),
+        Camera => camera * y() * x() * z(),
+        World => world_orientation(angles, heading),
     }
 }
 
@@ -795,12 +764,11 @@ impl Uv {
         }
     }
     fn at(self, vertex: usize) -> [f32; 2] {
-        [
-            ((self.rect[0] + (vertex & 1) as i32 * self.rect[2]) as f32 + self.offset[0])
-                / self.size[0] as f32,
-            ((self.rect[1] + (vertex / 2) as i32 * self.rect[3]) as f32 + self.offset[1])
-                / self.size[1] as f32,
-        ]
+        std::array::from_fn(|axis| {
+            let end = ((vertex >> axis) & 1) as i32;
+            let texel = self.rect[axis] + end * self.rect[axis + 2];
+            (texel as f32 + self.offset[axis]) / self.size[axis] as f32
+        })
     }
     fn panel(mut self, layout: UvLayout, panel: u16, columns: u8) -> Self {
         let column = match layout {

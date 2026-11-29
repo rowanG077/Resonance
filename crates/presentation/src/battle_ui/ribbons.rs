@@ -150,33 +150,25 @@ impl State {
                 WHITE,
             )?;
             if (self.phase / 8).is_multiple_of(2) {
-                for (omitted, rect, uv) in [
-                    (
-                        QuickOrder::Cancel,
-                        [x + (width / 2.).trunc(), 360., 32., 20.],
-                        [224., 64., 248., 48.],
-                    ),
-                    (
-                        QuickOrder::UpperPreset,
-                        [x + (width / 2.).trunc(), 316., 32., 20.],
-                        [224., 48., 248., 64.],
-                    ),
-                    (
-                        QuickOrder::LeftPreset,
-                        [x, 334., 20., 28.],
-                        [208., 48., 192., 72.],
-                    ),
-                    (
-                        QuickOrder::RightPreset,
-                        [x + width, 334., 20., 28.],
-                        [192., 48., 208., 72.],
-                    ),
-                ] {
+                use QuickOrder::*;
+                let middle = x + (width / 2.).trunc();
+                let mut arrow = |omitted, [x, y, w, h]: [f32; 4], uv| {
                     if input.order != omitted {
-                        let [x, y, w, h] = rect;
                         arrows.quad([x, y, x + w, y + h], uv, hud_color(WHITE));
                     }
-                }
+                };
+                arrow(Cancel, [middle, 360., 32., 20.], [224., 64., 248., 48.]);
+                arrow(
+                    UpperPreset,
+                    [middle, 316., 32., 20.],
+                    [224., 48., 248., 64.],
+                );
+                arrow(LeftPreset, [x, 334., 20., 28.], [208., 48., 192., 72.]);
+                arrow(
+                    RightPreset,
+                    [x + width, 334., 20., 28.],
+                    [192., 48., 208., 72.],
+                );
             }
         }
         if enemies_x < ENEMY_HIDDEN {
@@ -187,29 +179,21 @@ impl State {
                     .map(|enemy| enemy.group)
             });
             let mut y = 354.;
-            let groups: Vec<_> = (0..enemy_group_count(enemies))
-                .filter(|&group| {
-                    enemies.iter().any(|e| {
-                        usize::from(e.group) == group
-                            && frame.actors[e.actor.index()].available()
-                            && frame.actors[e.actor.index()].hp > 0
-                    })
-                })
-                .collect();
-            let page = selected_group
-                .and_then(|selected| groups.iter().position(|&g| g == usize::from(selected)))
+            // First living member names each group, in formation order.
+            let mut groups = vec![None; enemy_group_count(enemies)];
+            for enemy in enemies {
+                let actor = &frame.actors[enemy.actor.index()];
+                if actor.available() && actor.hp > 0 {
+                    groups[usize::from(enemy.group)].get_or_insert(enemy);
+                }
+            }
+            let living = groups.into_iter().flatten();
+            let page = living
+                .clone()
+                .position(|e| Some(e.group) == selected_group)
                 .unwrap_or(0)
                 / 4;
-            for &group in groups.iter().skip(page * 4).take(4) {
-                let Some(enemy) = enemies.iter().find(|enemy| {
-                    usize::from(enemy.group) == group
-                        && frame
-                            .actors
-                            .get(enemy.actor.index())
-                            .is_some_and(|actor| actor.available() && actor.hp > 0)
-                }) else {
-                    continue;
-                };
+            for enemy in living.skip(page * 4).take(4) {
                 backdrop(
                     &mut panels,
                     [enemies_x - 8., y, 256., 12.],
@@ -217,7 +201,7 @@ impl State {
                     3.,
                     4.,
                 );
-                let color = if selected_group.map(usize::from) == Some(group) {
+                let color = if selected_group == Some(enemy.group) {
                     let wave = ((self.phase.wrapping_mul(8) % 360) as f32 + input.fraction * 8.)
                         .to_radians()
                         .sin();
@@ -290,13 +274,7 @@ fn opening_roster(
                     [20., 26.],
                     spacing,
                     |[left, top, _, bottom], uv| {
-                        party::slanted_quad(
-                            labels,
-                            [left, top, left + 22., bottom],
-                            uv,
-                            8.,
-                            [WHITE; 4],
-                        );
+                        labels.slanted([left, top, left + 22., bottom], uv, 8., [WHITE; 4]);
                     },
                 )
             };
@@ -319,23 +297,18 @@ fn label(
     size: [f32; 2],
     color: [u8; 4],
 ) -> Result<()> {
-    for (offset, color) in [(1., SHADOW), (0., color)] {
-        text::italic(
-            batch,
-            font,
-            value,
-            [x + offset, y + offset],
-            size,
-            text::Advance::Dialogue(size[0]),
-            0.,
-            [color; 2],
-        )?;
-    }
-    Ok(())
+    batch.shadowed(
+        font,
+        value,
+        [x, y],
+        (size, text::Advance::Dialogue(size[0]), 0.),
+        (1., SHADOW),
+        [color; 2],
+    )
 }
 
 fn backdrop(batch: &mut Batch, [x, y, w, h]: [f32; 4], colors: [[u8; 4]; 4], edge: f32, skew: f32) {
-    party::backdrop(batch, [x, y, x + w, y + h], colors, edge, skew);
+    batch.backdrop([x, y, x + w, y + h], colors, edge, skew);
 }
 
 #[cfg(test)]

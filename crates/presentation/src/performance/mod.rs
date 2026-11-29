@@ -108,6 +108,17 @@ fn line(writer: &mut impl Write, value: &impl Serialize) -> Result<()> {
     Ok(())
 }
 
+fn install_probe(app: &mut App, output: &Path, offscreen: bool) -> Result<()> {
+    install(
+        app,
+        PerformanceOptions {
+            overlay: false,
+            dump: Some(output.join("frames.jsonl")),
+        },
+        offscreen,
+    )
+}
+
 pub(super) fn install(app: &mut App, options: PerformanceOptions, headless: bool) -> Result<()> {
     let now = Instant::now();
     if let Some(gpu) = app.world().get_resource::<gpu_profile::Shared>() {

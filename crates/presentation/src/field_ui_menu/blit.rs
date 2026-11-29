@@ -53,11 +53,8 @@ impl Drawing<'_> {
                 self.quad_role(role, material, sprite.bounds, glyph_uv(cell), color);
             }
             SpriteStyle::Region { crop, upper, lower } => {
-                self.quad_role(role, material, sprite.bounds, region(crop)?, upper);
-                let lower = self.alpha(lower);
-                let colors = &mut self.batch_role(role, material).colors;
-                let end = colors.len();
-                colors[end - 2..].fill(lower);
+                let colors = [upper, upper, lower, lower];
+                self.slanted(role, material, sprite.bounds, region(crop)?, colors, 0.);
             }
             SpriteStyle::Ellipse(crop) => self.ellipse(material, region(crop)?, sprite.bounds),
         }

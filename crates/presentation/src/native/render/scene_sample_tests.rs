@@ -200,8 +200,14 @@ fn captured_meshes_obey_per_sample_depth_in_every_aa_mode() -> anyhow::Result<()
                     let frame = world.resource::<FrameState>();
                     let cache = world.resource::<PipelineCache>();
                     let images = world.resource::<RenderAssets<GpuImage>>();
-                    frame.frame.materials.iter().any(|material| matches!(material, Material::SceneSample { mask, depth_test: depth } if mask.is_some() == masked && *depth == depth_test))
-                        && frame.frame.draws.iter().any(|draw| draw.geometry.is_some() == masked)
+                    frame.frame.materials.iter().any(|material| {
+                        material.key == Prepare::SceneSample { masked, depth_test }
+                            && material.textures[0].is_some() == masked
+                    }) && frame
+                        .frame
+                        .draws
+                        .iter()
+                        .any(|draw| draw.geometry.is_some() == masked)
                         && cache.get_render_pipeline(depth_pipeline).is_some()
                         && images.get(&white).is_some()
                         && images.get(&sheet).is_some()

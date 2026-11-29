@@ -2,6 +2,8 @@
 //! layers. The VM, text handles and lazily evaluated data all die with the pass.
 use super::*;
 use anyhow::{bail, ensure};
+use paint::query;
+use paint_art::{at, dimension};
 use resonance_content::{
     menu_data::MenuData, menu_screen::Access as Service, session::SessionData,
 };
@@ -15,6 +17,7 @@ use resonance_game::{
         strategy, techniques, unison,
     },
 };
+use script::Clip;
 use std::borrow::Cow;
 use symphonia_script::stdlib::TextStore;
 
@@ -48,11 +51,11 @@ impl<'a> Owner<'a> {
     }
 }
 
-enum ClipBounds {
-    Rows([f32; 2], f32),
-    Rect(script::Clip),
+struct Scope {
+    starts: BTreeMap<DrawKey, usize>,
+    clip: Clip,
+    scroll: Option<f32>,
 }
-type Clip = (BTreeMap<DrawKey, usize>, ClipBounds);
 
 pub(super) struct Canvas<'a, 'b> {
     pub(super) draw: &'a mut Drawing<'b>,
@@ -61,7 +64,7 @@ pub(super) struct Canvas<'a, 'b> {
     pub(super) system: bool,
     pub(super) strings: TextStore,
     pub(super) rich: Vec<Cow<'b, MenuText>>,
-    clips: Vec<Clip>,
+    clips: Vec<Scope>,
     panel_cursor: bool,
     fitted: bool,
 }
@@ -211,22 +214,27 @@ impl<'a, 'b> Canvas<'a, 'b> {
     // VM instructions and string allocations are bounded separately. Reusing
     // a large string handle must not cause unbounded batches of glyph quads.
     fn check_geometry(&self) -> Result<()> {
-        let vertices: usize = self
-            .draw
-            .batches
-            .values()
-            .map(|batch| batch.positions.len())
-            .sum();
+        let vertices: usize = self.draw.batches.values().map(|b| b.positions.len()).sum();
         ensure!(vertices <= 262_144, "menu paint geometry budget exceeded");
+        Ok(())
+    }
+
+    fn clip(&mut self, clip: Clip, scroll: Option<f32>) -> Result<()> {
+        ensure!(self.clips.len() < 8, "invalid clipping scope");
+        self.clips.push(Scope {
+            starts: self.draw.vertex_counts(),
+            clip,
+            scroll,
+        });
         Ok(())
     }
 }
 
-impl paint::query::View for Canvas<'_, '_> {
-    fn frame(&mut self) -> Result<paint::query::Frame> {
+impl query::View for Canvas<'_, '_> {
+    fn frame(&mut self) -> Result<query::Frame> {
         let menu = self.owner.menu();
         let battle = matches!(self.owner, Owner::Battle(_));
-        Ok(paint::query::Frame {
+        Ok(query::Frame {
             tick: self.draw.tick as i32,
             opacity: self.draw.opacity.into(),
             battle,
@@ -242,13 +250,13 @@ impl paint::query::View for Canvas<'_, '_> {
             panel_cursor: self.panel_cursor,
         })
     }
-    fn palette(&mut self, i: i32) -> Result<paint::query::Color> {
+    fn palette(&mut self, i: i32) -> Result<query::Color> {
         let palette = &self.draw.spec.palette;
         let color = palette.get(i as usize).context("unknown menu color")?;
         let [r, g, b, a] = rgba(*color);
-        Ok(paint::query::Color { r, g, b, a })
+        Ok(query::Color { r, g, b, a })
     }
-    fn fragment(&mut self, label: i32, index: i32, tags: i32) -> Result<paint::query::Fragment> {
+    fn fragment(&mut self, label: i32, index: i32, tags: i32) -> Result<query::Fragment> {
         // The initial run has no tag. The script supplies the vocabulary
         // for subsequent {tag} runs in the order it wants to index them.
         let mut parts = self.text(label)?.split('{');
@@ -261,13 +269,13 @@ impl paint::query::View for Canvas<'_, '_> {
             .text(tags)?
             .split_whitespace()
             .position(|name| name == tag);
-        Ok(paint::query::Fragment {
+        Ok(query::Fragment {
             count: index + 1 + runs.count() as i32,
             token: token.map_or(-1, |n| n as i32),
             text: self.string(text.to_owned())?,
         })
     }
-    fn sprite_size(&mut self, sprite: i32, id: i32) -> Result<paint::query::SpriteSize> {
+    fn sprite_size(&mut self, sprite: i32, id: i32) -> Result<query::SpriteSize> {
         let spec = self.draw.spec;
         let kind = paint_art::sprite(sprite)?;
         let sprite = spec.sprite_with_texture(kind, id.try_into()?)?;
@@ -276,14 +284,14 @@ impl paint::query::View for Canvas<'_, '_> {
             Sprite::Items => spec.sprites.item_category_size.unwrap_or([w, h]),
             _ => [w, h],
         };
-        Ok(paint::query::SpriteSize {
+        Ok(query::SpriteSize {
             width: w.try_into()?,
             height: h.try_into()?,
             display_width: dw.try_into()?,
             display_height: dh.try_into()?,
         })
     }
-    fn scene_actor(&mut self, index: i32) -> Result<paint::query::SceneActor> {
+    fn scene_actor(&mut self, index: i32) -> Result<query::SceneActor> {
         let index = index as usize;
         let id = &self.formation_member(index)?.character;
         let Some(selection) = self.frame.viewport() else {
@@ -300,7 +308,7 @@ impl paint::query::View for Canvas<'_, '_> {
             }
             _ => (0, 0),
         };
-        Ok(paint::query::SceneActor {
+        Ok(query::SceneActor {
             present: true,
             x: (selection.offset[0] + scene.rect[0] + actor.position[0]) as i32,
             y: (selection.offset[1] + scene.rect[1] + actor.position[1]) as i32,
@@ -308,7 +316,7 @@ impl paint::query::View for Canvas<'_, '_> {
             period: period as i32,
         })
     }
-    fn item_text(&mut self, id: i32) -> Result<paint::query::ItemText> {
+    fn item_text(&mut self, id: i32) -> Result<query::ItemText> {
         let data = self.data()?;
         let id = id.try_into()?;
         let item = data.item_ui(id).context("unknown item UI handle")?;
@@ -318,7 +326,7 @@ impl paint::query::View for Canvas<'_, '_> {
             .item_categories
             .get(item.category.index())
             .context("unknown item category caption")?;
-        Ok(paint::query::ItemText {
+        Ok(query::ItemText {
             caption: self.string(caption)?,
             description: self.rich_text(Cow::Borrowed(&text.description))?,
             details: self.rich_text(Cow::Borrowed(&text.details))?,
@@ -329,7 +337,7 @@ impl paint::query::View for Canvas<'_, '_> {
             }),
         })
     }
-    fn ex_description(&mut self, skill: i32) -> Result<paint::query::ExDescription> {
+    fn ex_description(&mut self, skill: i32) -> Result<query::ExDescription> {
         use resonance_content::menu_data::ExTendency;
         let menu = self.menu()?;
         ensure!(
@@ -351,7 +359,7 @@ impl paint::query::View for Canvas<'_, '_> {
             .activation_labels
             .get(&skill.activation)
             .context("EX activation label was not prepared")?;
-        Ok(paint::query::ExDescription {
+        Ok(query::ExDescription {
             name: self.string(&text.name)?,
             activation: self.string(activation)?,
             tendency: match skill.tendency {
@@ -455,13 +463,13 @@ impl paint::Canvas for Canvas<'_, '_> {
     fn session(&self) -> Result<&SessionData> {
         Ok(&self.resources()?.session)
     }
-    fn library(&self) -> Option<&resonance_content::library::Library> {
+    fn library(&self) -> Option<&Library> {
         Some(self.draw.library)
     }
     fn experience(&self) -> &[u32] {
         self.draw.experience
     }
-    fn projection(&self) -> resonance_game::menu::stats::Projection<'_> {
+    fn projection(&self) -> Stats<'_> {
         self.draw.stats
     }
     fn equipment(&self, require_access: bool) -> Result<equipment::Page<'_>> {
@@ -480,11 +488,9 @@ impl paint::Canvas for Canvas<'_, '_> {
         self.check_geometry()?;
         match command {
             Draw::Texture(paint_art::Texture::Illustration(i), rect) => {
-                return self.illustration(i, rect);
+                self.illustration(i, rect)?
             }
-            Draw::Texture(paint_art::Texture::Map(i), rect) => {
-                return self.world_map_resource(i, rect);
-            }
+            Draw::Texture(paint_art::Texture::Map(i), rect) => self.world_map_resource(i, rect)?,
             Draw::Texture(paint_art::Texture::Screenshot(row), rect) => {
                 if let resonance_game::menu::Slot::Saved {
                     screenshot: Some(_),
@@ -492,32 +498,22 @@ impl paint::Canvas for Canvas<'_, '_> {
                 } = self.save_slot(row)?
                 {
                     let [w, h] = crate::saves::thumbnail::SIZE.map(|v| v as f32);
-                    self.draw.quad(
-                        MaterialKey::Screenshot(row as usize),
-                        shapes::bounds(rect),
-                        [0., 0., w, h],
-                        [1.; 4],
-                    );
+                    let key = Screenshot(row as usize);
+                    self.draw.quad(key, bounds(rect), [0., 0., w, h], [1.; 4]);
                 }
             }
             Draw::Texture(source, _) => bail!("unsupported menu texture {source:?}"),
-            Draw::Clip(rect) => {
-                ensure!(self.clips.len() < 8, "invalid clipping scope");
-                let clip = script::Clip::new(rect, self.draw.offset, None);
-                self.clips
-                    .push((self.draw.vertex_counts(), ClipBounds::Rect(clip)));
-            }
+            Draw::Clip(rect) => self.clip(Clip::new(rect, self.draw.offset, None), None)?,
             Draw::EndClip => {
-                let (starts, bounds) = self.clips.pop().context("no clipping scope")?;
-                match bounds {
-                    ClipBounds::Rows(rows, y) => {
-                        self.draw.offset[1] = y;
-                        self.draw.clip_rows(starts, rows);
-                    }
-                    ClipBounds::Rect(clip) => {
-                        for (key, batch) in &mut self.draw.batches {
-                            clip.apply(batch, starts.get(key).copied().unwrap_or(0));
-                        }
+                let scope = self.clips.pop().context("no clipping scope")?;
+                if let Some(y) = scope.scroll {
+                    self.draw.offset[1] = y;
+                }
+                for (key, batch) in &mut self.draw.batches {
+                    if key.1 != DrawRole::Cursor || scope.scroll.is_none() {
+                        scope
+                            .clip
+                            .apply(batch, scope.starts.get(key).copied().unwrap_or(0));
                     }
                 }
             }
@@ -541,25 +537,30 @@ impl paint::Canvas for Canvas<'_, '_> {
     fn call(&mut self, op: paint::Operation) -> Result<i32> {
         use paint::Operation::*;
         self.check_geometry()?;
+        let text = |id| self.strings.text(id).map_err(anyhow::Error::msg);
+        let rich = |id: i32| {
+            self.rich
+                .get(!id as usize)
+                .context("unknown rich text handle")
+        };
+        let line = |id, row: i32| {
+            rich(id)?
+                .lines
+                .get(usize::try_from(row)?)
+                .context("invalid rich text row")
+        };
         match op {
             Plane([n]) => {
                 ensure!((0..=7).contains(&n), "invalid drawing plane");
                 self.draw.plane = n as usize;
             }
             Opacity([alpha]) => self.draw.opacity = alpha.try_into()?,
-            Offset([x, y]) => self.draw.offset = shapes::at(x, y)?,
+            Offset([x, y]) => self.draw.offset = at(x, y)?,
             Scroll([top, bottom, shift]) => {
-                let [top, bottom] = shapes::at(top, bottom)?;
-                ensure!(
-                    self.clips.len() < 8 && top <= bottom,
-                    "invalid clipping scope"
-                );
-                let y = self.draw.offset[1];
-                self.clips.push((
-                    self.draw.vertex_counts(),
-                    ClipBounds::Rows([top, bottom], y),
-                ));
-                self.draw.offset[1] += shapes::at(0, shift)?[1];
+                let [top, bottom] = at(top, bottom)?;
+                ensure!(top <= bottom, "invalid clipping scope");
+                self.clip(Clip::rows(top, bottom), Some(self.draw.offset[1]))?;
+                self.draw.offset[1] += at(0, shift)?[1];
             }
             Fit(a) => {
                 ensure!(!self.fitted && self.clips.is_empty(), "invalid canvas fit");
@@ -567,7 +568,79 @@ impl paint::Canvas for Canvas<'_, '_> {
                 self.fitted = true;
             }
             BindingIcons(a) => self.binding_icons(&a)?,
-            _ => return self.lettering(op),
+            HalfCells([id]) => return Ok(paint_art::half_cells(text(id)?)),
+            Measure([id, w]) => {
+                return Ok(self.draw.text_width(text(id)?, dimension(w)?)?.to_bits() as i32);
+            }
+            Wrapped([id, w, max]) => {
+                let lines = self
+                    .draw
+                    .wrap_notice(text(id)?, dimension(w)?, dimension(max)?)?;
+                return self.string(lines.join("\n"));
+            }
+            RichLines([id]) => return Ok(i32::try_from(rich(id)?.lines.len())?),
+            RichWidth([id, row, w]) => {
+                return Ok(self
+                    .draw
+                    .menu_line_width(line(id, row)?, dimension(w)?)?
+                    .to_bits() as i32);
+            }
+            HeadingMark([x, y, w]) => {
+                return Ok(self.draw.heading_mark(at(x, y)?, dimension(w)?)?.to_bits() as i32);
+            }
+            RichLine([id, row, x, y, w]) => {
+                self.draw
+                    .menu_line(line(id, row)?, at(x, y)?, dimension(w)?)?;
+            }
+            Prompt([tag, x, y, size, default_keys]) => {
+                let action = paint_art::button(tag)?;
+                let position = at(x, y)?;
+                let size = dimension(size)?;
+                let map = if default_keys != 0 {
+                    &DEFAULT_UI.keymap
+                } else if let Some(settings) = self.draw.preferences {
+                    &settings.keymap
+                } else {
+                    &self.party()?.settings.preferences.keymap
+                };
+                if let Some(input) = input_icons::action_input(map, action, self.draw.prompt_device)
+                {
+                    self.draw.physical_icon(input, position, size)?;
+                }
+            }
+            Button([id, x, y]) => self.draw.button(usize::try_from(id)?, at(x, y)?)?,
+            Line([x0, y0, x1, y1, thickness]) => {
+                let thickness = dimension(thickness)?;
+                ensure!(thickness > 0., "invalid line thickness");
+                shapes::line(self.draw, at(x0, y0)?, at(x1, y1)?, thickness);
+            }
+            Portrait([source, i, j, x, y]) => {
+                let member = match paint_art::portrait(source, i, j)? {
+                    paint_art::Portrait::Party(slot) => self.formation_member(slot)?,
+                    paint_art::Portrait::Doll(slot) => {
+                        let [x, y] = at(x, y)?;
+                        if let Some(key) = &self.formation_member(slot)?.narikiri_doll {
+                            self.draw.doll_portrait(key, [x, y, x + 64., y + 64.]);
+                        }
+                        return Ok(0);
+                    }
+                    paint_art::Portrait::Saved(slot, actor) => {
+                        let resonance_game::menu::Slot::Saved { party, .. } =
+                            self.save_slot(slot)?
+                        else {
+                            bail!("no save in this slot")
+                        };
+                        Self::member_at(party, actor)?
+                    }
+                    paint_art::Portrait::Member(index) => self
+                        .party()?
+                        .members
+                        .get(index)
+                        .context("invalid portrait member")?,
+                };
+                self.draw.portrait(member, at(x, y)?)?;
+            }
+            _ => bail!("unsupported field drawing operation {op:?}"),
         }
         Ok(0)
     }

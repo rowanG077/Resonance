@@ -2,6 +2,7 @@
 //! S2x additionally preserves and reconstructs the two native MSAA samples.
 //! Edge detection uses encoded color; reconstruction and averaging use linear light.
 use super::AntiAliasing;
+use crate::renderer::fullscreen::{self, attachment, layout};
 use bevy::{
     asset::{RenderAssetUsages, embedded_asset, load_embedded_asset},
     core_pipeline::{
@@ -86,56 +87,374 @@ struct Info {
     rt_metrics: Vec4,
     sample: u32,
 }
+
+type Pipeline = CachedRenderPipelineId;
+
 #[derive(Clone, Copy)]
 struct Pipelines {
-    edge: CachedRenderPipelineId,
-    weight: CachedRenderPipelineId,
-    neighborhood: [CachedRenderPipelineId; 2],
-    raster: Option<RasterPipelines>,
+    edge: Pipeline,
+    weight: Pipeline,
+    neighborhood: [Pipeline; 2],
+    spatial: Option<SpatialPipelines>,
 }
 #[derive(Clone, Copy)]
-struct RasterPipelines {
-    split: CachedRenderPipelineId,
-    calibrate: CachedRenderPipelineId,
-    copy: CachedRenderPipelineId,
+struct SpatialPipelines {
+    split: Pipeline,
+    calibrate: Pipeline,
+    copy: Pipeline,
 }
 impl Pipelines {
-    fn ready(&self, cache: &PipelineCache) -> bool {
-        [
-            self.edge,
-            self.weight,
-            self.neighborhood[0],
-            self.neighborhood[1],
-        ]
-        .into_iter()
-        .chain(
-            self.raster
-                .into_iter()
-                .flat_map(|p| [p.split, p.calibrate, p.copy]),
-        )
-        .all(|id| cache.get_render_pipeline(id).is_some())
+    fn ready(self, cache: &PipelineCache) -> bool {
+        let ready = |id| cache.get_render_pipeline(id).is_some();
+        ready(self.edge)
+            && ready(self.weight)
+            && self.neighborhood.into_iter().all(ready)
+            && self
+                .spatial
+                .is_none_or(|p| [p.split, p.calibrate, p.copy].into_iter().all(ready))
     }
-}
-struct Layouts {
-    common: [BindGroupLayoutDescriptor; 2],
-    edge: BindGroupLayoutDescriptor,
-    weight: BindGroupLayoutDescriptor,
-    neighborhood: BindGroupLayoutDescriptor,
-    split: BindGroupLayoutDescriptor,
 }
 #[derive(Resource)]
 struct State {
     shader: Handle<Shader>,
     io: Handle<Shader>,
     fullscreen: FullscreenShader,
-    layouts: Layouts,
+    common: [BindGroupLayoutDescriptor; 2],
+    edge: BindGroupLayoutDescriptor,
+    weight: BindGroupLayoutDescriptor,
+    neighborhood: BindGroupLayoutDescriptor,
+    split: BindGroupLayoutDescriptor,
     sampler: Sampler,
     pipelines: HashMap<(TextureFormat, AntiAliasing), Pipelines>,
 }
-struct Surface {
-    texture: Texture,
-    default_view: TextureView,
+fn initialize(
+    mut commands: Commands,
+    server: Res<AssetServer>,
+    device: Res<RenderDevice>,
+    fullscreen: Res<FullscreenShader>,
+) {
+    let image = || texture_2d(TextureSampleType::Float { filterable: true });
+    let samples = || texture_2d_multisampled(TextureSampleType::Float { filterable: false });
+    let linear = || sampler(SamplerBindingType::Filtering);
+    commands.insert_resource(State {
+        shader: load_embedded_asset!(server.as_ref(), "smaa.wesl"),
+        io: load_embedded_asset!(server.as_ref(), "spatial_io.wesl"),
+        fullscreen: fullscreen.clone(),
+        common: [false, true].map(|s2x| {
+            let mut entries = vec![
+                image().build(0, ShaderStages::FRAGMENT),
+                uniform_buffer::<Info>(false).build(1, ShaderStages::VERTEX_FRAGMENT),
+            ];
+            if s2x {
+                entries.push(samples().build(2, ShaderStages::FRAGMENT));
+            }
+            BindGroupLayoutDescriptor::new("SMAA common", &entries)
+        }),
+        edge: layout!("SMAA edge", linear()),
+        weight: layout!("SMAA weights", image(), linear(), image(), image()),
+        neighborhood: layout!("SMAA neighborhood", image(), linear()),
+        split: layout!("S2x split", samples()),
+        sampler: fullscreen::linear(&device),
+        pipelines: HashMap::new(),
+    });
 }
+
+// Detection marks the stencil and weight calculation touches just those pixels.
+fn stencil(write: bool) -> DepthStencilState {
+    let face = StencilFaceState {
+        compare: if write {
+            CompareFunction::Always
+        } else {
+            CompareFunction::Equal
+        },
+        pass_op: if write {
+            StencilOperation::Replace
+        } else {
+            StencilOperation::Keep
+        },
+        ..default()
+    };
+    DepthStencilState {
+        format: TextureFormat::Stencil8,
+        depth_write_enabled: Some(false),
+        depth_compare: Some(CompareFunction::Always),
+        stencil: StencilState {
+            front: face,
+            back: face,
+            read_mask: 1,
+            write_mask: u32::from(write),
+        },
+        bias: default(),
+    }
+}
+
+fn queue_pipelines(
+    state: &State,
+    cache: &PipelineCache,
+    format: TextureFormat,
+    mode: Smaa,
+    blit: &BlitPipeline,
+    specialized: &mut SpecializedRenderPipelines<BlitPipeline>,
+) -> Pipelines {
+    let queue = |def: &'static str,
+                 vertex: &'static str,
+                 fragment: &'static str,
+                 layout: &BindGroupLayoutDescriptor,
+                 target,
+                 depth_stencil| {
+        let mut defs = vec![def.into(), mode.preset().into()];
+        if mode.s2x() {
+            defs.push("SMAA_S2X".into());
+        }
+        if format.is_srgb() {
+            defs.push("SMAA_INPUT_SRGB".into());
+        }
+        cache.queue_render_pipeline(RenderPipelineDescriptor {
+            label: Some(format!("SMAA {:?} {def}", mode.0).into()),
+            layout: vec![
+                state.common[usize::from(mode.s2x())].clone(),
+                layout.clone(),
+            ],
+            vertex: VertexState {
+                shader: state.shader.clone(),
+                shader_defs: defs.clone(),
+                entry_point: Some(vertex.into()),
+                ..default()
+            },
+            fragment: Some(FragmentState {
+                shader: state.shader.clone(),
+                shader_defs: defs,
+                entry_point: Some(fragment.into()),
+                targets: vec![Some(target)],
+                ..default()
+            }),
+            depth_stencil,
+            ..default()
+        })
+    };
+    let edge = queue(
+        "SMAA_EDGE_DETECTION",
+        "edge_detection_vertex_main",
+        "luma_edge_detection_fragment_main",
+        &state.edge,
+        TextureFormat::Rg8Unorm.into(),
+        Some(stencil(true)),
+    );
+    let weight = queue(
+        "SMAA_BLENDING_WEIGHT_CALCULATION",
+        "blending_weight_calculation_vertex_main",
+        "blending_weight_calculation_fragment_main",
+        &state.weight,
+        TextureFormat::Rgba8Unorm.into(),
+        Some(stencil(false)),
+    );
+    // The second spatial result contributes exactly half, independent of
+    // material transparency. Ordinary alpha blending is incorrect here.
+    let neighborhood = |blend| {
+        queue(
+            "SMAA_NEIGHBORHOOD_BLENDING",
+            "neighborhood_blending_vertex_main",
+            "neighborhood_blending_fragment_main",
+            &state.neighborhood,
+            ColorTargetState {
+                blend,
+                ..format.add_srgb_suffix().into()
+            },
+            None,
+        )
+    };
+    let first = neighborhood(None);
+    let mut pipelines = Pipelines {
+        edge,
+        weight,
+        neighborhood: [first; 2],
+        spatial: None,
+    };
+    if mode.s2x() {
+        let half = BlendComponent {
+            src_factor: BlendFactor::Constant,
+            dst_factor: BlendFactor::OneMinusConstant,
+            operation: BlendOperation::Add,
+        };
+        pipelines.neighborhood[1] = neighborhood(Some(BlendState {
+            color: half,
+            alpha: half,
+        }));
+        let target = Some(ColorTargetState::from(format));
+        let fragment = |entry: &'static str| FragmentState {
+            shader: state.io.clone(),
+            entry_point: Some(entry.into()),
+            ..default()
+        };
+        pipelines.spatial = Some(SpatialPipelines {
+            split: cache.queue_render_pipeline(RenderPipelineDescriptor {
+                label: Some("S2x separate spatial samples".into()),
+                layout: vec![state.split.clone()],
+                vertex: state.fullscreen.to_vertex_state(),
+                fragment: Some(FragmentState {
+                    shader_defs: vec!["SPLIT_SAMPLES".into()],
+                    targets: vec![target.clone(), target.clone()],
+                    ..fragment("split_samples")
+                }),
+                ..default()
+            }),
+            calibrate: cache.queue_render_pipeline(RenderPipelineDescriptor {
+                label: Some("S2x sample position calibration".into()),
+                vertex: VertexState {
+                    shader: state.io.clone(),
+                    entry_point: Some("calibration_vertex".into()),
+                    ..default()
+                },
+                fragment: Some(FragmentState {
+                    targets: vec![target],
+                    ..fragment("calibration_fragment")
+                }),
+                multisample: MultisampleState {
+                    count: 2,
+                    ..default()
+                },
+                ..default()
+            }),
+            copy: specialized.specialize(
+                cache,
+                blit,
+                BlitPipelineKey {
+                    target_format: format,
+                    blend_state: None,
+                    samples: 2,
+                    source_space: None,
+                },
+            ),
+        });
+    }
+    pipelines
+}
+
+/// What the native frame needs to run SMAA: its pipelines, layouts and lookup tables.
+#[derive(bevy::ecs::system::SystemParam)]
+pub(crate) struct NativeContext<'w> {
+    state: Option<ResMut<'w, State>>,
+    luts: Option<Res<'w, Luts>>,
+    blit: Option<Res<'w, BlitPipeline>>,
+    specialized: Option<ResMut<'w, SpecializedRenderPipelines<BlitPipeline>>>,
+}
+
+struct Gpu<'a> {
+    device: &'a RenderDevice,
+    cache: &'a PipelineCache,
+    queue: &'a RenderQueue,
+}
+impl Gpu<'_> {
+    fn uniform(&self, size: UVec2, sample: u32) -> UniformBuffer<Info> {
+        let size = size.as_vec2();
+        let mut uniform = UniformBuffer::from(Info {
+            rt_metrics: Vec4::new(1. / size.x, 1. / size.y, size.x, size.y),
+            sample,
+        });
+        uniform.write_buffer(self.device, self.queue);
+        uniform
+    }
+
+    fn bind(
+        &self,
+        label: &'static str,
+        layout: &BindGroupLayoutDescriptor,
+        entries: &[BindGroupEntry],
+    ) -> BindGroup {
+        self.device
+            .create_bind_group(label, &self.cache.get_bind_group_layout(layout), entries)
+    }
+
+    /// Native views feed luma thresholds (the shader re-encodes sRGB reads);
+    /// sRGB views provide linear interpolation and averaging.
+    fn inputs(
+        &self,
+        state: &State,
+        source: &Texture,
+        uniform: &UniformBuffer<Info>,
+        calibration: Option<&TextureView>,
+    ) -> Inputs {
+        let format = source.format();
+        let layout = &state.common[usize::from(calibration.is_some())];
+        let bind = |format| {
+            let color = color_view(source, format);
+            let info = uniform.binding().unwrap();
+            match calibration {
+                None => self.bind(
+                    "SMAA input",
+                    layout,
+                    &BindGroupEntries::sequential((&color, info)),
+                ),
+                Some(view) => self.bind(
+                    "SMAA input",
+                    layout,
+                    &BindGroupEntries::sequential((&color, info, view)),
+                ),
+            }
+        };
+        Inputs {
+            edges: bind(format),
+            neighborhood: bind(format.add_srgb_suffix()),
+        }
+    }
+
+    /// A single-mip texture for these passes. Scene-format surfaces also allow
+    /// an sRGB view so reconstruction can blend in linear light.
+    fn texture(
+        &self,
+        label: &'static str,
+        size: UVec2,
+        format: TextureFormat,
+        samples: u32,
+        srgb: bool,
+    ) -> Texture {
+        let mut usage = TextureUsages::RENDER_ATTACHMENT;
+        if format != TextureFormat::Stencil8 {
+            usage |= TextureUsages::TEXTURE_BINDING;
+        }
+        fullscreen::texture(
+            self.device,
+            label,
+            size.to_extents(),
+            format,
+            samples,
+            usage,
+            srgb,
+        )
+    }
+    fn spatial(&self, state: &State, size: UVec2, format: TextureFormat) -> Spatial {
+        let target = |label, size| {
+            self.texture(label, size, format, 2, true)
+                .create_view(&default())
+        };
+        let msaa = target("S2x readable MSAA", size);
+        let calibration = target("S2x measured positions", UVec2::ONE);
+        let split = self.bind(
+            "S2x split",
+            &state.split,
+            &BindGroupEntries::sequential((&msaa,)),
+        );
+        let colors = ["S2x sample 0", "S2x sample 1"]
+            .map(|label| self.texture(label, size, format, 1, true));
+        let inputs = std::array::from_fn(|i| {
+            self.inputs(
+                state,
+                &colors[i],
+                &self.uniform(size, i as u32),
+                Some(&calibration),
+            )
+        });
+        Spatial {
+            calibrated: false,
+            calibration,
+            msaa,
+            inputs,
+            split,
+            colors: colors.map(|texture| texture.create_view(&default())),
+        }
+    }
+}
+
 fn color_view(texture: &Texture, format: TextureFormat) -> TextureView {
     texture.create_view(&TextureViewDescriptor {
         format: Some(format),
@@ -146,526 +465,175 @@ struct Inputs {
     edges: BindGroup,
     neighborhood: BindGroup,
 }
-struct SpatialSamples {
-    calibrated: std::sync::atomic::AtomicBool,
-    msaa: Surface,
-    calibration: Surface,
-    colors: [Surface; 2],
+struct Spatial {
+    calibrated: bool,
+    calibration: TextureView,
+    msaa: TextureView,
+    colors: [TextureView; 2],
     split: BindGroup,
+    inputs: [Inputs; 2],
 }
-fn initialize(
-    mut commands: Commands,
-    server: Res<AssetServer>,
-    device: Res<RenderDevice>,
-    fullscreen: Res<FullscreenShader>,
-) {
-    let layouts = Layouts {
-        common: [false, true].map(|s2x| {
-            let mut entries = vec![
-                texture_2d(TextureSampleType::Float { filterable: true })
-                    .build(0, ShaderStages::FRAGMENT),
-                uniform_buffer::<Info>(false).build(1, ShaderStages::VERTEX_FRAGMENT),
-            ];
-            if s2x {
-                entries.push(
-                    texture_2d_multisampled(TextureSampleType::Float { filterable: false })
-                        .build(2, ShaderStages::FRAGMENT),
-                );
+
+/// Input groups and output views rotate among a handful of textures per size.
+fn cached<'a, T>(
+    cache: &'a mut Vec<(TextureId, T)>,
+    texture: &Texture,
+    create: impl FnOnce() -> T,
+) -> &'a T {
+    let id = texture.id();
+    let index = cache
+        .iter()
+        .position(|(key, _)| *key == id)
+        .unwrap_or_else(|| {
+            if cache.len() >= 6 {
+                cache.remove(0);
             }
-            BindGroupLayoutDescriptor::new("SMAA common", &entries)
-        }),
-        edge: BindGroupLayoutDescriptor::new(
-            "SMAA edge",
-            &BindGroupLayoutEntries::sequential(
-                ShaderStages::FRAGMENT,
-                (sampler(SamplerBindingType::Filtering),),
-            ),
-        ),
-        weight: BindGroupLayoutDescriptor::new(
-            "SMAA weights",
-            &BindGroupLayoutEntries::sequential(
-                ShaderStages::FRAGMENT,
-                (
-                    texture_2d(TextureSampleType::Float { filterable: true }),
-                    sampler(SamplerBindingType::Filtering),
-                    texture_2d(TextureSampleType::Float { filterable: true }),
-                    texture_2d(TextureSampleType::Float { filterable: true }),
-                ),
-            ),
-        ),
-        neighborhood: BindGroupLayoutDescriptor::new(
-            "SMAA neighborhood",
-            &BindGroupLayoutEntries::sequential(
-                ShaderStages::FRAGMENT,
-                (
-                    texture_2d(TextureSampleType::Float { filterable: true }),
-                    sampler(SamplerBindingType::Filtering),
-                ),
-            ),
-        ),
-        split: BindGroupLayoutDescriptor::new(
-            "S2x split",
-            &BindGroupLayoutEntries::sequential(
-                ShaderStages::FRAGMENT,
-                (texture_2d_multisampled(TextureSampleType::Float {
-                    filterable: false,
-                }),),
-            ),
-        ),
-    };
-    commands.insert_resource(State {
-        shader: load_embedded_asset!(server.as_ref(), "smaa.wesl"),
-        io: load_embedded_asset!(server.as_ref(), "spatial_io.wesl"),
-        fullscreen: fullscreen.clone(),
-        layouts,
-        sampler: device.create_sampler(&SamplerDescriptor {
-            mag_filter: FilterMode::Linear,
-            min_filter: FilterMode::Linear,
-            ..default()
-        }),
-        pipelines: HashMap::new(),
-    });
-}
-fn queue_pipelines(
-    state: &State,
-    cache: &PipelineCache,
-    format: TextureFormat,
-    mode: Smaa,
-    blit: &BlitPipeline,
-    specialized: &mut SpecializedRenderPipelines<BlitPipeline>,
-) -> Pipelines {
-    let layouts = &state.layouts;
-    let stages = [
-        (
-            "SMAA_EDGE_DETECTION",
-            "edge_detection_vertex_main",
-            "luma_edge_detection_fragment_main",
-            TextureFormat::Rg8Unorm,
-            &layouts.edge,
-        ),
-        (
-            "SMAA_BLENDING_WEIGHT_CALCULATION",
-            "blending_weight_calculation_vertex_main",
-            "blending_weight_calculation_fragment_main",
-            TextureFormat::Rgba8Unorm,
-            &layouts.weight,
-        ),
-        (
-            "SMAA_NEIGHBORHOOD_BLENDING",
-            "neighborhood_blending_vertex_main",
-            "neighborhood_blending_fragment_main",
-            format.add_srgb_suffix(),
-            &layouts.neighborhood,
-        ),
-    ];
-    let mut ids = Vec::new();
-    for phase in [0, 1, 2, 2]
-        .into_iter()
-        .take(if mode.s2x() { 4 } else { 3 })
-    {
-        let (def, vertex, fragment, target_format, layout) = stages[phase];
-        let mut defs = vec![def.into(), mode.preset().into()];
-        if mode.s2x() {
-            defs.push("SMAA_S2X".into());
-        }
-        if format.is_srgb() {
-            defs.push("SMAA_INPUT_SRGB".into());
-        }
-        let stencil_face = StencilFaceState {
-            compare: if phase == 0 {
-                CompareFunction::Always
-            } else {
-                CompareFunction::Equal
-            },
-            pass_op: if phase == 0 {
-                StencilOperation::Replace
-            } else {
-                StencilOperation::Keep
-            },
-            ..default()
-        };
-        // The second spatial result contributes exactly half, independent of
-        // material transparency. Ordinary alpha blending is incorrect here.
-        let blend = if ids.len() == 3 {
-            let component = BlendComponent {
-                src_factor: BlendFactor::Constant,
-                dst_factor: BlendFactor::OneMinusConstant,
-                operation: BlendOperation::Add,
-            };
-            Some(BlendState {
-                color: component,
-                alpha: component,
-            })
-        } else {
-            None
-        };
-        ids.push(cache.queue_render_pipeline(RenderPipelineDescriptor {
-            label: Some(format!("SMAA {:?} {def}", mode.0).into()),
-            layout: vec![
-                layouts.common[usize::from(mode.s2x())].clone(),
-                layout.clone(),
-            ],
-            vertex: VertexState {
-                constants: default(),
-                shader: state.shader.clone(),
-                shader_defs: defs.clone(),
-                entry_point: Some(vertex.into()),
-                buffers: vec![],
-            },
-            fragment: Some(FragmentState {
-                constants: default(),
-                shader: state.shader.clone(),
-                shader_defs: defs,
-                entry_point: Some(fragment.into()),
-                targets: vec![Some(ColorTargetState {
-                    format: target_format,
-                    blend,
-                    write_mask: ColorWrites::ALL,
-                })],
-            }),
-            depth_stencil: (phase < 2).then_some(DepthStencilState {
-                format: TextureFormat::Stencil8,
-                depth_write_enabled: Some(false),
-                depth_compare: Some(CompareFunction::Always),
-                stencil: StencilState {
-                    front: stencil_face,
-                    back: stencil_face,
-                    read_mask: 1,
-                    write_mask: if phase == 0 { 1 } else { 0 },
-                },
-                bias: default(),
-            }),
-            ..default()
-        }));
-    }
-    let target = Some(ColorTargetState {
-        format,
-        blend: None,
-        write_mask: ColorWrites::ALL,
-    });
-    Pipelines {
-        edge: ids[0],
-        weight: ids[1],
-        neighborhood: [ids[2], *ids.get(3).unwrap_or(&ids[2])],
-        raster: mode.s2x().then(|| RasterPipelines {
-            split: {
-                cache.queue_render_pipeline(RenderPipelineDescriptor {
-                    label: Some("S2x separate spatial samples".into()),
-                    layout: vec![layouts.split.clone()],
-                    vertex: state.fullscreen.to_vertex_state(),
-                    fragment: Some(FragmentState {
-                        constants: default(),
-                        shader: state.io.clone(),
-                        shader_defs: vec!["SPLIT_SAMPLES".into()],
-                        entry_point: Some("split_samples".into()),
-                        targets: vec![target.clone(), target.clone()],
-                    }),
-                    ..default()
-                })
-            },
-            calibrate: {
-                cache.queue_render_pipeline(RenderPipelineDescriptor {
-                    label: Some("S2x sample position calibration".into()),
-                    vertex: VertexState {
-                        constants: default(),
-                        shader: state.io.clone(),
-                        entry_point: Some("calibration_vertex".into()),
-                        ..default()
-                    },
-                    fragment: Some(FragmentState {
-                        constants: default(),
-                        shader: state.io.clone(),
-                        entry_point: Some("calibration_fragment".into()),
-                        targets: vec![target],
-                        ..default()
-                    }),
-                    multisample: MultisampleState {
-                        count: 2,
-                        ..default()
-                    },
-                    ..default()
-                })
-            },
-            copy: {
-                specialized.specialize(
-                    cache,
-                    blit,
-                    BlitPipelineKey {
-                        target_format: format,
-                        blend_state: None,
-                        samples: 2,
-                        source_space: None,
-                    },
-                )
-            },
-        }),
-    }
-}
-fn attachment(view: &TextureView, load: LoadOp<LinearRgba>) -> RenderPassColorAttachment<'_> {
-    RenderPassColorAttachment {
-        view,
-        depth_slice: None,
-        resolve_target: None,
-        ops: Operations {
-            load: match load {
-                LoadOp::Clear(c) => LoadOp::Clear(c.into()),
-                LoadOp::Load => LoadOp::Load,
-                LoadOp::DontCare(token) => LoadOp::DontCare(token),
-            },
-            store: StoreOp::Store,
-        },
-    }
-}
-struct Passes<'a> {
-    edges: &'a TextureView,
-    weights: &'a TextureView,
-    stencil: &'a TextureView,
-    edge: &'a BindGroup,
-    weight: &'a BindGroup,
-    neighborhood: &'a BindGroup,
+            cache.push((id, create()));
+            cache.len() - 1
+        });
+    &cache[index].1
 }
 
-/// Edge detection, blending weights and neighborhood blending of each input
-/// into `destination`, an sRGB view; a second (S2x) input adds half.
-fn passes(
-    encoder: &mut CommandEncoder,
-    resources: &Passes,
-    pipelines: &Pipelines,
-    cache: &PipelineCache,
-    destination: &TextureView,
-    inputs: &[&Inputs],
-) {
-    for (sample, input) in inputs.iter().enumerate() {
-        for phase in 0..3 {
-            let (destination, pipeline, group) = match phase {
-                0 => (resources.edges, pipelines.edge, resources.edge),
-                1 => (resources.weights, pipelines.weight, resources.weight),
-                _ => (
-                    destination,
-                    pipelines.neighborhood[sample],
-                    resources.neighborhood,
-                ),
-            };
-            let mut pass = encoder.begin_render_pass(&RenderPassDescriptor {
-                label: Some("SMAA reconstruction"),
-                color_attachments: &[Some(attachment(
-                    destination,
-                    if phase == 2 && sample == 1 {
-                        LoadOp::Load
-                    } else {
-                        LoadOp::Clear(LinearRgba::NONE)
-                    },
-                ))],
-                depth_stencil_attachment: (phase < 2).then_some(RenderPassDepthStencilAttachment {
-                    view: resources.stencil,
-                    depth_ops: None,
-                    stencil_ops: Some(Operations {
-                        load: if phase == 0 {
-                            LoadOp::Clear(0)
-                        } else {
-                            LoadOp::Load
-                        },
-                        store: StoreOp::Store,
-                    }),
-                }),
-                ..default()
-            });
-            pass.set_pipeline(cache.get_render_pipeline(pipeline).unwrap());
-            let input = if phase == 2 {
-                &input.neighborhood
-            } else {
-                &input.edges
-            };
-            pass.set_bind_group(0, input, &[]);
-            pass.set_bind_group(1, group, &[]);
-            if phase < 2 {
-                pass.set_stencil_reference(1);
-            }
-            if phase == 2 && sample == 1 {
-                pass.set_blend_constant(wgpu::Color {
-                    r: 0.5,
-                    g: 0.5,
-                    b: 0.5,
-                    a: 0.5,
-                });
-            }
-            pass.draw(0..3, 0..1);
-        }
-    }
-}
-
-/// A single-mip 2D texture SMAA renders to or samples. An image of the scene
-/// format can also be viewed as sRGB, where reconstruction blends.
-fn surface(
-    device: &RenderDevice,
-    label: &'static str,
-    size: UVec2,
-    format: TextureFormat,
-    samples: u32,
-    srgb_view: bool,
-) -> Surface {
-    let alternate_format = format.add_srgb_suffix();
-    let texture = device.create_texture(&TextureDescriptor {
-        label: Some(label),
-        size: size.to_extents(),
-        mip_level_count: 1,
-        sample_count: samples,
-        dimension: TextureDimension::D2,
-        format,
-        usage: TextureUsages::RENDER_ATTACHMENT
-            | if format == TextureFormat::Stencil8 {
-                TextureUsages::empty()
-            } else {
-                TextureUsages::TEXTURE_BINDING
-            },
-        view_formats: if srgb_view && alternate_format != format {
-            std::slice::from_ref(&alternate_format)
-        } else {
-            &[]
-        },
-    });
-    let default_view = texture.create_view(&TextureViewDescriptor::default());
-    Surface {
-        texture,
-        default_view,
-    }
-}
-
-/// An input image's bind groups. Native views feed luma thresholds (the
-/// shader re-encodes sRGB reads); sRGB views provide linear interpolation and
-/// averaging.
-fn inputs(
-    device: &RenderDevice,
-    cache: &PipelineCache,
-    layout: &BindGroupLayoutDescriptor,
-    source: &Texture,
-    uniform: &UniformBuffer<Info>,
-    calibration: Option<&TextureView>,
-) -> Inputs {
-    let format = source.format();
-    let bind = |view_format| {
-        let color = color_view(source, view_format);
-        let mut entries = vec![
-            BindGroupEntry {
-                binding: 0,
-                resource: BindingResource::TextureView(&color),
-            },
-            BindGroupEntry {
-                binding: 1,
-                resource: uniform.binding().unwrap(),
-            },
-        ];
-        if let Some(calibration) = calibration {
-            entries.push(BindGroupEntry {
-                binding: 2,
-                resource: BindingResource::TextureView(calibration),
-            });
-        }
-        device.create_bind_group("SMAA input", &cache.get_bind_group_layout(layout), &entries)
-    };
-    Inputs {
-        edges: bind(format),
-        neighborhood: bind(format.add_srgb_suffix()),
-    }
-}
-
-/// The edge, weight and neighborhood passes' own bind groups.
-fn pass_groups(
-    device: &RenderDevice,
-    cache: &PipelineCache,
-    state: &State,
-    area: &GpuImage,
-    search: &GpuImage,
-    edges: &Surface,
-    weights: &Surface,
-) -> [BindGroup; 3] {
-    let layouts = &state.layouts;
-    [
-        device.create_bind_group(
-            "SMAA edge",
-            &cache.get_bind_group_layout(&layouts.edge),
-            &BindGroupEntries::sequential((&state.sampler,)),
-        ),
-        device.create_bind_group(
-            "SMAA weights",
-            &cache.get_bind_group_layout(&layouts.weight),
-            &BindGroupEntries::sequential((
-                &edges.default_view,
-                &state.sampler,
-                &search.texture_view,
-                &area.texture_view,
-            )),
-        ),
-        device.create_bind_group(
-            "SMAA neighborhood",
-            &cache.get_bind_group_layout(&layouts.neighborhood),
-            &BindGroupEntries::sequential((&weights.default_view, &state.sampler)),
-        ),
-    ]
-}
-
-/// What the native frame needs to run SMAA: its pipelines, layouts and lookup
-/// tables.
-#[derive(bevy::ecs::system::SystemParam)]
-pub(crate) struct NativeContext<'w> {
-    state: Option<ResMut<'w, State>>,
-    luts: Option<Res<'w, Luts>>,
-    blit: Option<Res<'w, BlitPipeline>>,
-    specialized: Option<ResMut<'w, SpecializedRenderPipelines<BlitPipeline>>>,
-}
-
-/// SMAA for the native frame renderer, on textures it owns: one set per view
-/// size, since the model preview and reflection images need not match the scene's.
 #[derive(Default)]
 pub(crate) struct Native(Vec<NativeView>);
 struct NativeView {
     size: UVec2,
     format: TextureFormat,
     mode: Smaa,
-    pipelines: Pipelines,
-    edges: Surface,
-    stencil: Surface,
-    weights: Surface,
+    passes: Passes,
     uniform: UniformBuffer<Info>,
-    groups: [BindGroup; 3],
-    /// S2x: the readable two-sample scene image, its separated samples and
-    /// their input bind groups.
-    spatial: Option<(SpatialSamples, [Inputs; 2])>,
-    /// Input bind groups and sRGB destination views of the few textures the
-    /// native frame alternates between.
+    spatial: Option<Spatial>,
     inputs: Vec<(TextureId, Inputs)>,
     outputs: Vec<(TextureId, TextureView)>,
 }
 
-impl NativeView {
-    fn output(&mut self, destination: &Texture) -> &TextureView {
-        if !self.outputs.iter().any(|(id, _)| *id == destination.id()) {
-            if self.outputs.len() >= 6 {
-                self.outputs.remove(0);
-            }
-            self.outputs.push((
-                destination.id(),
-                color_view(destination, self.format.add_srgb_suffix()),
-            ));
-        }
-        &self
-            .outputs
-            .iter()
-            .find(|(id, _)| *id == destination.id())
-            .unwrap()
-            .1
-    }
+struct Passes {
+    pipelines: Pipelines,
+    edges: TextureView,
+    weights: TextureView,
+    stencil: TextureView,
+    edge: BindGroup,
+    weight: BindGroup,
+    neighborhood: BindGroup,
 }
+impl Passes {
+    fn new(
+        gpu: &Gpu,
+        state: &State,
+        size: UVec2,
+        pipelines: Pipelines,
+        area: &GpuImage,
+        search: &GpuImage,
+    ) -> Self {
+        let view = |name, format| {
+            gpu.texture(name, size, format, 1, false)
+                .create_view(&default())
+        };
+        let edges = view("SMAA edges", TextureFormat::Rg8Unorm);
+        let weights = view("SMAA weights", TextureFormat::Rgba8Unorm);
+        let sampler = &state.sampler;
+        Self {
+            edge: gpu.bind(
+                "SMAA edge",
+                &state.edge,
+                &BindGroupEntries::sequential((sampler,)),
+            ),
+            weight: gpu.bind(
+                "SMAA weights",
+                &state.weight,
+                &BindGroupEntries::sequential((
+                    &edges,
+                    sampler,
+                    &search.texture_view,
+                    &area.texture_view,
+                )),
+            ),
+            neighborhood: gpu.bind(
+                "SMAA neighborhood",
+                &state.neighborhood,
+                &BindGroupEntries::sequential((&weights, sampler)),
+            ),
+            stencil: view("SMAA stencil", TextureFormat::Stencil8),
+            pipelines,
+            edges,
+            weights,
+        }
+    }
 
-fn info(size: UVec2, sample: u32) -> Info {
-    Info {
-        rt_metrics: Vec4::new(
-            1. / size.x as f32,
-            1. / size.y as f32,
-            size.x as f32,
-            size.y as f32,
-        ),
-        sample,
+    /// Edge detection, blending weights and neighborhood blending of each input
+    /// into the same sRGB destination. Only the second spatial sample loads it.
+    fn reconstruct(
+        &self,
+        encoder: &mut CommandEncoder,
+        cache: &PipelineCache,
+        destination: &TextureView,
+        inputs: &[Inputs],
+    ) {
+        let pipelines = self.pipelines;
+        for (sample, input) in inputs.iter().enumerate() {
+            for (target, pipeline, source, group, stencil) in [
+                (
+                    &self.edges,
+                    pipelines.edge,
+                    &input.edges,
+                    &self.edge,
+                    Some(LoadOp::Clear(0)),
+                ),
+                (
+                    &self.weights,
+                    pipelines.weight,
+                    &input.edges,
+                    &self.weight,
+                    Some(LoadOp::Load),
+                ),
+                (
+                    destination,
+                    pipelines.neighborhood[sample],
+                    &input.neighborhood,
+                    &self.neighborhood,
+                    None,
+                ),
+            ] {
+                let average = sample == 1 && stencil.is_none();
+                let mut pass = encoder.begin_render_pass(&RenderPassDescriptor {
+                    label: Some("SMAA reconstruction"),
+                    color_attachments: &[attachment(
+                        target,
+                        if average {
+                            LoadOp::Load
+                        } else {
+                            LoadOp::Clear(wgpu::Color::TRANSPARENT)
+                        },
+                    )],
+                    depth_stencil_attachment: stencil.map(|load| {
+                        RenderPassDepthStencilAttachment {
+                            view: &self.stencil,
+                            depth_ops: None,
+                            stencil_ops: Some(Operations {
+                                load,
+                                store: StoreOp::Store,
+                            }),
+                        }
+                    }),
+                    ..default()
+                });
+                pass.set_pipeline(cache.get_render_pipeline(pipeline).unwrap());
+                pass.set_bind_group(0, source, &[]);
+                pass.set_bind_group(1, group, &[]);
+                if stencil.is_some() {
+                    pass.set_stencil_reference(1);
+                }
+                if average {
+                    pass.set_blend_constant(wgpu::Color {
+                        r: 0.5,
+                        g: 0.5,
+                        b: 0.5,
+                        a: 0.5,
+                    });
+                }
+                pass.draw(0..3, 0..1);
+            }
+        }
     }
 }
 
@@ -674,36 +642,27 @@ impl Native {
     /// without SMAA always are.
     #[cfg(test)]
     pub(crate) fn ready(&self, mode: AntiAliasing, size: UVec2, cache: &PipelineCache) -> bool {
-        let Some(mode) = Smaa::new(mode) else {
-            return true;
-        };
-        self.0.iter().any(|view| {
-            view.size == size
-                && view.mode == mode
-                && view.pipelines.ready(cache)
-                && view.spatial.as_ref().is_none_or(|(spatial, _)| {
-                    spatial
-                        .calibrated
-                        .load(std::sync::atomic::Ordering::Relaxed)
-                })
+        Smaa::new(mode).is_none_or(|mode| {
+            self.0.iter().any(|view| {
+                view.size == size
+                    && view.mode == mode
+                    && view.passes.pipelines.ready(cache)
+                    && view.spatial.as_ref().is_none_or(|s| s.calibrated)
+            })
         })
     }
 
-    /// This size's resources for `mode`, once its pipelines and lookup tables
-    /// are ready. Until then the caller draws without SMAA (S2x as plain
-    /// MSAA).
-    #[allow(clippy::too_many_arguments)]
+    /// Until the lookup tables and pipelines are ready the caller draws
+    /// without SMAA, using plain MSAA for S2x.
     fn view(
         &mut self,
         context: &mut NativeContext,
         mode: Smaa,
         images: &RenderAssets<GpuImage>,
-        cache: &PipelineCache,
-        device: &RenderDevice,
-        queue: &RenderQueue,
+        gpu: &Gpu,
         size: UVec2,
         format: TextureFormat,
-    ) -> Option<usize> {
+    ) -> Option<&mut NativeView> {
         let NativeContext {
             state: Some(state),
             luts: Some(luts),
@@ -717,112 +676,37 @@ impl Native {
         let pipelines = match state.pipelines.get(&(format, mode.0)) {
             Some(pipelines) => *pipelines,
             None => {
-                let pipelines = queue_pipelines(state, cache, format, mode, blit, specialized);
+                let pipelines = queue_pipelines(state, gpu.cache, format, mode, blit, specialized);
                 state.pipelines.insert((format, mode.0), pipelines);
                 pipelines
             }
         };
-        if !pipelines.ready(cache) {
+        if !pipelines.ready(gpu.cache) {
             return None;
         }
-        if let Some(index) = self
+        let index = self
             .0
             .iter()
-            .position(|view| view.size == size && view.format == format && view.mode == mode)
-        {
-            return Some(index);
-        }
-        // A resized scene, the preview's startup size and the field reflection
-        // can all draw in one frame. Retain all three to avoid cache thrashing.
-        if self.0.len() >= 3 {
-            self.0.remove(0);
-        }
-        let edges = surface(
-            device,
-            "SMAA edges",
-            size,
-            TextureFormat::Rg8Unorm,
-            1,
-            false,
-        );
-        let stencil = surface(
-            device,
-            "SMAA stencil",
-            size,
-            TextureFormat::Stencil8,
-            1,
-            false,
-        );
-        let weights = surface(
-            device,
-            "SMAA weights",
-            size,
-            TextureFormat::Rgba8Unorm,
-            1,
-            false,
-        );
-        let mut uniform = UniformBuffer::from(info(size, 0));
-        uniform.write_buffer(device, queue);
-        let groups = pass_groups(device, cache, state, area, search, &edges, &weights);
-        let spatial = mode.s2x().then(|| {
-            let msaa = surface(device, "S2x readable MSAA", size, format, 2, true);
-            let calibration = surface(
-                device,
-                "S2x measured positions",
-                UVec2::ONE,
-                format,
-                2,
-                true,
-            );
-            let colors = [
-                surface(device, "S2x sample 0", size, format, 1, true),
-                surface(device, "S2x sample 1", size, format, 1, true),
-            ];
-            let split = device.create_bind_group(
-                "S2x split",
-                &cache.get_bind_group_layout(&state.layouts.split),
-                &BindGroupEntries::sequential((&msaa.default_view,)),
-            );
-            let inputs = std::array::from_fn(|sample| {
-                let mut uniform = UniformBuffer::from(info(size, sample as u32));
-                uniform.write_buffer(device, queue);
-                inputs(
-                    device,
-                    cache,
-                    &state.layouts.common[1],
-                    &colors[sample].texture,
-                    &uniform,
-                    Some(&calibration.default_view),
-                )
+            .position(|v| (v.size, v.format, v.mode) == (size, format, mode))
+            .unwrap_or_else(|| {
+                // A resized scene, preview and field reflection may all draw in one frame.
+                if self.0.len() >= 3 {
+                    self.0.remove(0);
+                }
+                self.0.push(NativeView {
+                    size,
+                    format,
+                    mode,
+                    passes: Passes::new(gpu, state, size, pipelines, area, search),
+                    uniform: gpu.uniform(size, 0),
+                    spatial: mode.s2x().then(|| gpu.spatial(state, size, format)),
+                    inputs: Vec::new(),
+                    outputs: Vec::new(),
+                });
+                self.0.len() - 1
             });
-            (
-                SpatialSamples {
-                    calibrated: std::sync::atomic::AtomicBool::new(false),
-                    msaa,
-                    calibration,
-                    colors,
-                    split,
-                },
-                inputs,
-            )
-        });
-        self.0.push(NativeView {
-            size,
-            format,
-            mode,
-            pipelines,
-            edges,
-            stencil,
-            weights,
-            uniform,
-            groups,
-            spatial,
-            inputs: Vec::new(),
-            outputs: Vec::new(),
-        });
-        Some(self.0.len() - 1)
+        self.0.get_mut(index)
     }
-
     /// Reconstruct `input` into `destination` with a regular preset, as
     /// Bevy's SMAA pass does at the end of a camera. False, with nothing
     /// recorded, while the pipelines or lookup tables are not ready.
@@ -843,49 +727,23 @@ impl Native {
             return false;
         };
         let size = UVec2::new(input.width(), input.height());
-        let Some(index) = self.view(
-            context,
-            mode,
-            images,
-            cache,
+
+        let gpu = Gpu {
             device,
+            cache,
             queue,
-            size,
-            input.format(),
-        ) else {
+        };
+        let Some(view) = self.view(context, mode, images, &gpu, size, input.format()) else {
             return false;
         };
-        let layout = &context.state.as_ref().unwrap().layouts.common[0];
-        let view = &mut self.0[index];
-        if !view.inputs.iter().any(|(id, _)| *id == input.id()) {
-            if view.inputs.len() >= 6 {
-                view.inputs.remove(0);
-            }
-            let group = inputs(device, cache, layout, input, &view.uniform, None);
-            view.inputs.push((input.id(), group));
-        }
-        view.output(destination);
-        let view = &self.0[index];
-        let input = &view
-            .inputs
-            .iter()
-            .find(|(id, _)| *id == input.id())
-            .unwrap()
-            .1;
-        let destination = &view
-            .outputs
-            .iter()
-            .find(|(id, _)| *id == destination.id())
-            .unwrap()
-            .1;
-        passes(
-            encoder,
-            &view.passes(),
-            &view.pipelines,
-            cache,
-            destination,
-            &[input],
-        );
+        let input = cached(&mut view.inputs, input, || {
+            gpu.inputs(context.state.as_ref().unwrap(), input, &view.uniform, None)
+        });
+        let destination = cached(&mut view.outputs, destination, || {
+            color_view(destination, view.format.add_srgb_suffix())
+        });
+        view.passes
+            .reconstruct(encoder, cache, destination, std::slice::from_ref(input));
         true
     }
 
@@ -904,11 +762,15 @@ impl Native {
         format: TextureFormat,
     ) -> Option<TextureView> {
         let mode = Smaa::new(AntiAliasing::SmaaS2x)?;
-        let index = self.view(context, mode, images, cache, device, queue, size, format)?;
-        let (spatial, _) = self.0[index].spatial.as_ref()?;
-        Some(spatial.msaa.default_view.clone())
-    }
 
+        let gpu = Gpu {
+            device,
+            cache,
+            queue,
+        };
+        let view = self.view(context, mode, images, &gpu, size, format)?;
+        Some(view.spatial.as_ref()?.msaa.clone())
+    }
     /// S2x, after the scene part drew into [`Self::s2x_target`]: measure the
     /// sample order once, separate both samples and reconstruct each into
     /// `destination`, the second blended at half, as `render_s2x` does.
@@ -924,69 +786,34 @@ impl Native {
         }) else {
             return;
         };
-        view.output(destination);
-        let view = &*view;
-        let (spatial, inputs) = view.spatial.as_ref().unwrap();
-        let raster = view.pipelines.raster.unwrap();
-        if !spatial
-            .calibrated
-            .swap(true, std::sync::atomic::Ordering::Relaxed)
-        {
-            let mut pass = encoder.begin_render_pass(&RenderPassDescriptor {
-                label: Some("S2x calibrate sample order"),
-                color_attachments: &[Some(attachment(
-                    &spatial.calibration.default_view,
-                    LoadOp::Clear(LinearRgba::BLACK),
-                ))],
-                ..default()
-            });
-            pass.set_pipeline(cache.get_render_pipeline(raster.calibrate).unwrap());
-            pass.draw(0..3, 0..1);
+        let spatial = view.spatial.as_mut().unwrap();
+        let pipelines = view.passes.pipelines.spatial.unwrap();
+        let clear = LoadOp::Clear(wgpu::Color::BLACK);
+        if !spatial.calibrated {
+            fullscreen::draw(
+                encoder,
+                "S2x calibrate sample order",
+                cache.get_render_pipeline(pipelines.calibrate).unwrap(),
+                [&spatial.calibration],
+                clear,
+                None,
+            );
+            spatial.calibrated = true;
         }
-        {
-            let mut pass = encoder.begin_render_pass(&RenderPassDescriptor {
-                label: Some("S2x separate samples"),
-                color_attachments: &spatial.colors.each_ref().map(|t| {
-                    Some(attachment(
-                        &t.default_view,
-                        LoadOp::Clear(LinearRgba::BLACK),
-                    ))
-                }),
-                ..default()
-            });
-            pass.set_pipeline(cache.get_render_pipeline(raster.split).unwrap());
-            pass.set_bind_group(0, &spatial.split, &[]);
-            pass.draw(0..3, 0..1);
-        }
-        let destination = &view
-            .outputs
-            .iter()
-            .find(|(id, _)| *id == destination.id())
-            .unwrap()
-            .1;
-        passes(
+        fullscreen::draw(
             encoder,
-            &view.passes(),
-            &view.pipelines,
-            cache,
-            destination,
-            &[&inputs[0], &inputs[1]],
+            "S2x separate samples",
+            cache.get_render_pipeline(pipelines.split).unwrap(),
+            [&spatial.colors[0], &spatial.colors[1]],
+            clear,
+            Some((&spatial.split, &[])),
         );
+        let destination = cached(&mut view.outputs, destination, || {
+            color_view(destination, view.format.add_srgb_suffix())
+        });
+        view.passes
+            .reconstruct(encoder, cache, destination, &spatial.inputs);
     }
 }
-
-impl NativeView {
-    fn passes(&self) -> Passes<'_> {
-        Passes {
-            edges: &self.edges.default_view,
-            weights: &self.weights.default_view,
-            stencil: &self.stencil.default_view,
-            edge: &self.groups[0],
-            weight: &self.groups[1],
-            neighborhood: &self.groups[2],
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests;

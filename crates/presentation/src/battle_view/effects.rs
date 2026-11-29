@@ -23,11 +23,11 @@ use bevy::{
 };
 use resonance_battle::{BattleFrame, ModelFrame, ParticleFrame, ResourceId};
 use resonance_content::{
-    TextureBinding, TextureWrap,
-    battle_effect::{EffectImage, EffectTexture as Texture},
+    CullFace, TextureBinding, TextureWrap,
+    battle_effect::{EffectImage, EffectTexture as Texture, UvAnimation, UvChange},
     battle_effect::{
         declaration::Declaration,
-        visual::{ModelVisual, ParticleTexture},
+        visual::{ModelVisual, ParticleVisual},
     },
     diagnostics::Diagnostics,
 };
@@ -105,9 +105,9 @@ impl ModelStyle {
         surface.depth_equal = true;
         if !surface.constant_color {
             surface.cull = if self.cull_back {
-                resonance_content::CullFace::Back
+                CullFace::Back
             } else {
-                resonance_content::CullFace::None
+                CullFace::None
             };
         }
         surface
@@ -163,41 +163,58 @@ impl Bank {
         blend: Option<u8>,
     ) -> Result<(MaterialKey, [u32; 2])> {
         let visual = declaration.particle_visual()?;
-        let (atlas, size) = match visual.texture {
-            ParticleTexture::Untextured => (None, [1; 2]),
-            ParticleTexture::Atlas {
-                slot,
-                dual,
-                palette_set,
-            } => {
-                let textures = &self.textures[&slot];
-                let color = textures[0].palette_image(palette_set, palettes[0])?;
-                let alpha = dual
-                    .then(|| textures[1].palette_image(palette_set, palettes[1]))
-                    .transpose()?;
-                let page = &textures[0].images[color];
-                (
-                    Some(Atlas {
-                        resource,
-                        slot,
-                        color,
-                        alpha,
-                    }),
-                    page.size,
-                )
+        let (atlas, size) = match visual.texture.slot() {
+            None => (None, [1; 2]),
+            Some(slot) => {
+                let pages = &self.textures[&slot];
+                let [color, alpha] = palette_pages(visual, pages, palettes)?;
+                let atlas = Atlas {
+                    resource,
+                    slot,
+                    color,
+                    alpha: visual.texture.dual().then_some(alpha),
+                };
+                (Some(atlas), pages[0].images[color].size)
             }
         };
-        Ok((
-            MaterialKey {
-                atlas,
-                blend: particle_blend(blend.unwrap_or(visual.blend))?,
-                depth_test: visual.depth_test,
-                depth_write: visual.depth_write,
-                clip_below_floor: declaration.template()?.state.effect_group.is_some(),
-                cull_back,
-            },
-            size,
-        ))
+        let blend = particle_blend(blend.unwrap_or(visual.blend))?;
+        let clip = declaration.template()?.state.effect_group.is_some();
+        let mut key = MaterialKey::sprite(visual, clip, blend, cull_back);
+        key.atlas = atlas;
+        Ok((key, size))
+    }
+}
+
+fn palette_pages(
+    visual: &ParticleVisual,
+    textures: &[Texture],
+    pair: [u8; 2],
+) -> Result<[usize; 2]> {
+    let set = visual.texture.palette_set();
+    let color = textures[0].palette_image(set, pair[0])?;
+    let alpha = if visual.texture.dual() {
+        textures[1].palette_image(set, pair[1])?
+    } else {
+        0
+    };
+    Ok([color, alpha])
+}
+
+impl MaterialKey {
+    fn sprite(
+        visual: &ParticleVisual,
+        clip_below_floor: bool,
+        blend: Blend,
+        cull_back: bool,
+    ) -> Self {
+        Self {
+            atlas: None,
+            blend,
+            depth_test: visual.depth_test,
+            depth_write: visual.depth_write,
+            clip_below_floor,
+            cull_back,
+        }
     }
 }
 
@@ -564,272 +581,191 @@ impl Effects {
         commands: &mut Commands,
         surfaces: &mut Assets<TitleSurface>,
     ) -> Result<()> {
-        self.models.placement = match view {
-            View::Menu(_, placement) => Some(placement),
-            View::Battle(..) => None,
+        let (bodies, camera, placement) = match view {
+            View::Battle(frame, camera) => (frame.models.as_slice(), camera, None),
+            View::Menu(bodies, placement) => {
+                // Billboards face the viewport camera in the actor's space.
+                // Undo only the rotation so their authored sizes still scale.
+                let (_, rotation, _) = placement.transform.to_scale_rotation_translation();
+                (bodies, Mat3::from_quat(rotation.inverse()), Some(placement))
+            }
         };
+        self.models.placement = placement;
         self.models.retain(particles, commands, surfaces);
-        for (index, particle) in particles.iter().enumerate() {
-            let Some(model) = &particle.model else {
+        // Bind models first. Their joint poses must be retained even if a later
+        // sprite fails validation, and diagnostics follow submission order.
+        for (index, p) in particles.iter().enumerate() {
+            let Some(model) = &p.model else {
                 continue;
             };
-            let result = (|| {
+            let mut draw = || {
                 let member = self
                     .banks
-                    .get(&particle.resource)
-                    .and_then(|bank| bank.members.get(&particle.member))
+                    .get(&p.resource)
+                    .and_then(|b| b.members.get(&p.member))
                     .context("unprepared model particle declaration")?;
                 let visual = member.declaration.model_visual()?;
-                let pass = order.effect(particle.draw_after, !visual.before_actor)?;
-                let style = ModelStyle::new(visual, particle.state.colors[0][3] == 255);
+                let pass = order.effect(p.draw_after, !visual.before_actor)?;
+                let style = ModelStyle::new(visual, p.state.colors[0][3] == 255);
                 self.models
-                    .apply(particle, style, pass, index, light, commands, surfaces)
-            })();
-            if let Err(error) = result {
-                self.models.hide((particle.id, model.resource), commands);
-                self.diagnostics.report(
-                    &format!(
-                        "battle model particle {}:{}",
-                        particle.resource, particle.member
-                    ),
-                    error,
-                )?;
+                    .apply(p, style, pass, index, light, commands, surfaces)
+            };
+            if let Err(error) = draw() {
+                self.models.hide((p.id, model.resource), commands);
+                let label = format!("battle model particle {}:{}", p.resource, p.member);
+                self.diagnostics.report(&label, error)?;
             }
         }
-        let result = self.sprites(models, particles, sparkles, view, commands, order);
-        if let View::Battle(frame, _) = view {
-            if let Err(error) = result {
-                return self.diagnostics.report("battle effects", error);
-            }
-            self.shadows(frame, models, commands)?;
-            Ok(())
-        } else {
-            result
-        }
-    }
-
-    fn sprites(
-        &mut self,
-        models: &BTreeMap<ResourceId, super::Model>,
-        particles: &[ParticleFrame],
-        wing_sparkles: &[super::accessories::Sparkle],
-        view: View<'_>,
-        commands: &mut Commands,
-        actor_order: &ActorOrder,
-    ) -> Result<()> {
         for entity in self.entities() {
             commands.entity(entity).insert(Visibility::Hidden);
         }
-        let (bodies, camera, layer, placement) = match view {
-            View::Battle(frame, camera) => (frame.models.as_slice(), camera, LAYER, None),
-            View::Menu(bodies, Placement { layer, transform }) => {
-                // Billboards face the viewport camera in the actor's space.
-                // Undo only the rotation so their authored sizes still scale.
-                let (_, rotation, _) = transform.to_scale_rotation_translation();
-                let camera = Mat3::from_quat(rotation.inverse());
-                let global = GlobalTransform::from(bevy::math::Affine3A::from_mat4(transform));
-                (bodies, camera, layer, Some(global))
-            }
-        };
         self.stream.next = 0;
-        self.stream.layer = layer;
-        self.stream.placement = placement;
-        for (order, particle) in particles.iter().enumerate() {
-            let result = (|| -> Result<()> {
-                let bank = self
-                    .banks
-                    .get(&particle.resource)
-                    .context("unprepared particle render resource")?;
-                let declaration = bank
-                    .members
-                    .get(&particle.member)
-                    .map(|member| &member.declaration)
-                    .context("unprepared particle render member")?;
-                if matches!(declaration, Declaration::ModelParticle { .. }) {
-                    return Ok(());
-                }
-                let (key, size) = bank.material(
-                    particle.resource,
-                    declaration,
-                    particle.state.palettes,
-                    particle.state.cull_back,
-                    particle.state.blend,
-                )?;
-                let owner = || {
-                    bodies
-                        .iter()
-                        .find(|m| m.actor == particle.owner)
-                        .context("missing particle owner model")
-                };
-                let bone = |model: &ModelFrame, index: usize| -> Result<Mat4> {
-                    let local = model
-                        .bones
-                        .get(index)
-                        .context("missing particle owner bone")?;
-                    Ok(Mat4::from_cols_array_2d(&model.world) * Mat4::from_cols_array_2d(local))
-                };
-                let bone_world = particle
-                    .owner_bone
-                    .map(|index| bone(owner()?, usize::from(index)))
-                    .transpose()?;
-                let visual = declaration.particle_visual()?;
-                let (surface, sample, major) = if visual.scene_sample.is_some() {
-                    let atlas = key.atlas.context("scene particle has no atlas")?;
-                    let alpha = atlas
-                        .alpha
-                        .context("scene particle has no opacity palette")?;
-                    let sample = crate::native::SceneSample {
-                        mask: Some(bank.images[&(atlas.slot, 1, alpha)].clone()),
-                        mask_region: bank.textures[&atlas.slot][1].images[alpha].region,
-                        depth_test: visual.depth_test,
-                        ..default()
-                    };
-                    (self.materials.values().next(), Some(sample), Layer::Effects)
-                } else {
-                    (
-                        self.materials.get(&key),
-                        None,
-                        actor_order.effect(particle.draw_after, visual.after_actor)?,
-                    )
-                };
-                let surface = surface.context("particle selected an unprepared material")?;
-                self.stream.publish(
-                    commands,
-                    surface,
-                    sample,
-                    DrawOrder(major, order, 0),
-                    |vertices| {
-                        if let Some(group) = particle.state.effect_group {
-                            let model = owner()?;
-                            if !model.visible {
-                                return Ok(());
-                            }
-                            let bones = models
-                                .get(&model.resource)
-                                .and_then(|model| model.effect_groups.get(usize::from(group)))
-                                .context("unprepared particle effect group")?;
-                            let points = bones
-                                .iter()
-                                .map(|&index| Ok(bone(model, index)?.transform_point3(Vec3::ZERO)));
-                            geometry::group(
-                                vertices,
-                                &particle.state,
-                                particle.heading,
-                                declaration,
-                                geometry::Uv::particle(particle, size),
-                                camera,
-                                points,
-                            )?;
-                        } else {
-                            geometry::particle(
-                                vertices,
-                                particle,
-                                declaration,
-                                size,
-                                camera,
-                                bone_world,
-                            )?;
-                        }
-                        if let Some(offset) = visual.scene_sample {
-                            // Scene sampling stores displacement in the unused normals
-                            // so equal-mask particles share one contiguous draw.
-                            vertices
-                                .normals
-                                .fill([f32::from(offset[0]), f32::from(offset[1]), 0.]);
-                        }
-                        Ok(())
-                    },
-                )
-            })();
-            if let Err(error) = result {
-                self.diagnostics.report(
-                    &format!(
-                        "battle particle draw {}:{}",
-                        particle.resource, particle.member
-                    ),
-                    error,
-                )?;
+        self.stream.layer = placement.map_or(LAYER, |p| p.layer);
+        self.stream.placement =
+            placement.map(|p| GlobalTransform::from(bevy::math::Affine3A::from_mat4(p.transform)));
+        let mut draw = |index, p: &ParticleFrame| -> Result<()> {
+            let bank = self
+                .banks
+                .get(&p.resource)
+                .context("unprepared particle render resource")?;
+            let member = bank
+                .members
+                .get(&p.member)
+                .context("unprepared particle render member")?;
+            let declaration = &member.declaration;
+            if matches!(declaration, Declaration::ModelParticle { .. }) {
+                return Ok(());
             }
-        }
-        if let Some(resource) = self.wing_resource {
-            let texture = &self.banks[&resource].textures[&0][0];
-            for (index, palette) in ModelAccessory::SPARKLE_PALETTES.into_iter().enumerate() {
-                let sparkles = wing_sparkles
+            let state = &p.state;
+            let (key, size) = bank.material(
+                p.resource,
+                declaration,
+                state.palettes,
+                state.cull_back,
+                state.blend,
+            )?;
+            let owner = || {
+                bodies
                     .iter()
-                    .filter(|sparkle| sparkle.palette() == palette);
-                let key = wing_key(resource, texture.palette_image(0, palette)?);
-                let material = self
-                    .materials
-                    .get(&key)
-                    .context("wing sparkle palette is not prepared")?;
-                self.stream.publish(
-                    commands,
-                    material,
-                    None,
-                    DrawOrder(Layer::Effects, particles.len() + index, 0),
-                    |vertices| {
-                        geometry::wing_sparkles(vertices, sparkles, camera);
+                    .find(|m| m.actor == p.owner)
+                    .context("missing particle owner model")
+            };
+            let bone = |model: &ModelFrame, index: usize| -> Result<Mat4> {
+                let local = model
+                    .bones
+                    .get(index)
+                    .context("missing particle owner bone")?;
+                Ok(Mat4::from_cols_array_2d(&model.world) * Mat4::from_cols_array_2d(local))
+            };
+            let anchor = p
+                .owner_bone
+                .map(|index| bone(owner()?, usize::from(index)))
+                .transpose()?;
+            let visual = declaration.particle_visual()?;
+            let (surface, sample, layer) = if visual.scene_sample.is_some() {
+                let atlas = key.atlas.context("scene particle has no atlas")?;
+                let alpha = atlas
+                    .alpha
+                    .context("scene particle has no opacity palette")?;
+                let sample = crate::native::SceneSample {
+                    mask: Some(bank.images[&(atlas.slot, 1, alpha)].clone()),
+                    mask_region: bank.textures[&atlas.slot][1].images[alpha].region,
+                    depth_test: visual.depth_test,
+                    ..default()
+                };
+                (self.materials.values().next(), Some(sample), Layer::Effects)
+            } else {
+                let layer = order.effect(p.draw_after, visual.after_actor)?;
+                (self.materials.get(&key), None, layer)
+            };
+            let surface = surface.context("particle selected an unprepared material")?;
+            let emit = |out: &mut geometry::Vertices| {
+                if let Some(group) = state.effect_group {
+                    let owner = owner()?;
+                    if !owner.visible {
+                        return Ok(());
+                    }
+                    let bones = models
+                        .get(&owner.resource)
+                        .and_then(|m| m.effect_groups.get(usize::from(group)))
+                        .context("unprepared particle effect group")?;
+                    let points = bones
+                        .iter()
+                        .map(|&i| Ok(bone(owner, i)?.transform_point3(Vec3::ZERO)));
+                    let uv = geometry::Uv::particle(p, size);
+                    geometry::group(out, state, p.heading, declaration, uv, camera, points)?;
+                } else {
+                    geometry::particle(out, p, declaration, size, camera, anchor)?;
+                }
+                if let Some([x, y]) = visual.scene_sample {
+                    // Equal-mask particles batch together. Normals carry displacement.
+                    out.normals.fill([f32::from(x), f32::from(y), 0.]);
+                }
+                Ok(())
+            };
+            self.stream
+                .publish(commands, surface, sample, DrawOrder(layer, index, 0), emit)
+        };
+        let sprites = particles.iter().enumerate().try_for_each(|(i, p)| {
+            draw(i, p).or_else(|error| {
+                let label = format!("battle particle draw {}:{}", p.resource, p.member);
+                self.diagnostics.report(&label, error)
+            })
+        });
+        let sprites = sprites.and_then(|()| {
+            if let Some(resource) = self.wing_resource {
+                let texture = &self.banks[&resource].textures[&0][0];
+                for (i, palette) in ModelAccessory::SPARKLE_PALETTES.into_iter().enumerate() {
+                    let group = sparkles.iter().filter(|s| s.palette() == palette);
+                    let key = wing_key(resource, texture.palette_image(0, palette)?);
+                    let surface = self
+                        .materials
+                        .get(&key)
+                        .context("wing sparkle palette is not prepared")?;
+                    let order = DrawOrder(Layer::Effects, particles.len() + i, 0);
+                    self.stream.publish(commands, surface, None, order, |out| {
+                        geometry::wing_sparkles(out, group, camera);
                         Ok(())
-                    },
-                )?;
+                    })?;
+                }
             }
+            Ok(())
+        });
+        let View::Battle(frame, _) = view else {
+            return sprites;
+        };
+        if let Err(error) = sprites {
+            return self.diagnostics.report("battle effects", error);
         }
-        Ok(())
-    }
-
-    fn shadows(
-        &mut self,
-        frame: &BattleFrame,
-        models: &BTreeMap<ResourceId, super::Model>,
-        commands: &mut Commands,
-    ) -> Result<()> {
-        let mut actor_shadows = Vec::new();
-        for model in frame
-            .models
+        let mut footprints = [Vec::new(), Vec::new()];
+        for m in bodies
             .iter()
-            .filter(|model| model.visible && super::actor_visible(frame, model.actor))
+            .filter(|m| m.visible && super::actor_visible(frame, m.actor))
         {
-            let Some(shadow) = model.shadow else {
+            let Some(shadow) = m.shadow else {
                 continue;
             };
-            if let Some(bounds) = super::shadow_bounds(models, model)?
-                && let Some((position, radius)) = bounds.sample(
-                    Mat4::from_cols_array_2d(&model.world),
-                    &model.bones,
-                    shadow.scale,
-                    shadow.position[1],
-                )
+            let Some(bounds) = super::shadow_bounds(models, m)? else {
+                continue;
+            };
+            let world = Mat4::from_cols_array_2d(&m.world);
+            if let Some((point, size)) =
+                bounds.sample(world, &m.bones, shadow.scale, shadow.position[1])
             {
-                actor_shadows.push((position, radius, shadow.color));
+                footprints[0].push((point, size, shadow.color));
             }
         }
-        let shadows = actor_shadows
-            .iter()
-            .copied()
-            .map(|(position, radius, color)| (position, radius, color, false))
-            .chain(frame.projectile_shadows.iter().map(|shadow| {
-                (
-                    shadow.position,
-                    shadow.appearance.radius,
-                    shadow.appearance.color,
-                    shadow.appearance.additive,
-                )
-            }));
-        for additive in [false, true] {
-            let footprints = shadows
-                .clone()
-                .filter(|s| s.3 == additive)
-                .map(|(p, r, c, _)| (p, r, c));
-            self.stream.publish(
-                commands,
-                &self.materials[&shadow_key(additive)],
-                None,
-                DrawOrder(Layer::Shadows, usize::from(additive), 0),
-                |vertices| {
-                    geometry::shadows(vertices, footprints);
-                    Ok(())
-                },
-            )?;
+        for s in &frame.projectile_shadows {
+            let a = &s.appearance;
+            footprints[usize::from(a.additive)].push((s.position, a.radius, a.color));
+        }
+        for (i, group) in footprints.into_iter().enumerate() {
+            let surface = &self.materials[&shadow_key(i != 0)];
+            let order = DrawOrder(Layer::Shadows, i, 0);
+            self.stream.publish(commands, surface, None, order, |out| {
+                geometry::shadows(out, group.into_iter());
+                Ok(())
+            })?;
         }
         Ok(())
     }
@@ -857,9 +793,9 @@ fn particle_surface(
         clip_below_floor: key.clip_below_floor,
         depth_equal: true,
         cull: if key.cull_back {
-            resonance_content::CullFace::Back
+            CullFace::Back
         } else {
-            resonance_content::CullFace::None
+            CullFace::None
         },
         ..TitleSurface::textured(color)
     }
@@ -886,18 +822,11 @@ pub(super) fn startup_surfaces<'a>(
         };
         for blend in [blend, Blend::Alpha, Blend::Additive] {
             for cull_back in [false, true] {
-                surfaces.push(particle_surface(
-                    MaterialKey {
-                        atlas: None,
-                        blend,
-                        depth_test: visual.depth_test,
-                        depth_write: visual.depth_write,
-                        clip_below_floor: template.state.effect_group.is_some(),
-                        cull_back,
-                    },
-                    visual.texture.slot().map(|_| image.clone()),
-                    visual.texture.dual().then(|| image.clone()),
-                ));
+                let clip = template.state.effect_group.is_some();
+                let key = MaterialKey::sprite(visual, clip, blend, cull_back);
+                let color = visual.texture.slot().map(|_| image.clone());
+                let alpha = visual.texture.dual().then(|| image.clone());
+                surfaces.push(particle_surface(key, color, alpha));
             }
         }
     }
@@ -935,12 +864,9 @@ fn select_declaration(bank: &RenderEffect, member: u16) -> Result<(Member, Pages
             );
         }
         blends.insert(visual.blend);
-        if let Some(resonance_content::battle_effect::UvAnimation::Frames { frames, .. }) =
-            &template.uv_animation
-        {
+        if let Some(UvAnimation::Frames { frames, .. }) = &template.uv_animation {
             for frame in frames {
-                if let resonance_content::battle_effect::UvChange::Palette { index } = frame.change
-                {
+                if let UvChange::Palette { index } = frame.change {
                     pairs.insert([index, template.state.palettes[1]]);
                 }
             }
@@ -956,21 +882,23 @@ fn select_declaration(bank: &RenderEffect, member: u16) -> Result<(Member, Pages
                 .first()
                 .context("particle texture has no color image")?;
             validate_texture(color)?;
-            let set = visual.texture.palette_set();
-            for pair in &pairs {
-                let page = color.palette_image(set, pair[0])?;
-                selected_pages.insert((slot, 0, page));
-                if visual.texture.dual() {
-                    let alpha = textures
+            let dual = visual.texture.dual();
+            if dual {
+                validate_texture(
+                    textures
                         .get(1)
-                        .context("particle texture has no alpha image")?;
-                    validate_texture(alpha)?;
-                    let alpha_page = alpha.palette_image(set, pair[1])?;
+                        .context("particle texture has no alpha image")?,
+                )?;
+            }
+            for &pair in &pairs {
+                let [c, a] = palette_pages(visual, textures, pair)?;
+                selected_pages.insert((slot, 0, c));
+                if dual {
                     ensure!(
-                        color.images[page].size == alpha.images[alpha_page].size,
+                        color.images[c].size == textures[1].images[a].size,
                         "particle color and alpha atlas dimensions differ"
                     );
-                    selected_pages.insert((slot, 1, alpha_page));
+                    selected_pages.insert((slot, 1, a));
                 }
             }
         }
@@ -1018,11 +946,8 @@ fn wing_key(resource: ResourceId, color: usize) -> MaterialKey {
             color,
             alpha: None,
         }),
-        blend: Blend::Additive,
-        depth_test: true,
-        depth_write: false,
-        clip_below_floor: false,
         cull_back: false,
+        ..shadow_key(true)
     }
 }
 
@@ -1057,6 +982,7 @@ mod tests {
     use resonance_content::{
         battle_effect::EffectImage,
         battle_effect::visual::ParticleShape,
+        battle_effect::visual::ParticleTexture,
         texture::{Filter, Sampler, TextureLod},
     };
 
@@ -1129,10 +1055,7 @@ mod tests {
             &[particle],
             &[],
             [0.; 3],
-            &ActorOrder {
-                actors: vec![3, 3],
-                independent: vec![],
-            },
+            &ActorOrder::preview(vec![3, 3]),
             &mut world.commands(),
             &mut default(),
         )?;

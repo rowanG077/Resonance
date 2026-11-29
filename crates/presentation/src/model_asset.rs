@@ -5,7 +5,7 @@ use anyhow::{Context as ContextExt, Result, ensure};
 use bevy::{
     asset::{AssetPath, LoadContext},
     gltf::{
-        GltfAssetLabel, GltfLoaderSettings,
+        GltfAssetLabel, GltfExtras, GltfLoaderSettings,
         extensions::{ErasedGltfExtensionHandler, GltfExtensionHandler, GltfExtensionHandlers},
         gltf,
     },
@@ -90,28 +90,28 @@ impl Data {
         let mut query = world
             .try_query::<(Entity, &Transform)>()
             .context("model has no transforms")?;
-        let sources: BTreeMap<_, _> = query
-            .iter(world)
-            .map(|(entity, transform)| (entity, *transform))
-            .collect();
+        // Entity order fixes the public layout independently of Bevy archetypes.
+        let mut sources: Vec<_> = query.iter(world).collect();
+        sources.sort_unstable_by_key(|&(entity, _)| entity);
         let indices: HashMap<_, _> = sources
-            .keys()
+            .iter()
             .enumerate()
-            .map(|(index, &entity)| (entity, index))
+            .map(|(i, &(e, _))| (e, i))
             .collect();
         let mut bones = BTreeMap::new();
-        let mut nodes = Vec::new();
-        for (source, transform) in sources {
+        let mut nodes = Vec::with_capacity(sources.len());
+        let mut render = std::collections::BTreeSet::new();
+        let mut authored = vec![None; sources.len()];
+        for (index, (source, &transform)) in sources.into_iter().enumerate() {
             ensure!(transform.is_finite(), "invalid model transform");
-            let index = indices[&source];
-            let extras = world.get::<bevy::gltf::GltfExtras>(source);
+            let entity = world.entity(source);
             let mut camera_facing = false;
+            let extras = entity.get::<GltfExtras>();
             if let Some(extras) = extras {
                 let value: serde_json::Value = serde_json::from_str(&extras.value)?;
                 camera_facing = value["resonance_camera_facing"] == true;
-                if let Some(bone) = value.get("resonance_bone") {
-                    let bone =
-                        usize::try_from(bone.as_u64().context("invalid cooked bone index")?)?;
+                if let Some(b) = value.get("resonance_bone") {
+                    let bone = usize::try_from(b.as_u64().context("invalid cooked bone index")?)?;
                     ensure!(
                         bone <= usize::from(u16::MAX),
                         "cooked bone index exceeds native range"
@@ -120,57 +120,52 @@ impl Data {
                         bones.insert(bone, index).is_none(),
                         "duplicate cooked bone index"
                     );
+                    authored[index] = Some(bone);
                 }
             }
-            let parent = world
-                .get::<ChildOf>(source)
-                .map(|parent| {
+            let parent = entity.get::<ChildOf>().map(ChildOf::parent);
+            let particle_origin =
+                extras.is_some() && parent.is_none_or(|p| world.get::<GltfExtras>(p).is_none());
+            let parent = parent
+                .map(|e| {
                     indices
-                        .get(&parent.parent())
+                        .get(&e)
                         .copied()
                         .context("model has an unbound parent")
                 })
                 .transpose()?;
-            ensure!(
-                world.get::<MaterialSlot>(source).is_none()
-                    || world.get::<Mesh3d>(source).is_some(),
-                "material slot has no mesh"
-            );
-            let draw = world
-                .get::<Mesh3d>(source)
-                .map(|mesh| -> Result<_> {
-                    let slot = *world
-                        .get::<MaterialSlot>(source)
-                        .context("model mesh has no material slot")?;
+            let draw = match (entity.get::<Mesh3d>(), entity.get::<MaterialSlot>()) {
+                (None, None) => None,
+                (None, Some(_)) => anyhow::bail!("material slot has no mesh"),
+                (Some(_), None) => anyhow::bail!("model mesh has no material slot"),
+                (Some(mesh), Some(&slot)) => {
                     slot.index(meshes.len())?;
-                    let skin = world
-                        .get::<SkinnedMesh>(source)
-                        .map(|skin| -> Result<_> {
-                            Ok(Skin {
-                                inverse_bindposes: skin.inverse_bindposes.clone(),
-                                joints: skin
-                                    .joints
-                                    .iter()
-                                    .map(|joint| {
-                                        indices
-                                            .get(joint)
-                                            .copied()
-                                            .context("model has an unbound skin joint")
-                                    })
-                                    .collect::<Result<_>>()?,
-                            })
-                        })
-                        .transpose()?;
-                    Ok(Draw {
+                    render.insert(index);
+                    let mut skin = None;
+                    if let Some(source) = entity.get::<SkinnedMesh>() {
+                        let mut joints = Vec::with_capacity(source.joints.len());
+                        for joint in &source.joints {
+                            let &i = indices
+                                .get(joint)
+                                .context("model has an unbound skin joint")?;
+                            joints.push(i);
+                            render.insert(i);
+                        }
+                        skin = Some(Skin {
+                            joints,
+                            inverse_bindposes: source.inverse_bindposes.clone(),
+                        });
+                    }
+                    Some(Draw {
                         mesh: mesh.0.clone(),
                         slot,
                         skin,
                     })
-                })
-                .transpose()?;
+                }
+            };
             nodes.push(Node {
                 source,
-                name: world.get::<Name>(source).cloned(),
+                name: entity.get::<Name>().cloned(),
                 transform,
                 parent,
                 draw,
@@ -178,46 +173,38 @@ impl Data {
                 suffix: Mat4::IDENTITY,
                 global: Mat4::IDENTITY,
                 camera_facing,
-                particle_origin: extras.is_some()
-                    && world
-                        .get::<ChildOf>(source)
-                        .is_none_or(|p| world.get::<bevy::gltf::GltfExtras>(p.parent()).is_none()),
+                particle_origin,
             });
         }
         ensure!(
             bones.keys().copied().eq(0..bones.len()),
             "incomplete cooked skeleton"
         );
-        let bone_indices: HashMap<_, _> = bones.iter().map(|(&bone, &node)| (node, bone)).collect();
-        let mut render = std::collections::BTreeSet::new();
+        // Preserve the leaf-to-root multiplication order. No valid path can
+        // exceed the node count, so cycle checks need no per-node allocation.
         for index in 0..nodes.len() {
-            if let Some(draw) = &nodes[index].draw {
-                render.insert(index);
-                if let Some(skin) = &draw.skin {
-                    render.extend(&skin.joints);
-                }
-            }
             let (mut current, mut suffix, mut global, mut bone) =
                 (Some(index), Mat4::IDENTITY, Mat4::IDENTITY, None);
-            let mut visited = std::collections::BTreeSet::new();
-            while let Some(parent) = current {
-                ensure!(visited.insert(parent), "cyclic scene transform ancestry");
+            let mut depth = 0;
+            while let Some(i) = current {
+                depth += 1;
+                ensure!(depth <= nodes.len(), "cyclic scene transform ancestry");
+                let local = nodes[i].transform.to_matrix();
+                bone = bone.or(authored[i]);
                 if bone.is_none() {
-                    bone = bone_indices.get(&parent).copied();
-                    if bone.is_none() {
-                        suffix = nodes[parent].transform.to_matrix() * suffix;
-                    }
+                    suffix = local * suffix;
                 }
-                global = nodes[parent].transform.to_matrix() * global;
-                current = nodes[parent].parent;
+                global = local * global;
+                current = nodes[i].parent;
             }
             ensure!(
                 global.is_finite() && suffix.is_finite(),
                 "invalid scene transform matrix"
             );
-            nodes[index].bone = bone;
-            nodes[index].suffix = suffix;
-            nodes[index].global = global;
+            let node = &mut nodes[index];
+            node.bone = bone;
+            node.suffix = suffix;
+            node.global = global;
         }
         ensure!(indices.contains_key(&root), "model scene root missing");
         // Match the existing breadth-first name resolution, excluding geometry wrappers.
@@ -402,6 +389,18 @@ impl Part {
         }
     }
 
+    pub(super) fn group(
+        parts: &[ScenePart],
+        server: &AssetServer,
+        loads: &crate::loading::LoadTasks,
+    ) -> Vec<Self> {
+        parts
+            .iter()
+            .cloned()
+            .map(|spec| Self::load(spec, server, loads))
+            .collect()
+    }
+
     pub(super) fn load(
         spec: ScenePart,
         server: &AssetServer,
@@ -561,14 +560,36 @@ impl Part {
         self.views.iter().flatten().flatten().map(Handle::id)
     }
 
-    pub(super) fn surfaces(&self) -> impl Iterator<Item = TitleSurface> {
-        self.views
+    /// One handle per authored material. Mesh primitives sharing that slot
+    /// retain a common binding even when their visibility differs.
+    pub(super) fn materials<M: Asset>(
+        &self,
+        mut prepare: impl FnMut(usize, &SceneMaterial, TitleSurface) -> Handle<M>,
+    ) -> Vec<Handle<M>> {
+        self.spec
+            .materials
             .iter()
-            .zip(&self.spec.materials)
-            .map(|(views, material)| TitleSurface {
-                field_fog: true,
-                ..TitleSurface::model(&self.spec, material, views.clone())
+            .zip(&self.views)
+            .enumerate()
+            .map(|(i, (spec, views))| {
+                prepare(
+                    i,
+                    spec,
+                    TitleSurface::model(&self.spec, spec, views.clone()),
+                )
             })
+            .collect()
+    }
+    pub(super) fn field_materials(
+        &self,
+        surfaces: &mut Assets<TitleSurface>,
+        mut configure: impl FnMut(&mut TitleSurface, &SceneMaterial),
+    ) -> Vec<Handle<TitleSurface>> {
+        self.materials(|_, spec, mut surface| {
+            surface.field_fog = true;
+            configure(&mut surface, spec);
+            surfaces.add(surface)
+        })
     }
 }
 

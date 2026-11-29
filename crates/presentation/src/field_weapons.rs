@@ -64,25 +64,10 @@ impl Readiness<'_, '_> {
         }
         let layers: Vec<_> = self.roots.iter().collect();
         self.actors.iter().all(|(owner, part)| {
-            if part.part != 0 || part.pass != 0 {
-                return true;
-            }
-            let Some(actor) = world.field_model_actor(part.actor) else {
+            let Some((actor, request)) = cache.request(part, world) else {
                 return true;
             };
-            let Some((binding, item)) = selection(actor, world, &cache.props) else {
-                return true;
-            };
-            if !part.current(actor) {
-                return false;
-            }
-            part.disabled
-                || item.is_none_or(|item| {
-                    cache
-                        .equipment
-                        .get(item)
-                        .is_some_and(|model| model.complete(owner, item, binding, &layers))
-                })
+            part.current(actor) && (part.disabled || request.complete(owner, &layers))
         })
     }
 }
@@ -105,13 +90,7 @@ pub(crate) fn without_models_for_test(world: &mut World) {
 }
 
 pub(super) fn retire(world: &mut World) {
-    let roots: Vec<_> = world
-        .query_filtered::<Entity, With<Instance>>()
-        .iter(world)
-        .collect();
-    for root in roots {
-        world.despawn(root);
-    }
+    super::field_view::retire_models::<Instance>(world);
 }
 
 fn selection<'a>(
@@ -140,18 +119,57 @@ fn selection<'a>(
     Some((binding, item))
 }
 
-/// Only primary props choose equipment. Outline and wing passes inherit the result.
-fn request<'a>(
-    part: &ActorPart,
-    world: &'a resonance_events::GameWorld,
-    cache: &EquipmentCache,
-) -> Option<(resonance_events::FieldWeapon, Option<&'a ItemKey>)> {
-    if part.part != 0 || part.pass != 0 || part.disabled {
-        return None;
-    }
-    selection(world.field_model_actor(part.actor)?, world, &cache.props)
+/// An empty selection suppresses the generic prop immediately. A pending
+/// selection keeps its previous published layers through a cold swap.
+enum Request<'a> {
+    Empty,
+    Pending,
+    Model(&'a ItemKey, u8, &'a Equipment, u8),
 }
 
+impl Request<'_> {
+    fn complete(&self, owner: Entity, states: &[&Instance]) -> bool {
+        match *self {
+            Self::Empty => true,
+            Self::Pending => false,
+            Self::Model(item, slot, model, part) => model
+                .layers
+                .iter()
+                .enumerate()
+                .filter(|(_, l)| l.part == part)
+                .all(|(i, _)| {
+                    states
+                        .iter()
+                        .any(|root| root.prepared && root.matches(owner, item, slot, i))
+                }),
+        }
+    }
+}
+
+impl EquipmentCache {
+    // Only primary props choose equipment. Outline and wing passes inherit the result.
+    fn request<'a>(
+        &'a self,
+        part: &ActorPart,
+        world: &'a resonance_events::GameWorld,
+    ) -> Option<(&'a resonance_events::Actor, Request<'a>)> {
+        if part.part != 0 || part.pass != 0 {
+            return None;
+        }
+        let actor = world.field_model_actor(part.actor)?;
+        let (binding, item) = selection(actor, world, &self.props)?;
+        let request = match item {
+            None => Request::Empty,
+            Some(item) => match self.equipment.get(item).filter(|m| m.ready) {
+                None => Request::Pending,
+                Some(model) => model.part(binding).map_or(Request::Empty, |part| {
+                    Request::Model(item, binding.slot, model, part)
+                }),
+            },
+        };
+        Some((actor, request))
+    }
+}
 impl Equipment {
     fn has_dynamics(&self, layer: usize) -> bool {
         let layer = &self.layers[layer];
@@ -178,27 +196,6 @@ impl Equipment {
             .iter()
             .any(|layer| layer.part == part)
             .then_some(part)
-    }
-
-    fn complete(
-        &self,
-        owner: Entity,
-        item: &ItemKey,
-        binding: resonance_events::FieldWeapon,
-        states: &[&Instance],
-    ) -> bool {
-        self.ready
-            && self.part(binding).is_none_or(|part| {
-                self.layers
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, layer)| layer.part == part)
-                    .all(|(index, _)| {
-                        states.iter().any(|root| {
-                            root.prepared && root.matches(owner, item, binding.slot, index)
-                        })
-                    })
-            })
     }
 }
 
@@ -273,42 +270,36 @@ pub(super) fn instances(
 ) {
     let field = state.get();
     let world = &field.events.world;
-    let mut wanted = BTreeSet::new();
+    let mut remaining: BTreeMap<_, _> = roots
+        .iter()
+        .map(|(entity, r)| ((r.owner, &r.item, r.slot, r.layer), (entity, r.active)))
+        .collect();
     let mut holding = BTreeSet::new();
     for (owner, part) in &actors {
-        let Some((binding, Some(item))) = request(part, world, &cache) else {
+        if part.disabled {
+            continue;
+        }
+        let Some((_, request)) = cache.request(part, world) else {
             continue;
         };
-        let model = cache.equipment.get(item).filter(|model| model.ready);
-        // Keep the published item through a cold swap, including scene instantiation.
-        if model.is_some_and(|model| model.part(binding).is_none()) {
+        if matches!(request, Request::Empty) {
             continue;
         }
         holding.insert(owner);
-        let Some(model) = model else { continue };
-        let Some(model_part) = model.part(binding) else {
+        let Request::Model(item, slot, model, model_part) = request else {
             continue;
         };
-        let slot = binding.slot;
         for (index, layer) in model
             .layers
             .iter()
             .enumerate()
             .filter(|(_, layer)| layer.part == model_part)
         {
-            let key = (owner, item.clone(), slot, index);
-            wanted.insert(key.clone());
-            if roots
-                .iter()
-                .any(|(_, root)| root.matches(owner, item, slot, index))
-            {
+            if remaining.remove(&(owner, item, slot, index)).is_some() {
                 continue;
             }
-            let materials = layer
-                .art
-                .surfaces()
-                .map(|surface| surfaces.add(surface))
-                .collect();
+            let key = (owner, item.clone(), slot, index);
+            let materials = layer.art.field_materials(&mut surfaces, |_, _| {});
             let (entity, live) = layer.art.spawn(
                 &mut commands,
                 (
@@ -336,10 +327,8 @@ pub(super) fn instances(
             commands.entity(entity).insert(root);
         }
     }
-    for (entity, root) in &roots {
-        if !wanted.contains(&(root.owner, root.item.clone(), root.slot, root.layer))
-            && !(root.active && holding.contains(&root.owner))
-        {
+    for ((owner, ..), (entity, active)) in remaining {
+        if !(active && holding.contains(&owner)) {
             commands.entity(entity).despawn();
         }
     }
@@ -767,12 +756,7 @@ fn dynamics<const VISIT: u8>(
             &mut workspace,
         );
     }
-    let (mut nodes, mut affine) = transforms.p1();
-    for (entity, local) in locals {
-        if let Ok(mut transform) = nodes.get_mut(entity) {
-            local.apply(entity, &mut transform, &mut affine);
-        }
-    }
+    super::secondary_motion::publish(locals, transforms.p1(), false);
 }
 
 #[cfg(test)]

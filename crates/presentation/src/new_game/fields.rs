@@ -1,8 +1,8 @@
 //! Prepared field packages are immutable and shared by transitions and reloads.
 use super::super::loading::Cache;
 use super::*;
-use resonance_content::prepared::Files;
 use resonance_content::session::GameText;
+use resonance_content::{field::document::Key as FieldKey, library::Snapshot, prepared::Files};
 use resonance_game::menu::script::Catalog;
 mod preparation;
 #[cfg(test)]
@@ -11,14 +11,14 @@ mod tests;
 #[derive(Default)]
 pub(crate) struct FieldState<'a> {
     pub assets: &'a [symphonia_script::authored::AssetReference],
-    pub party: Option<&'a resonance_events::party::Party>,
+    pub party: Option<&'a Party>,
 }
 
 #[derive(Clone)]
 pub(crate) struct FieldPackage {
     pub graphics: crate::field_view::CachedGraphics,
     pub assets: FieldAssets,
-    pub data: Arc<resonance_content::session::SessionData>,
+    pub data: Arc<SessionData>,
     pub program: resonance_game::field::PreparedProgram,
     text: Arc<GameText>,
     pub skits: Arc<resonance_content::skit::SkitCatalog>,
@@ -97,27 +97,21 @@ impl FieldPackage {
 
     pub fn prepare(
         root: &Path,
-        field: &resonance_content::field::document::Key,
+        field: &FieldKey,
         cache: &mut Cache,
         cancelled: impl Fn() -> bool + Sync,
     ) -> Result<Self> {
-        Self::prepare_with_diagnostics(
-            root,
-            field,
-            cache,
-            cancelled,
-            resonance_content::diagnostics::Diagnostics::new(true),
-        )
+        Self::prepare_with_diagnostics(root, field, cache, cancelled, Diagnostics::new(true))
     }
 
     pub fn prepare_with_diagnostics(
         root: &Path,
-        field: &resonance_content::field::document::Key,
+        field: &FieldKey,
         cache: &mut Cache,
         cancelled: impl Fn() -> bool + Sync,
-        diagnostics: resonance_content::diagnostics::Diagnostics,
+        diagnostics: Diagnostics,
     ) -> Result<Self> {
-        let library = resonance_content::library::Library::open(root, &[])?;
+        let library = Library::open(root, &[])?;
         Self::capture(&library, field, cache, cancelled, diagnostics)
             .with_context(|| format!("prepare field {field}"))
     }
@@ -125,11 +119,11 @@ impl FieldPackage {
     /// Follow the effective named documents once. Compilation may discover
     /// additional declared resources; all are captured before installing Files.
     pub fn capture(
-        library: &resonance_content::library::Library,
-        field: &resonance_content::field::document::Key,
+        library: &Library,
+        field: &FieldKey,
         cache: &mut Cache,
         cancelled: impl Fn() -> bool + Sync,
-        diagnostics: resonance_content::diagnostics::Diagnostics,
+        diagnostics: Diagnostics,
     ) -> Result<Self> {
         Self::capture_publishing(
             library,
@@ -144,12 +138,12 @@ impl FieldPackage {
 
     /// `captured` receives the scene's graphics before CPU preparation ends.
     pub(crate) fn capture_publishing(
-        library: &resonance_content::library::Library,
-        field: &resonance_content::field::document::Key,
+        library: &Library,
+        field: &FieldKey,
         cache: &mut Cache,
         cancelled: impl Fn() -> bool + Sync,
-        diagnostics: resonance_content::diagnostics::Diagnostics,
-        captured: &mut dyn FnMut(&resonance_content::library::Snapshot, &FieldAssets) -> Result<()>,
+        diagnostics: Diagnostics,
+        captured: &mut dyn FnMut(&Snapshot, &FieldAssets) -> Result<()>,
         FieldState {
             assets: state_assets,
             party,
@@ -179,17 +173,17 @@ impl FieldPackage {
                 preparation::ui(&mut snapshot, &diagnostics, &cancelled)?;
                 let skits = Arc::new(skit::document::capture_metadata(&mut snapshot, &cancelled)?);
                 let files = Files::capture_snapshot(&snapshot, &cancelled, diagnostics.clone())?;
-                let data = Arc::new(resonance_content::session::SessionData::load(&files)?);
+                let data = Arc::new(SessionData::load(&files)?);
                 let text = Arc::new(data.game_text(files.diagnostics())?);
                 (skits, data, text)
             }
         };
-        let initial_party;
+        let initial;
         let party = match party {
             Some(party) => party,
             None => {
-                initial_party = resonance_events::party::Party::new(&data, Default::default())?;
-                &initial_party
+                initial = Party::new(&data, default())?;
+                &initial
             }
         };
         let mut models = crate::field_view::party_costume_keys(party, library)?;
@@ -199,8 +193,7 @@ impl FieldPackage {
         {
             models.insert(document::ModelKey::new(asset.key.clone())?);
         }
-        let mut publish = |snapshot: &mut resonance_content::library::Snapshot,
-                           assets: &mut FieldAssets| {
+        let mut publish = |snapshot: &mut Snapshot, assets: &mut FieldAssets| {
             for model in &models {
                 document::script::capture_model(snapshot, assets, model, &cancelled)?;
             }
@@ -359,7 +352,7 @@ impl FieldPackage {
 }
 
 pub(crate) struct ScriptResources<'a, R> {
-    namespace: &'a resonance_content::library::Library,
+    namespace: &'a Library,
     text: Option<&'a GameText>,
     pub(crate) assets: Vec<symphonia_script::authored::AssetReference>,
     read: R,
@@ -367,11 +360,7 @@ pub(crate) struct ScriptResources<'a, R> {
     checked_substitutions: Vec<symphonia_script::authored::Type>,
 }
 impl<'a, R: FnMut(&str) -> Result<Arc<[u8]>>> ScriptResources<'a, R> {
-    pub(crate) fn new(
-        namespace: &'a resonance_content::library::Library,
-        text: Option<&'a GameText>,
-        read: R,
-    ) -> Self {
+    pub(crate) fn new(namespace: &'a Library, text: Option<&'a GameText>, read: R) -> Self {
         Self {
             namespace,
             text,
@@ -432,23 +421,18 @@ impl<R: FnMut(&str) -> Result<Arc<[u8]>>> resonance_game::authored::Resources
                 .text
                 .context("message substitution requires game text")?;
             // ResourceLibrary::names resolves saved overrides at runtime.
+            use TextReferenceKind::{Character, Item};
             match ty {
                 Type::TextReference {
-                    kind: TextReferenceKind::Character,
-                    ..
-                } => {
-                    for name in text.characters.values() {
-                        self.message(name)?;
-                    }
-                }
-                Type::TextReference {
-                    kind: TextReferenceKind::Item,
-                    ..
-                } => {
-                    for name in text.items.values() {
-                        self.message(name)?;
-                    }
-                }
+                    kind: Character, ..
+                } => text
+                    .characters
+                    .values()
+                    .try_for_each(|name| self.message(name))?,
+                Type::TextReference { kind: Item, .. } => text
+                    .items
+                    .values()
+                    .try_for_each(|name| self.message(name))?,
                 _ => anyhow::bail!("unsupported message substitution type {ty:?}"),
             }
         }

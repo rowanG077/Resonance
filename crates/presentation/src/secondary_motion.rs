@@ -1,5 +1,6 @@
 //! Fixed-tick secondary bone motion, applied after skeletal animation.
 //! The inverted outline hull consumes the primary skeleton's result.
+use super::field_audit::Request::SecondaryMotion;
 use super::field_view::{ActorPart, Art, State};
 use super::sparse_animation::affine::{Helper as TransformHelper, Locals, Pose, rotation};
 use bevy::prelude::*;
@@ -46,6 +47,38 @@ impl Deformation {
             Self::Local(pose) => poses.set(entity, transform, pose),
             Self::World(pose) => poses.set_world(entity, pose),
         }
+    }
+}
+
+/// A committed solver may retain the authored pose for prediction. Equipment
+/// already visits committed and predicted frames independently.
+pub(super) fn publish(
+    locals: Vec<(Entity, Deformation)>,
+    (mut nodes, mut affine): (Query<&mut Transform>, ResMut<Locals>),
+    remember: bool,
+) {
+    for (entity, local) in locals {
+        if let Ok(mut transform) = nodes.get_mut(entity) {
+            if remember {
+                affine.remember_authored(entity, *transform);
+            }
+            local.apply(entity, &mut transform, &mut affine);
+        }
+    }
+}
+
+/// Cache shared ancestors while solving the disposable skeleton.
+pub(super) fn predicted<'a>(
+    helper: &'a TransformHelper,
+    locals: &'a BTreeMap<Entity, Pose>,
+    adjustments: &'a Locals,
+) -> impl FnMut(Entity) -> Option<(GlobalTransform, bool)> + 'a {
+    let mut cache = bevy::ecs::entity::EntityHashMap::default();
+    move |e| {
+        let world = helper
+            .predicted_global(e, locals, adjustments, &BTreeMap::new(), Some(&mut cache))
+            .ok()?;
+        Some((world, helper.predicted_has_affine(e, locals)))
     }
 }
 
@@ -157,31 +190,19 @@ impl Rig {
                 Some((index as u16, Bone { entity, parent }))
             })
             .collect();
-        if chains.iter().any(|chain| {
-            chain.joints.iter().any(|j| !bones.contains_key(&j.node))
-                || chain
-                    .collision_plane
-                    .as_ref()
-                    .is_some_and(|p| !bones.contains_key(&p.anchor))
-        }) {
+        // Only chain joints and collision-plane anchors need authored world
+        // transforms. Validate that same set before allocating the simulation.
+        let mut active = BTreeSet::new();
+        for chain in &chains {
+            active.extend(chain.joints.iter().map(|j| j.node));
+            if let Some(plane) = &chain.collision_plane {
+                active.insert(plane.anchor);
+            }
+        }
+        if !active.iter().all(|node| bones.contains_key(node)) {
             return None;
         }
-        // Dynamics only samples its joints and collision-plane anchors. Model
-        // rigs also contain many facial, limb and attachment bones that never
-        // participate in these chains; walking all their ancestors per render
-        // frame adds no information to the simulation.
-        let authored_nodes = chains
-            .iter()
-            .flat_map(|chain| {
-                chain
-                    .joints
-                    .iter()
-                    .map(|joint| joint.node)
-                    .chain(chain.collision_plane.iter().map(|plane| plane.anchor))
-            })
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .collect();
+        let authored_nodes = active.into_iter().collect();
         Some(Self {
             root,
             bones,
@@ -625,63 +646,53 @@ pub(super) fn apply(
     mut transforms: ParamSet<(TransformHelper, (Query<&mut Transform>, ResMut<Locals>))>,
     mut applied: ResMut<super::field_audit::Applied>,
 ) {
-    let tick = state.get().events.tick();
+    let events = &state.get().events;
+    let world = &events.world;
+    let tick = events.tick();
+    let settle = state.checkpoint.is_some();
     let mut primary = BTreeMap::new();
-    {
-        let helper = transforms.p0();
-        let mut frames = None;
-        for (part, mut rig) in &mut rigs {
-            if part.part != 0 {
-                continue;
-            }
-            let Some(actor) = state.get().events.world.field_model_actor(part.actor) else {
-                continue;
-            };
-            rig.controls(actor, &state.get().events.world);
-            // Offscreen actors keep their last model pose and dynamics. Move
-            // the clock forward so returning onscreen does not catch up the
-            // skipped simulation ticks; a new rig still evaluates once.
-            let culled = actor.animation_culled && rig.tick.is_some();
-            if culled {
-                rig.tick = Some(tick);
-            }
-            let pose_chains = art.models[&part.resource][part.part].pose_chains(part.active_clip);
-            let model_rotation = model_rotation(actor);
-            let carrier = if !culled && actor.attachment.is_some() {
-                frames
-                    .get_or_insert_with(|| {
-                        attachments.carrier_frames(
-                            &state.get().events.world,
-                            |root, _| helper.local(root).ok(),
-                            |_, bone, parents| helper.global_with(bone, parents, None).ok(),
-                        )
-                    })
-                    .get(&rig.root)
-                    .copied()
-            } else {
-                None
-            };
-            if culled
-                || rig
-                    .advance(
-                        &helper,
-                        model_rotation,
-                        carrier,
-                        tick,
-                        state.checkpoint.is_some(),
-                        pose_chains,
+    let helper = transforms.p0();
+    let mut frames = None;
+    for (part, mut rig) in &mut rigs {
+        if part.part != 0 {
+            continue;
+        }
+        let Some(actor) = world.field_model_actor(part.actor) else {
+            continue;
+        };
+        rig.controls(actor, world);
+        // Offscreen actors retain dynamics without catching up missed ticks;
+        // new rigs still evaluate once before they can be culled.
+        if actor.animation_culled && rig.tick.is_some() {
+            rig.tick = Some(tick);
+        } else {
+            let carrier = actor.attachment.as_ref().and_then(|_| {
+                let frames = frames.get_or_insert_with(|| {
+                    attachments.carrier_frames(
+                        world,
+                        |root, _| helper.local(root).ok(),
+                        |_, bone, parents| helper.global_with(bone, parents, None).ok(),
                     )
-                    .is_some()
+                });
+                frames.get(&rig.root).copied()
+            });
+            let model = &art.models[&part.resource][part.part];
+            let chains = model.pose_chains(part.active_clip);
+            let heading = model_rotation(actor);
+            if rig
+                .advance(&helper, heading, carrier, tick, settle, chains)
+                .is_none()
             {
-                primary.insert(part.actor, rig.root);
+                continue;
             }
         }
+        primary.insert(part.actor, rig.root);
     }
     // Parent transforms must also use the deformed pose. Copying the same
     // world joints to the outline prevents a second, independently moving hull.
-    let helper = transforms.p0();
     let mut locals = Vec::new();
     for (part, rig) in &rigs {
+        let request = SecondaryMotion(part.actor, part.part);
         let Some(&entity) = primary.get(&part.actor) else {
             // Outline scenes can finish loading before their primary scene.
             // They consume that primary skeleton's dynamics, so propagate
@@ -689,24 +700,14 @@ pub(super) fn apply(
             if parts.iter().any(|primary| {
                 primary.actor == part.actor && primary.part == 0 && !primary.prepared
             }) {
-                applied.loading(super::field_audit::Request::SecondaryMotion(
-                    part.actor, part.part,
-                ));
+                applied.loading(request);
             }
             continue;
         };
         locals.extend(rig.locals(&helper, &rigs.get(entity).unwrap().1.pose));
-        applied.ack(super::field_audit::Request::SecondaryMotion(
-            part.actor, part.part,
-        ));
+        applied.ack(request);
     }
-    let (mut transforms, mut affine) = transforms.p1();
-    for (entity, local) in locals {
-        if let Ok(mut transform) = transforms.get_mut(entity) {
-            affine.remember_authored(entity, *transform);
-            local.apply(entity, &mut transform, &mut affine);
-        }
-    }
+    publish(locals, transforms.p1(), true);
 }
 
 #[derive(Default, Clone)]

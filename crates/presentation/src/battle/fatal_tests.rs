@@ -270,11 +270,11 @@ impl Fixture {
     }
 
     fn candidate(&self) -> &results::Candidate {
-        self.scene().candidate.as_ref().unwrap()
+        self.scene().sim.candidate.as_ref().unwrap()
     }
 
     fn view(&self) -> View {
-        self.scene().lifecycle.command_frame().unwrap().view
+        self.scene().sim.lifecycle.command_frame().unwrap().view
     }
 
     fn command_script(&self) -> Option<&resonance_game::menu::script::Frame> {
@@ -335,7 +335,7 @@ impl Fixture {
     fn assert_strip(&self) {
         assert_eq!(self.view(), View::Strip);
         assert_eq!(
-            self.scene().lifecycle.command_input_kind(),
+            self.scene().sim.lifecycle.command_input_kind(),
             InputKind::Command
         );
     }
@@ -355,7 +355,7 @@ impl Fixture {
             && let Some(completed) = &scene.completed
         {
             assert_eq!(completed.result, resonance_battle::BattleResult::Defeat);
-            assert!(scene.candidate.is_none());
+            assert!(scene.sim.candidate.is_none());
             self.completions += 1;
         }
         // The live schedule runs manage after field preparation, then the
@@ -422,13 +422,13 @@ impl Fixture {
 
     fn enter_combat(&mut self) -> Result<()> {
         for _ in 0..900 {
-            if self.scene().core.phase() != resonance_battle::BattlePhase::Entry {
+            if self.scene().sim.core.phase() != resonance_battle::BattlePhase::Entry {
                 break;
             }
             self.step(None)?;
         }
         ensure!(
-            self.scene().core.phase() == resonance_battle::BattlePhase::Combat,
+            self.scene().sim.core.phase() == resonance_battle::BattlePhase::Combat,
             "encounter did not complete entry"
         );
         Ok(())
@@ -437,6 +437,7 @@ impl Fixture {
     fn install_menu_script(&mut self, source: &str) -> Result<()> {
         let scene = scene_mut(self.app.world_mut());
         scene
+            .sim
             .candidate
             .as_mut()
             .unwrap()
@@ -470,7 +471,13 @@ impl Fixture {
             .world
             .gameplay_random;
         let scene = scene_mut(world);
-        let mut party = scene.candidate.take().unwrap().persistent_party().clone();
+        let mut party = scene
+            .sim
+            .candidate
+            .take()
+            .unwrap()
+            .persistent_party()
+            .clone();
         for member in &mut party.members {
             member.hp = 0;
         }
@@ -631,8 +638,8 @@ impl Fixture {
 
     fn draw_commands(&mut self) -> Result<()> {
         self.draw_menu_frame(|scene, _, commands, _, _| {
-            scene.hud.clear_menu(commands);
-            let command = scene.lifecycle.command_frame();
+            scene.hud.windows.clear_page(commands);
+            let command = scene.sim.lifecycle.command_frame();
             render_command_strip(scene, command.as_ref(), Default::default(), commands)?;
             Ok(false)
         })?;
@@ -731,14 +738,14 @@ fn translucent_battle_pages_preserve_the_hud_and_pause_without_a_capture() -> Re
         fixture.press(Enter)?;
         assert!(fixture.draw_hud_and_menu()?);
         let tick = editor_tick(&fixture).context("missing battle editor clock")?;
-        let combat_tick = fixture.scene().core.ledger().combat_ticks;
+        let combat_tick = fixture.scene().sim.core.ledger().combat_ticks;
         let actors = fixture.scene().frame.as_ref().unwrap().actors.clone();
         // Several fixed updates can run without drawing. No capture fence may
         // block input, and the paused battle poses remain the menu background.
         fixture.idle(60)?;
         assert!(fixture.draw_hud_and_menu()?);
         assert!(editor_tick(&fixture).is_some_and(|next| next > tick));
-        assert_eq!(fixture.scene().core.ledger().combat_ticks, combat_tick);
+        assert_eq!(fixture.scene().sim.core.ledger().combat_ticks, combat_tick);
         assert_eq!(fixture.scene().frame.as_ref().unwrap().actors, actors);
         assert!(underlay.iter().all(|&entity| fixture.visible(entity)));
         let mut menu_layers = fixture.visible_layers();
@@ -803,7 +810,7 @@ fn check_recorder(example: &str) -> Result<()> {
     fixture.press(Enter)?;
     fixture.draw_menu()?;
     if example == "aster" {
-        let paused = fixture.scene().core.ledger().combat_ticks;
+        let paused = fixture.scene().sim.core.ledger().combat_ticks;
         fixture.idle(181)?;
         fixture.draw_menu()?;
         let editor = fixture
@@ -815,7 +822,7 @@ fn check_recorder(example: &str) -> Result<()> {
         assert!(matches!(editor.panel.as_deref(),
             Some([resonance_game::menu::script::Draw::Scene(scene)]) if scene.rect[2] >= 640.
         ));
-        assert_eq!(fixture.scene().core.ledger().combat_ticks, paused);
+        assert_eq!(fixture.scene().sim.core.ledger().combat_ticks, paused);
         fixture.press(Escape)?;
         assert_eq!(fixture.view(), View::Editor(Page::Tech));
     }
@@ -823,7 +830,7 @@ fn check_recorder(example: &str) -> Result<()> {
     assert_eq!(fixture.view(), View::Editor(Page::Tech));
     let page = fixture
         .candidate()
-        .editor_roster(&[false; 4], &fixture.scene().core)?;
+        .editor_roster(&[false; 4], &fixture.scene().sim.core)?;
     let resonance_game::menu::techniques::Recording::Capturing { target, .. } = page.binding else {
         panic!("expected chord capture");
     };
@@ -1087,19 +1094,19 @@ fn battle_menu_script_replaces_the_strip_and_reports_errors_once() -> Result<()>
                }"#,
     )?;
     fixture.open_commands(true)?;
-    let command = fixture.scene().lifecycle.command_frame().unwrap();
+    let command = fixture.scene().sim.lifecycle.command_frame().unwrap();
     assert!(fixture.candidate().replaces_command_page());
     assert!(fixture.draw_hud_and_menu()?);
     fixture.press_each(&[ArrowRight, Enter])?;
-    assert_eq!(fixture.scene().lifecycle.command_frame(), Some(command));
+    assert_eq!(fixture.scene().sim.lifecycle.command_frame(), Some(command));
     fixture.press(Escape)?;
-    assert!(fixture.scene().lifecycle.command_frame().is_none());
+    assert!(fixture.scene().sim.lifecycle.command_frame().is_none());
     assert!(fixture.command_script().is_none());
 
     // A runtime error closes this visit and is reported once by the live scene.
     fixture.open_commands(false)?;
     fixture.press(ArrowLeft)?;
-    assert!(fixture.scene().lifecycle.command_frame().is_none());
+    assert!(fixture.scene().sim.lifecycle.command_frame().is_none());
     assert!(fixture.command_script().is_none());
     assert!(fixture.scene().diagnostics.entries().iter().any(|entry| {
         entry.scope == "battle menu script"
@@ -1149,7 +1156,7 @@ fn failed_battle_page_hides_stale_geometry_and_returns_input_to_commands() -> Re
             assert!(!result?);
             fixture.assert_strip();
             fixture.press_each(&[ArrowRight, Escape])?;
-            assert!(fixture.scene().lifecycle.command_frame().is_none());
+            assert!(fixture.scene().sim.lifecycle.command_frame().is_none());
             assert_eq!(
                 serde_json::to_value(fixture.candidate().strategy_page().party)?,
                 before
@@ -1216,7 +1223,7 @@ fn failed_item_selector_hides_previous_actor_and_recovers_input_by_policy() -> R
         let entries = fixture.scene().diagnostics.entries();
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].scope, "battle command strip");
-        assert!(fixture.scene().core.pending_item().is_none());
+        assert!(fixture.scene().sim.core.pending_item().is_none());
         assert_eq!(party(&fixture)?, before);
         if !paranoid {
             result?;
@@ -1225,7 +1232,7 @@ fn failed_item_selector_hides_previous_actor_and_recovers_input_by_policy() -> R
             // A new confirmation must reopen user selection, never consume a stale target.
             fixture.press(Enter)?;
             assert!(matches!(fixture.view(), View::User(_)));
-            assert!(fixture.scene().core.pending_item().is_none());
+            assert!(fixture.scene().sim.core.pending_item().is_none());
             fixture.press(ArrowLeft)?;
             fixture.draw_commands()?;
             fixture.press(Enter)?;
@@ -1334,8 +1341,8 @@ fn completed_white_fade(session: &mut new_game::Session) {
 fn battle_activation_retains_the_white_field_cover_without_a_shatter() -> Result<()> {
     let fixture = Fixture::configured("white-entry", &[], completed_white_fade, |_, _| {})?;
     let scene = fixture.scene();
-    let mut frame = scene.core.snapshot();
-    scene.lifecycle.apply_view(&mut frame)?;
+    let mut frame = scene.sim.core.snapshot();
+    scene.sim.lifecycle.apply_view(&mut frame)?;
     let fade = frame
         .event_fade
         .context("battle activation lost the cover")?;
@@ -1372,14 +1379,14 @@ fn check_camera_release(ready_on: u32) -> Result<()> {
     {
         let scene = scene_mut(world);
         scene.state = SceneState::Activating;
-        let mut frame = scene.core.snapshot();
-        scene.lifecycle.apply_view(&mut frame)?;
+        let mut frame = scene.sim.core.snapshot();
+        scene.sim.lifecycle.apply_view(&mut frame)?;
         scene.frame = Some(frame);
-        if scene.feedback.resources.entry_voice.is_none() {
-            let taunt = scene.feedback.resources.actors[0]
+        if scene.sim.feedback.resources.entry_voice.is_none() {
+            let taunt = scene.sim.feedback.resources.actors[0]
                 .taunt
                 .context("fixture has no battle voice")?;
-            scene.feedback.resources.entry_voice = Some((ActorId::from_index(0)?, taunt));
+            scene.sim.feedback.resources.entry_voice = Some((ActorId::from_index(0)?, taunt));
         }
     }
     let initial = world.resource::<crate::Clock>().0.tick();
@@ -1425,7 +1432,7 @@ fn check_camera_release(ready_on: u32) -> Result<()> {
         previous_focus = focus;
         assert!(scene.failure.is_none());
         assert_eq!(
-            scene.feedback.resources.entry_voice.is_some(),
+            scene.sim.feedback.resources.entry_voice.is_some(),
             tick < ready_on
         );
         assert_eq!(
@@ -1437,7 +1444,7 @@ fn check_camera_release(ready_on: u32) -> Result<()> {
             battle_update == 60
         );
         assert_eq!(
-            scene.core.ledger().combat_ticks,
+            scene.sim.core.ledger().combat_ticks,
             u32::from(battle_update == 60)
         );
     }
@@ -1490,17 +1497,22 @@ fn demon_fang_predicts_weapon_trails_without_changing_committed_battle() -> Resu
     let actor = ActorId::from_index(0)?;
     {
         let scene = scene_mut(fixture.app.world_mut());
-        scene.core.record_technique_acquisition(actor, demon_fang)?;
+        scene
+            .sim
+            .core
+            .record_technique_acquisition(actor, demon_fang)?;
         let action = scene
+            .sim
             .core
             .prepared_technique(actor, demon_fang)
             .context("Demon Fang was not prepared")?
             .action;
         scene
+            .sim
             .core
             .set_control_mode(actor, resonance_battle::Control::Auto)?;
         ensure!(
-            scene.core.queue_technique(actor, action)?,
+            scene.sim.core.queue_technique(actor, action)?,
             "Demon Fang was not queued"
         );
     }
@@ -1508,6 +1520,7 @@ fn demon_fang_predicts_weapon_trails_without_changing_committed_battle() -> Resu
     let mut cache = interpolation::Cache::default();
     let initial_uses = fixture
         .scene()
+        .sim
         .core
         .technique_uses(actor, demon_fang)
         .unwrap();
@@ -1520,8 +1533,8 @@ fn demon_fang_predicts_weapon_trails_without_changing_committed_battle() -> Resu
             .resource::<input::Controls>()
             .clone()
             .sample();
-        let before = scene.core.snapshot();
-        let random = scene.core.random_state();
+        let before = scene.sim.core.snapshot();
+        let random = scene.sim.core.random_state();
         let (predicted, sources) = measurements.measure(|storage| {
             storage.execute(|| {
                 prediction::predict(
@@ -1533,8 +1546,8 @@ fn demon_fang_predicts_weapon_trails_without_changing_committed_battle() -> Resu
             })?
         })?;
         let predicted = predicted.context("Demon Fang prediction")?;
-        assert_eq!(scene.core.snapshot(), before);
-        assert_eq!(scene.core.random_state(), random);
+        assert_eq!(scene.sim.core.snapshot(), before);
+        assert_eq!(scene.sim.core.random_state(), random);
         assert!(sources.sources_unchanged());
         let from = scene.frame.as_ref().unwrap();
         if let Some(slot) = from.cues.iter().find_map(|cue| match *cue {
@@ -1565,7 +1578,8 @@ fn demon_fang_predicts_weapon_trails_without_changing_committed_battle() -> Resu
             let (a, b) = (tip(from)?, tip(&predicted.frame)?);
             let travel = a.distance(b);
             if travel > 0.02 {
-                let (frame, _) = cache.sample((tick, 1), from, &scene.particles, &predicted, 0.5);
+                let (frame, _) =
+                    cache.sample((tick, 1), from, &scene.sim.particles, &predicted, 0.5);
                 let mid = tip(frame)?;
                 assert!(
                     [a, b]
@@ -1578,18 +1592,19 @@ fn demon_fang_predicts_weapon_trails_without_changing_committed_battle() -> Resu
         }
         fixture.step(None)?;
         assert_eq!(predicted.frame, *fixture.scene().frame.as_ref().unwrap());
-        assert_eq!(predicted.particles, fixture.scene().particles);
+        assert_eq!(predicted.particles, fixture.scene().sim.particles);
     }
     assert!(
         fixture
             .scene()
+            .sim
             .core
             .technique_uses(actor, demon_fang)
             .unwrap()
             > initial_uses,
         "Demon Fang did not execute: clock {:?}, activity {:?}",
         fixture.scene().frame.as_ref().unwrap().clock,
-        fixture.scene().core.activity(actor)
+        fixture.scene().sim.core.activity(actor)
     );
     ensure!(
         sampled_swing,

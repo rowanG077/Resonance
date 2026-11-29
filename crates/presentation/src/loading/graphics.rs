@@ -152,37 +152,24 @@ impl Batch {
         files: Arc<Files>,
         model_path: impl Fn(&str) -> bevy::asset::AssetPath<'static>,
     ) -> Result<Self> {
-        let diagnostics = files.diagnostics();
-        let mut prepared = Vec::new();
-        for (part, additive, kind) in parts {
-            let inputs = std::iter::once(&part.mesh).chain(
-                part.materials
-                    .iter()
-                    .flat_map(|material| material.color.iter().chain(&material.multiply))
-                    .map(|binding| &part.textures[binding.texture]),
-            );
-            if diagnostics
-                .attempt(
-                    "common graphics",
-                    inputs
-                        .into_iter()
-                        .try_for_each(|path| files.read(path).map(|_| ())),
-                )?
-                .is_some()
-            {
-                prepared.push((part, additive, kind));
-            }
-        }
-        let mut images = Vec::new();
-        for path in textures {
-            if diagnostics
-                .attempt("common graphics", files.read(&path))?
-                .is_some()
-            {
-                images.push(path);
-            }
-        }
-        let diagnostics = diagnostics.clone();
+        let diagnostics = files.diagnostics().clone();
+        let admit = |result| diagnostics.attempt("common graphics", result).transpose();
+        let prepared = parts
+            .into_iter()
+            .filter_map(|row @ (part, _, _)| {
+                let mut paths = std::iter::once(&part.mesh).chain(
+                    part.materials
+                        .iter()
+                        .flat_map(|m| m.color.iter().chain(&m.multiply))
+                        .map(|binding| &part.textures[binding.texture]),
+                );
+                admit(paths.try_for_each(|path| files.read(path).map(drop))).map(|r| r.map(|_| row))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let images = textures
+            .into_iter()
+            .filter_map(|path| admit(files.read(&path).map(drop)).map(|r| r.map(|_| path)))
+            .collect::<Result<Vec<_>>>()?;
         let mut batch = Self::load(world, prepared, images, files, model_path);
         batch.diagnostics = Some(diagnostics);
         Ok(batch)
@@ -210,41 +197,40 @@ impl Batch {
             bevy::ecs::system::SystemState::<crate::model_asset::ModelAssets>::new(world);
         let mut assets = state.get_mut(world)?;
         let mut ready = self.loads.complete();
-        for model in &mut self.parts {
-            let Some(part) = &mut model.part else {
-                continue;
-            };
-            match part.resolve(&mut assets) {
+        // Keep the indices of rejected model slots stable for incremental
+        // pipeline warmup. Standalone images have no such index contract.
+        let mut keep = |status: Result<bool>| -> Result<bool> {
+            match status {
                 Ok(loaded) => {
                     ready &= loaded;
+                    Ok(true)
                 }
                 Err(error) => {
-                    match &self.diagnostics {
-                        Some(diagnostics) => diagnostics.report("common graphics", error)?,
-                        None => return Err(error),
-                    }
-                    model.part = None;
+                    let Some(policy) = &self.diagnostics else {
+                        return Err(error);
+                    };
+                    policy.report("common graphics", error)?;
+                    Ok(false)
                 }
+            }
+        };
+        for model in &mut self.parts {
+            if let Some(part) = &mut model.part
+                && !keep(part.resolve(&mut assets))?
+            {
+                model.part = None;
             }
         }
         let mut index = 0;
-        while index < self.images.len() {
-            match crate::field_view::image_ready(
+        while let Some(handle) = self.images.get(index) {
+            if keep(crate::field_view::image_ready(
                 &assets.server,
                 &assets.images,
-                &self.images[index],
-            ) {
-                Ok(loaded) => {
-                    ready &= loaded;
-                    index += 1;
-                }
-                Err(error) => {
-                    match &self.diagnostics {
-                        Some(diagnostics) => diagnostics.report("common graphics", error)?,
-                        None => return Err(error),
-                    }
-                    self.images.swap_remove(index);
-                }
+                handle,
+            ))? {
+                index += 1;
+            } else {
+                self.images.swap_remove(index);
             }
         }
         if !ready {

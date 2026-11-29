@@ -1,5 +1,5 @@
 //! Presentation-owned damage numbers, recovery notices, and gauge trails.
-use super::{Art, Batch, party, text};
+use super::{Art, Batch, party};
 use anyhow::{Context as ContextExt, Result};
 use resonance_battle::{Affinity, BattleFrame, Cue, GuardResult, RecoveryKind, Side};
 
@@ -225,14 +225,11 @@ fn draw_floating(
             - trailing_digits as f32 * 14.,
         projected[1] - slot * 12. - 32.,
     ];
-    text::italic(
-        batch,
+    batch.caption(
         &art.font,
         &hit.value.to_string(),
         position,
-        size,
-        size[0],
-        10. + pulse,
+        (size, size[0], 10. + pulse),
         colors,
     )
 }
@@ -259,14 +256,11 @@ fn recovery(
     let mut value = number.value.max(0) as u32;
     let mut index = 0;
     loop {
-        text::italic(
-            batch,
+        batch.caption(
             &art.font,
             &(value % 10).to_string(),
             [right + drift - 16. - index as f32 * 13., y],
-            [16., 24.],
-            16.,
-            12.,
+            ([16., 24.], 16., 12.),
             colors,
         )?;
         value /= 10;

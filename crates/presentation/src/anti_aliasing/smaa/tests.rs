@@ -99,9 +99,9 @@ fn render_native_scene(mode: AntiAliasing) -> anyhow::Result<bool> {
                     (
                         view.size,
                         [
-                            view.edges.texture.id(),
-                            view.stencil.texture.id(),
-                            view.weights.texture.id(),
+                            view.passes.edges.texture().clone(),
+                            view.passes.stencil.texture().clone(),
+                            view.passes.weights.texture().clone(),
                         ],
                     )
                 })

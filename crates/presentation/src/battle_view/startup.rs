@@ -89,24 +89,9 @@ impl Warm {
             warm.draw(world, &mesh, recipe, false, true);
         }
         // Sprite particles, weapon ribbons and ropes share the streamed layout.
-        for (blend, depth_write) in [
-            (Blend::Alpha, false),
-            (Blend::Additive, false),
-            (Blend::Alpha, true),
-        ] {
-            warm.draw(
-                world,
-                &mesh,
-                TitleSurface {
-                    blend: Some(blend),
-                    depth_write,
-                    depth_equal: true,
-                    cull: resonance_content::CullFace::None,
-                    ..default()
-                },
-                false,
-                true,
-            );
+        for (additive, depth) in [(false, false), (true, false), (false, true)] {
+            let recipe = trails::trail_surface(additive, depth, None);
+            warm.draw(world, &mesh, recipe, false, true);
         }
         Ok(Some(warm))
     }

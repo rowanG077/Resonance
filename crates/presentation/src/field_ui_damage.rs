@@ -84,19 +84,9 @@ impl Artwork {
                 let x = x + index as f32 * DIGIT_WIDTH;
                 let u = f32::from(digit - b'0') * DIGIT_WIDTH;
                 batch.quad(
-                    [
-                        x - DIGIT_WIDTH / 2.,
-                        y - DIGIT_HEIGHT / 2.,
-                        x + DIGIT_WIDTH / 2.,
-                        y + DIGIT_HEIGHT / 2.,
-                    ],
-                    [
-                        u,
-                        ATLAS_TOP,
-                        u + DIGIT_WIDTH - 1.,
-                        ATLAS_TOP + DIGIT_HEIGHT - 1.,
-                    ],
-                    [1., 1., 1., alpha],
+                    centered([x, y], [DIGIT_WIDTH, DIGIT_HEIGHT]),
+                    bounds([u, ATLAS_TOP, DIGIT_WIDTH - 1., DIGIT_HEIGHT - 1.]),
+                    white(alpha),
                 );
                 for vertex in batch.positions.iter_mut().rev().take(2) {
                     vertex[0] -= LOWER_EDGE_SKEW;

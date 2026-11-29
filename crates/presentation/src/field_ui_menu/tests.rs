@@ -938,9 +938,13 @@ fn selected_menu_art_is_checked_without_admitting_unrelated_pages() -> Result<()
     window.heading = Some(usize::MAX - 1);
     window.slices.as_mut().unwrap()[9] = usize::MAX - 1;
     let mut frame = stage.art.begin_drawing(None, 0)?;
-    frame.frame([16., 60., 200., 100.])?;
+    frame.frame([16., 60., 200., 100.], WindowStyle::Normal, false, false)?;
     assert!(frame.heading_mark([16., 16.], 32.).is_err());
-    assert!(frame.framed([16., 60., 200., 100.], true).is_err());
+    assert!(
+        frame
+            .frame([16., 60., 200., 100.], WindowStyle::Normal, true, false)
+            .is_err()
+    );
     Arc::make_mut(&mut stage.art.sheets).spec.windows.clear();
     stage.render(None, 1, None)?;
     assert!(stage.art.layers.values().all(|layer| !layer.visible));

@@ -41,9 +41,9 @@ pub(super) fn update(
     };
     if prediction.alpha <= 0.
         || scene.completed.is_some()
-        || scene.candidate.is_none()
+        || scene.sim.candidate.is_none()
         || scene.frame.is_none()
-        || !scene.lifecycle.prediction_available()
+        || !scene.sim.lifecycle.prediction_available()
     {
         return;
     }
@@ -75,39 +75,34 @@ pub(super) fn predict(
     voice_busy: resonance_battle::ActorSet,
 ) -> Result<(Option<Endpoint>, resonance_events::OperationFork)> {
     let mut sources = resonance_events::OperationFork::default();
-    let mut core = scene.core.clone();
-    let mut lifecycle = scene.lifecycle.fork_for_prediction(&mut sources);
-    let mut candidate = scene
-        .candidate
-        .as_ref()
-        .context("battle result candidate was already consumed")?
-        .clone();
-    let mut feedback = scene.feedback.clone();
-    let mut effects = scene.effects.clone();
-    let mut event_models = scene.event_models.clone();
-    let mut particles = Vec::with_capacity(scene.particles.len());
-    let had_event = lifecycle.event().is_some();
-    let mut frame = Simulation {
-        core: &mut core,
-        lifecycle: &mut lifecycle,
-        candidate: &mut candidate,
-        feedback: &mut feedback,
-        effects: &mut effects,
-        event_models: event_models.as_mut(),
-        particles: &mut particles,
-    }
-    .step(
+    let source = &scene.sim;
+    let had_event = source.lifecycle.event().is_some();
+    let mut sim = Simulation {
+        core: source.core.clone(),
+        lifecycle: source.lifecycle.fork_for_prediction(&mut sources),
+        candidate: source.candidate.clone(),
+        feedback: source.feedback.clone(),
+        effects: source.effects.clone(),
+        event_models: source.event_models.clone(),
+        particles: Vec::with_capacity(source.particles.len()),
+    };
+    let mut frame = sim.step(
         input,
         scene.frame.as_ref(),
         &mut Presentation { last_page },
         voice_busy,
     )?;
+    let candidate = sim
+        .candidate
+        .context("battle result candidate was already consumed")?;
+    let lifecycle = sim.lifecycle;
     if frame.outcome.is_some() || lifecycle.event().is_some() != had_event {
         return Ok((None, sources));
     }
     if lifecycle.event().is_none() {
         let paused = frame.clock.feedback_paused();
-        feedback.advance(&mut frame, paused, effects.actor_effect_ticks());
+        sim.feedback
+            .advance(&mut frame, paused, sim.effects.actor_effect_ticks());
     }
     use resonance_game::{
         battle::command::{InputKind, View},
@@ -121,6 +116,7 @@ pub(super) fn predict(
             !matches!(command.view, View::Editor(Page::Equip))
                 || candidate.editor_character()
                     == scene
+                        .sim
                         .candidate
                         .as_ref()
                         .and_then(|current| current.editor_character())
@@ -135,9 +131,9 @@ pub(super) fn predict(
             menu: menu.map(Box::new),
             editor: editor.map(Box::new),
             event: lifecycle.into_event().map(Box::new),
-            cover: scene_cover(&frame).or_else(|| core.transition().cloned()),
+            cover: scene_cover(&frame).or_else(|| sim.core.transition().cloned()),
             frame,
-            particles,
+            particles: sim.particles,
         }),
         sources,
     ))

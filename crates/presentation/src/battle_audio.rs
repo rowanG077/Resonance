@@ -110,7 +110,7 @@ impl Assets {
 }
 
 use super::PreparedSound as Source;
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct Settings {
     pub music: u8,
     pub effects: u8,
@@ -135,14 +135,14 @@ impl From<&CustomizeSettings> for Settings {
     }
 }
 impl Settings {
-    fn validate(self) -> Result<()> {
+    fn validate(self) -> Result<Self> {
         ensure!(
             [self.music, self.effects, self.battle_effects, self.voice]
                 .iter()
                 .all(|&v| v < 128),
             "invalid battle volume setting"
         );
-        Ok(())
+        Ok(self)
     }
 }
 
@@ -268,6 +268,24 @@ struct PlayingVoice {
     priority: VoicePriority,
     arte: Option<ArteCall>,
     complete: Arc<AtomicBool>,
+}
+
+impl PlayingVoice {
+    fn blocks(&self, next: &VoiceRequest) -> bool {
+        if self.actor != next.actor {
+            return false;
+        }
+        if self.priority > next.priority {
+            return true;
+        }
+        // A late opener needs protection even from its own next phrase.
+        // On-time dialogue keeps its authored transitions. Reactions still
+        // use normal priority.
+        matches!((&self.arte, next.priority, next.action),
+            (Some(call), VoicePriority::Action, Some(action))
+            if (call.action != action || call.delayed)
+                && (1..=ARTE_GRACE_FRAMES).contains(&call.remaining.load(Ordering::Relaxed)))
+    }
 }
 
 impl Playback {
@@ -398,18 +416,12 @@ impl Playback {
         settings: Settings,
         music: Option<music_resource::Key>,
     ) -> Result<Self> {
-        let diagnostics = &assets.diagnostics;
-        let settings = diagnostics
-            .attempt(
-                "battle audio settings",
-                settings.validate().map(|()| settings),
-            )?
+        let settings = assets
+            .diagnostics
+            .attempt("battle audio settings", settings.validate())?
             .unwrap_or(Settings {
-                music: 0,
-                effects: 0,
-                battle_effects: 0,
-                voice: 0,
                 stereo: true,
+                ..Default::default()
             });
         if let Some(key) = &music {
             assets.recording(key)?;
@@ -457,12 +469,21 @@ impl Playback {
         self.handoff = Handoff::Active;
         Ok(false)
     }
-    fn enqueue(&self, command: Command) -> Result<()> {
+    fn active(&self) -> Result<&Control> {
         ensure!(
             matches!(self.handoff, Handoff::Active),
             "battle audio handoff is pending"
         );
-        self.control.enqueue_battle(command)
+        Ok(&self.control)
+    }
+
+    fn enqueue(&self, command: Command) -> Result<()> {
+        self.active()?.enqueue_battle(command)
+    }
+
+    fn apply(&self, label: &'static str, command: Command) -> Result<bool> {
+        let sent = self.enqueue(command);
+        Ok(self.assets.diagnostics.attempt(label, sent)?.is_some())
     }
 
     /// Follow committed reservations so cancellation and overlapping scenes use
@@ -476,14 +497,7 @@ impl Playback {
             active.insert(owner);
         }
         if active != self.scene_owners
-            && self
-                .assets
-                .diagnostics
-                .attempt(
-                    "battle scene mix",
-                    self.enqueue(Command::SceneOwners(active)),
-                )?
-                .is_some()
+            && self.apply("battle scene mix", Command::SceneOwners(active))?
         {
             self.scene_owners = active;
         }
@@ -491,14 +505,10 @@ impl Playback {
     }
     /// Authored battle dialogue uses the existing spoken-line channel and its audible completion.
     pub(crate) fn event_audio(&self, commands: Vec<AudioCommand>) -> Result<()> {
-        ensure!(
-            matches!(self.handoff, Handoff::Active),
-            "battle audio handoff is pending"
-        );
-        for command in commands {
-            self.control.send(command)?;
-        }
-        Ok(())
+        let control = self.active()?;
+        commands
+            .into_iter()
+            .try_for_each(|command| control.send(command))
     }
 
     pub(crate) fn dispatch(
@@ -610,24 +620,19 @@ impl Playback {
     ) -> Result<()> {
         let actor = voice.actor;
         if voice.timing == VoiceTiming::IfIdle
-            && (self.voices.iter().any(|playing| playing.actor == actor)
-                || self
-                    .pending_voices
-                    .iter()
-                    .any(|queued| queued.actor == actor))
+            && (self.voices.iter().any(|v| v.actor == actor)
+                || self.pending_voices.iter().any(|v| v.actor == actor))
         {
             return Ok(());
         }
-        let after_speech = voice.priority == VoicePriority::AfterSpeech;
-        if !after_speech && self.try_play_voice(voice, false, screen_x)? {
-            self.pending_voices.retain(|queued| queued.actor != actor);
-        } else if after_speech
+        if self.try_play_voice(voice, false, screen_x)? {
+            self.pending_voices.retain(|v| v.actor != actor);
+        } else if voice.priority == VoicePriority::AfterSpeech
             || (voice.priority == VoicePriority::Action && voice.action.is_some())
         {
-            self.assets.sound(voice.sound)?;
             // Keep the latest kill and the latest blocked arte in request order.
             self.pending_voices
-                .retain(|queued| queued.actor != actor || queued.priority != voice.priority);
+                .retain(|v| v.actor != actor || v.priority != voice.priority);
             self.pending_voices.push(voice);
         }
         Ok(())
@@ -651,35 +656,16 @@ impl Playback {
             _ => voice.sound,
         };
         let source = self.assets.sound(sound)?;
-        if self.voice_streams_paused
-            && matches!(source, Source::Stream(_))
-            && (voice.action.is_some() || priority == VoicePriority::AfterSpeech)
-        {
-            return Ok(false);
-        }
-        if self.voices.iter().any(|playing| {
-            if playing.actor != actor {
-                return false;
-            }
-            if playing.priority > priority {
-                return true;
-            }
-            // A late opener needs the same protection from its own next
-            // phrase as it gets from the next arte. On-time dialogue keeps
-            // its authored transitions. Reactions still use normal priority.
-            if priority == VoicePriority::Action
-                && let Some(next) = voice.action
-                && let Some(call) = &playing.arte
-                && (call.action != next || call.delayed)
-            {
-                let remaining = call.remaining.load(Ordering::Relaxed);
-                return (1..=ARTE_GRACE_FRAMES).contains(&remaining);
-            }
-            false
-        }) || self
-            .pending_voices
-            .iter()
-            .any(|voice| voice.actor == actor && voice.priority > priority)
+        // Validate the source even when deferring a line to the end of the batch.
+        let after_speech = priority == VoicePriority::AfterSpeech;
+        let paused = self.voice_streams_paused && matches!(source, Source::Stream(_));
+        if (after_speech && !delayed)
+            || (paused && (voice.action.is_some() || after_speech))
+            || self.voices.iter().any(|v| v.blocks(&voice))
+            || self
+                .pending_voices
+                .iter()
+                .any(|v| v.actor == actor && v.priority > priority)
         {
             return Ok(false);
         }
@@ -730,15 +716,10 @@ impl Playback {
     /// Pause streamed voices while score effects and music continue on their existing mixer
     /// clocks.
     pub(crate) fn pause_voice_streams(&mut self, paused: bool) -> Result<()> {
-        if self
-            .assets
-            .diagnostics
-            .attempt(
-                "battle voice stream pause",
-                self.enqueue(Command::PauseVoiceStreams(paused)),
-            )?
-            .is_some()
-        {
+        if self.apply(
+            "battle voice stream pause",
+            Command::PauseVoiceStreams(paused),
+        )? {
             self.voice_streams_paused = paused;
         }
         Ok(())
@@ -839,32 +820,6 @@ impl std::fmt::Debug for Assets {
     }
 }
 
-#[derive(Debug)]
-pub(super) enum Command {
-    Begin(Arc<Assets>, Settings, Option<music_resource::Key>),
-    Sound {
-        category: EffectCategory,
-        cue: Positioned<Arc<PreparedEffect>>,
-        priority: u8,
-    },
-    Voice {
-        actor: ActorId,
-        playback: VoiceId,
-        cue: Positioned<Source>,
-        timing: VoiceTiming,
-        remaining: Option<Arc<AtomicU64>>,
-        complete: Arc<AtomicBool>,
-    },
-    VoiceVolume {
-        actor: ActorId,
-        percent: u8,
-    },
-    SceneOwners(ActorSet),
-    PauseVoiceStreams(bool),
-    Stop(VoiceId),
-    Music(Option<music_resource::Key>, u16),
-    End(bool),
-}
 struct SuspendedField {
     sound_bindings: super::SoundBindings,
     assets: Arc<super::Assets>,
@@ -983,44 +938,6 @@ struct Voice {
     complete: Arc<AtomicBool>,
 }
 impl Voice {
-    fn set_volume(
-        &mut self,
-        mut percent: u8,
-        owners: ActorSet,
-        state: &Assets,
-        settings: Settings,
-    ) {
-        // Conversation controls keep their own level under a scene.
-        if let Some(mix) = state.scene_mix
-            && owners != ActorSet::default()
-            && !owners.contains(self.actor)
-        {
-            percent = percent.min(mix.other_voice_percent);
-        }
-        let level = |percent: u8| {
-            usize::from(settings.voice) * usize::from(percent.min(100)) / 100
-                * usize::from(self.spatial_percent)
-                / 100
-        };
-        let gains = &state.mixer.voice_gains;
-        let gain = gains[level(percent)];
-        match &mut self.source {
-            VoiceSource::Score(player) => {
-                // Keep the score's authored velocity balance. The same attenuation
-                // ratio ducks current and future notes, including pre-fader sends.
-                let full = gains[level(100)];
-                player.controls.source_volume = if full == 0. { 0. } else { gain / full };
-            }
-            VoiceSource::Stream {
-                gain: stream_gain,
-                sampler,
-                ..
-            } => {
-                *stream_gain = gains::for_voice(gain, self.pan, sampler.channels());
-            }
-        }
-    }
-
     fn submitted_until(&self) -> u64 {
         match &self.source {
             VoiceSource::Score(player) => player.stream.submitted_until(),
@@ -1210,149 +1127,137 @@ impl Frames {
         self.battle.as_mut().unwrap().stop_music = stop;
         Ok(())
     }
-
-    fn apply_battle_command(&mut self, command: Command) -> Result<()> {
+}
+mixer_commands! {
+    #[derive(Debug)]
+    pub(super) enum Command;
+    fn apply_battle_command(&mut self) {
         let completions = &self.feedback.state.completions;
-        match command {
-            Command::Begin(assets, settings, music) => {
-                self.begin_battle(assets, settings, music)?
+        let active = self.battle.as_mut().context("battle audio is not active");
+        let source_frame = self.frame;
+    }
+
+    Begin(assets: Arc<Assets>, settings: Settings, music: Option<music_resource::Key>) =>
+        self.begin_battle(assets, settings, music)?;
+    End(resume: bool) => self.end_battle(resume)?;
+    Music(track: Option<music_resource::Key>, fade: u16) => self.battle_music(track, fade)?;
+
+    Sound {category: EffectCategory, cue: Positioned<Arc<PreparedEffect>>, priority: u8} => {
+        let state = active?;
+        let pan = cue.source.initial_pan(cue.pan);
+        let volume = if cue.x.is_some() {
+            state.settings.battle_effects
+        } else {
+            state.settings.effects
+        };
+        // Battle importance is lower-first, native allocation higher-first.
+        // System feedback takes precedence within the sound-effect budget.
+        let rank = match category {
+            EffectCategory::Battle => u16::from(u8::MAX - priority),
+            EffectCategory::System => u16::from(u8::MAX) + 1,
+        };
+        let level = cue.level(volume);
+        state.effects.push(battle_score(cue.source, &self.synth, pan, level, rank)?);
+        debug!(source_frame, binding = ?cue.binding, ?category, pan, level, priority,
+            "Battle sound command applied");
+    };
+
+    Voice {
+        actor: ActorId, playback: VoiceId, cue: Positioned<Source>, timing: VoiceTiming,
+        remaining: Option<Arc<AtomicU64>>, complete: Arc<AtomicBool>
+    } => {
+        let state = active?;
+        let pan = cue.source.effect().map_or(cue.pan, |score| score.initial_pan(cue.pan));
+        let level = cue.level(state.settings.voice);
+        let source = VoiceSource::prepare(cue.source, &self.synth, pan, level, timing, remaining)?;
+        if let Some(index) = state.voices.iter().position(|v| v.actor == actor) {
+            state.stop_voice(index, &self.synth, source_frame, completions)?;
+        }
+        state.voices.push(Voice {
+            actor, pan, spatial_percent: cue.percent, playback, source,
+            submitted_until: 0, complete,
+        });
+        state.mix_voices(Some(actor));
+        debug!(source_frame, actor = actor.index(), ?playback, binding = ?cue.binding,
+            level, pan, "Battle voice command applied");
+    };
+
+    VoiceVolume {actor: ActorId, percent: u8} => {
+        let state = active?;
+        state.voice_volumes[actor.index()] = percent.min(100);
+        state.mix_voices(Some(actor));
+    };
+
+    SceneOwners(owners: ActorSet) => {
+        let state = active?;
+        let mix = state.assets.scene_mix.context("missing battle scene mix")?;
+        let occupied = owners != ActorSet::default();
+        if occupied != (state.scene_owners != ActorSet::default()) {
+            let target = if occupied { 1. } else { 0. };
+            state.scene_fade = Fade::new(state.scene_fade.value(), target, u64::from(mix.fade_ms))?;
+        }
+        state.scene_owners = owners;
+        state.mix_voices(None);
+    };
+
+    PauseVoiceStreams(paused: bool) => {
+        let state = active?;
+        if state.voice_streams_paused != paused {
+            state.voice_streams_paused = paused;
+            debug!(source_frame, paused, "Battle streams paused");
+        }
+    };
+
+    Stop(playback: VoiceId) => {
+        let state = active?;
+        if let Some(index) = state.voices.iter().position(|v| v.playback == playback) {
+            state.stop_voice(index, &self.synth, source_frame, completions)?;
+            debug!(source_frame, ?playback, "Battle voice stop applied");
+        } else {
+            debug!(source_frame, ?playback, "Battle voice stop absent");
+        }
+    };
+}
+
+impl State {
+    fn mix_voices(&mut self, actor: Option<ActorId>) {
+        for voice in &mut self.voices {
+            if actor.is_some_and(|id| id != voice.actor) {
+                continue;
             }
-            Command::End(resume) => self.end_battle(resume)?,
-            Command::Music(track, fade) => self.battle_music(track, fade)?,
-            Command::Sound {
-                category,
-                cue,
-                priority,
-            } => {
-                let state = self.battle.as_mut().context("battle audio is not active")?;
-                let pan = cue.source.initial_pan(cue.pan);
-                let volume = if cue.x.is_some() {
-                    state.settings.battle_effects
-                } else {
-                    state.settings.effects
-                };
-                // Battle importance is lower-first; native allocation is higher-first.
-                // System feedback takes precedence within the sound-effect budget.
-                let rank = match category {
-                    EffectCategory::Battle => u16::from(u8::MAX - priority),
-                    EffectCategory::System => u16::from(u8::MAX) + 1,
-                };
-                let level = cue.level(volume);
-                state
-                    .effects
-                    .push(battle_score(cue.source, &self.synth, pan, level, rank)?);
-                debug!(
-                    source_frame = self.frame,
-                    binding = ?cue.binding,
-                    ?category,
-                    pan,
-                    level,
-                    priority,
-                    "Battle sound command applied"
-                );
+            let mut percent = self.voice_volumes[voice.actor.index()];
+            // Conversation controls keep their own level under a scene.
+            if let Some(mix) = self.assets.scene_mix
+                && self.scene_owners != ActorSet::default()
+                && !self.scene_owners.contains(voice.actor)
+            {
+                percent = percent.min(mix.other_voice_percent);
             }
-            Command::Voice {
-                actor,
-                playback,
-                cue,
-                timing,
-                remaining,
-                complete,
-            } => {
-                let state = self.battle.as_mut().context("battle audio is not active")?;
-                let pan = cue
-                    .source
-                    .effect()
-                    .map_or(cue.pan, |score| score.initial_pan(cue.pan));
-                let level = cue.level(state.settings.voice);
-                let source =
-                    VoiceSource::prepare(cue.source, &self.synth, pan, level, timing, remaining)?;
-                if let Some(index) = state.voices.iter().position(|voice| voice.actor == actor) {
-                    state.stop_voice(index, &self.synth, self.frame, completions)?;
+            let level = |percent: u8| {
+                usize::from(self.settings.voice) * usize::from(percent.min(100)) / 100
+                    * usize::from(voice.spatial_percent)
+                    / 100
+            };
+            let gains = &self.assets.mixer.voice_gains;
+            let gain = gains[level(percent)];
+            match &mut voice.source {
+                VoiceSource::Score(player) => {
+                    // Keep the score's authored velocity balance. The same attenuation
+                    // ratio ducks current and future notes, including pre-fader sends.
+                    let full = gains[level(100)];
+                    player.controls.source_volume = if full == 0. { 0. } else { gain / full };
                 }
-                let mut voice = Voice {
-                    actor,
-                    pan,
-                    spatial_percent: cue.percent,
-                    playback,
-                    source,
-                    submitted_until: 0,
-                    complete,
-                };
-                voice.set_volume(
-                    state.voice_volumes[actor.index()],
-                    state.scene_owners,
-                    &state.assets,
-                    state.settings,
-                );
-                state.voices.push(voice);
-                debug!(
-                    source_frame = self.frame,
-                    actor = actor.index(),
-                    ?playback,
-                    binding = ?cue.binding,
-                    level,
-                    pan,
-                    "Battle voice command applied"
-                );
-            }
-            Command::VoiceVolume { actor, percent } => {
-                let state = self.battle.as_mut().context("battle audio is not active")?;
-                state.voice_volumes[actor.index()] = percent.min(100);
-                for voice in state.voices.iter_mut().filter(|voice| voice.actor == actor) {
-                    voice.set_volume(percent, state.scene_owners, &state.assets, state.settings);
-                }
-            }
-            Command::SceneOwners(owners) => {
-                let state = self.battle.as_mut().context("battle audio is not active")?;
-                let mix = state.assets.scene_mix.context("missing battle scene mix")?;
-                let active = owners != ActorSet::default();
-                if active != (state.scene_owners != ActorSet::default()) {
-                    state.scene_fade = Fade::new(
-                        state.scene_fade.value(),
-                        if active { 1. } else { 0. },
-                        u64::from(mix.fade_ms),
-                    )?;
-                }
-                state.scene_owners = owners;
-                for voice in &mut state.voices {
-                    voice.set_volume(
-                        state.voice_volumes[voice.actor.index()],
-                        owners,
-                        &state.assets,
-                        state.settings,
-                    );
-                }
-            }
-            Command::PauseVoiceStreams(paused) => {
-                let state = self.battle.as_mut().context("battle audio is not active")?;
-                if state.voice_streams_paused != paused {
-                    state.voice_streams_paused = paused;
-                    debug!(source_frame = self.frame, paused, "Battle streams paused");
-                }
-            }
-            Command::Stop(playback) => {
-                let state = self.battle.as_mut().context("battle audio is not active")?;
-                if let Some(index) = state.voices.iter().position(|v| v.playback == playback) {
-                    state.stop_voice(index, &self.synth, self.frame, completions)?;
-                    debug!(
-                        source_frame = self.frame,
-                        ?playback,
-                        "Battle voice stop applied"
-                    );
-                } else {
-                    debug!(
-                        source_frame = self.frame,
-                        ?playback,
-                        "Battle voice stop absent"
-                    );
+                VoiceSource::Stream {
+                    gain: stream_gain,
+                    sampler,
+                    ..
+                } => {
+                    *stream_gain = gains::for_voice(gain, voice.pan, sampler.channels());
                 }
             }
         }
-        Ok(())
     }
-}
-impl State {
+
     fn stop_voice(
         &mut self,
         index: usize,

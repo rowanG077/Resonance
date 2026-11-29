@@ -48,13 +48,9 @@ pub(super) fn spawn(
             if retained.contains(&(handle, index)) {
                 continue;
             }
-            let materials: Vec<_> = part
-                .surfaces()
-                .map(|mut surface| {
-                    material(&mut surface, particle.blend);
-                    surfaces.add(surface)
-                })
-                .collect();
+            let materials = part.field_materials(&mut surfaces, |surface, _| {
+                material(surface, particle.blend)
+            });
             let (root, model) =
                 part.spawn(&mut commands, (Transform::default(), Visibility::Hidden));
             let scene_roots = orientable_roots(&model, &mut commands);
@@ -89,16 +85,6 @@ pub(super) fn spawn(
                 materials,
             });
         }
-    }
-}
-
-pub(super) fn retire(world: &mut World) {
-    let roots: Vec<_> = world
-        .query_filtered::<Entity, With<Part>>()
-        .iter(world)
-        .collect();
-    for root in roots {
-        world.despawn(root);
     }
 }
 
@@ -144,18 +130,28 @@ pub(super) fn sync(
         return;
     }
     let world = &state.get().events.world;
-    let camera = world
-        .field_camera
-        .as_ref()
-        .map_or(Quat::IDENTITY, |camera| {
-            prediction
-                .as_ref()
-                .map_or_else(
-                    || super::field_view::camera_transform(camera),
-                    |p| p.camera_transform(camera),
-                )
-                .rotation
-        });
+    let camera = crate::field_view::prediction::view(world, prediction.as_deref()).rotation;
+    let future = prediction
+        .as_deref()
+        .and_then(crate::field_view::Prediction::future);
+    let sample = |p: &resonance_events::model_particle::ModelParticle, brightness| {
+        let transform = Transform {
+            translation: Vec3::from_array(p.position),
+            scale: Vec3::from_array(p.scale),
+            rotation: effect_rotation(
+                SpriteOrientation::World,
+                p.rotation,
+                Default::default(),
+                camera,
+            ),
+        };
+        let ambient = Vec4::from_array(p.rgba.map(f32::from));
+        (
+            transform,
+            Vec3::splat(brightness).extend(ambient.w / 255.),
+            ambient,
+        )
+    };
     for (entity, part, mut transform, mut visibility) in &mut roots {
         let Some(particle) = world
             .model_particles
@@ -165,55 +161,24 @@ pub(super) fn sync(
             commands.entity(entity).despawn();
             continue;
         };
-        *visibility = if world.tick >= particle.born {
-            Visibility::Inherited
-        } else {
-            Visibility::Hidden
-        };
+        *visibility = crate::field_view::visibility(world.tick >= particle.born);
         let request = Request::ModelParticle(part.handle, part.index);
         orient_model_roots(
             &part.scene_roots,
             effect_rotation(particle.orientation, [0.; 3], Default::default(), camera),
             &mut nodes,
         );
-        transform.translation = Vec3::from_array(particle.position);
-        transform.scale = Vec3::from_array(particle.scale);
-        transform.rotation = effect_rotation(
-            SpriteOrientation::World,
-            particle.rotation,
-            Default::default(),
-            camera,
-        );
-        let brightness = world.brightness();
-        let mut tint = Vec4::new(
-            brightness,
-            brightness,
-            brightness,
-            f32::from(particle.rgba[3]) / 255.,
-        );
-        let mut ambient_color = Vec4::from_array(particle.rgba.map(f32::from));
-        if let Some((n, w, a)) = prediction.as_ref().and_then(|p| {
-            let w = &p.field()?.events.world;
-            let n = w.model_particles.get(&part.handle)?;
-            (n.born == particle.born && n.resource == particle.resource).then_some((n, w, p.alpha))
-        }) {
-            transform.translation = transform.translation.lerp(Vec3::from_array(n.position), a);
-            transform.scale = transform.scale.lerp(Vec3::from_array(n.scale), a);
-            transform.rotation = transform.rotation.slerp(
-                effect_rotation(
-                    SpriteOrientation::World,
-                    n.rotation,
-                    Default::default(),
-                    camera,
-                ),
-                a,
-            );
-            tint = tint.lerp(
-                Vec3::splat(w.brightness()).extend(f32::from(n.rgba[3]) / 255.),
-                a,
-            );
-            ambient_color = ambient_color.lerp(Vec4::from_array(n.rgba.map(f32::from)), a);
+        let (mut pose, mut tint, mut ambient_color) = sample(particle, world.brightness());
+        if let Some((next, alpha)) = future
+            && let Some(n) = next.model_particles.get(&part.handle)
+            && (n.born, n.resource) == (particle.born, particle.resource)
+        {
+            let (to, color, ambient) = sample(n, next.brightness());
+            pose = crate::sparse_animation::affine::interpolate(pose, to, alpha);
+            tint = tint.lerp(color, alpha);
+            ambient_color = ambient_color.lerp(ambient, alpha);
         }
+        *transform = pose;
         for handle in &part.materials {
             let mut material = surfaces
                 .get_mut(handle)

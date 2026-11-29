@@ -18,8 +18,8 @@ pub(crate) struct Target(Handle<Image>);
 
 #[derive(Resource)]
 pub(crate) struct Panel {
-    pub(super) font: std::sync::Arc<BitmapFont>,
-    pub(super) input_atlas: std::sync::Arc<crate::input_icons::Atlas>,
+    pub(super) font: Arc<BitmapFont>,
+    pub(super) input_atlas: Arc<Atlas>,
     layers: [Layer; 3],
 }
 
@@ -91,7 +91,7 @@ pub(crate) fn update(
     session: Option<Res<crate::new_game::Session>>,
     preferences: Option<Res<crate::config::Preferences>>,
     resident: Res<crate::loading::Resident>,
-    device: Res<crate::input_icons::DeviceTracker>,
+    device: Res<input_icons::DeviceTracker>,
     mut panel: Option<ResMut<Panel>>,
     mut camera: Single<&mut Camera, With<PauseCamera>>,
     mut commands: Commands,
@@ -173,18 +173,27 @@ pub(crate) fn composite(
 
 fn draw(
     font: &BitmapFont,
-    atlas: &crate::input_icons::Atlas,
+    atlas: &Atlas,
     labels: &BTreeMap<String, String>,
     map: &Keymap,
-    device: crate::input_icons::PromptDevice,
+    device: PromptDevice,
     elapsed: f32,
 ) -> Result<[Batch; 3]> {
     let mut background = Batch::default();
     background.quad([152., 176., 488., 300.], [0.5; 4], [0.03, 0.05, 0.09, 0.92]);
     let mut caption = Batch::default();
     let mut icons = Batch::default();
-    centered(&mut caption, font, &labels["pause"], 194., 32.)?;
-    if let Some(input) = crate::input_icons::action_input(map, StandardAction::Pause, device) {
+    let mut text = |label: &str, position, size, color| {
+        draw_text(font, label, position, size, Spacing::Font, |rect, uv| {
+            caption.quad(rect, uv, color)
+        })
+    };
+    let center = |label: &str, size| -> Result<_> {
+        Ok(320. - text_width(font, label, size, Spacing::Font)? * 0.5)
+    };
+    let title = &labels["pause"];
+    text(title, [center(title, 32.)?, 194.], [32.; 2], [1.; 4])?;
+    if let Some(input) = input_icons::action_input(map, StandardAction::Pause, device) {
         let (before, after) = labels["pause_continue"]
             .split_once("%s")
             .context("pause_continue requires a button placeholder")?;
@@ -194,62 +203,22 @@ fn draw(
         let suffix = measure(after)?;
         let gap = |width: f32| if width > 0. { 8. } else { 0. };
         let x = 320. - (prefix + gap(prefix) + 28. + gap(suffix) + suffix) * 0.5;
-        text(&mut caption, font, before, [x, 254.], [18.; 2], [1.; 4])?;
+        text(before, [x, 254.], [18.; 2], [1.; 4])?;
         let x = x + prefix + gap(prefix);
         // Use the same two-state icon and cadence as the menu's input prompts.
         let pressed = (elapsed * 60.) as u32 % 40 < 20;
-        let [u, v, w, h] = crate::input_icons::rect_state(atlas, input, pressed).map(|v| v as f32);
-        icons.quad([x, 249., x + 28., 277.], [u, v, u + w, v + h], [1.; 4]);
-        if !crate::input_icons::has_specific_icon(atlas, input) {
-            let label = crate::input_icons::short_label(input);
-            let width = (28. / label.len().max(1) as f32).min(12.);
+        let key = input_icons::PromptQuad::key(atlas, input, [x, 249., x + 28., 277.], pressed);
+        icons.quad(key.rect, glyph_uv(key.uv), [1.; 4]);
+        if let Some((label, position, size)) = key.caption(28.) {
             let rgb = if pressed { 0. } else { 1. };
-            text(
-                &mut caption,
-                font,
-                &label,
-                [x + 3., 249. + 28. * 0.3],
-                [width, 28. * 0.4],
-                [rgb, rgb, rgb, 1.],
-            )?;
+            text(label, position, size, [rgb, rgb, rgb, 1.])?;
         }
-        text(
-            &mut caption,
-            font,
-            after,
-            [x + 28. + gap(suffix), 254.],
-            [18.; 2],
-            [1.; 4],
-        )?;
+        text(after, [x + 28. + gap(suffix), 254.], [18.; 2], [1.; 4])?;
     } else {
-        centered(&mut caption, font, &labels["pause_unbound"], 254., 18.)?;
+        let unbound = &labels["pause_unbound"];
+        text(unbound, [center(unbound, 18.)?, 254.], [18.; 2], [1.; 4])?;
     }
     Ok([background, icons, caption])
-}
-
-fn centered(batch: &mut Batch, font: &BitmapFont, label: &str, y: f32, size: f32) -> Result<()> {
-    let width = text_width(font, label, size, Spacing::Font)?;
-    text(
-        batch,
-        font,
-        label,
-        [320. - width * 0.5, y],
-        [size; 2],
-        [1.; 4],
-    )
-}
-
-fn text(
-    batch: &mut Batch,
-    font: &BitmapFont,
-    label: &str,
-    position: [f32; 2],
-    size: [f32; 2],
-    color: [f32; 4],
-) -> Result<()> {
-    draw_text(font, label, position, size, Spacing::Font, |rect, uv| {
-        batch.quad(rect, uv, color)
-    })
 }
 
 #[cfg(test)]

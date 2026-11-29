@@ -31,6 +31,35 @@ struct Gpu<'w, 's> {
     cameras: Query<'w, 's, &'static Msaa, With<super::FieldCamera>>,
 }
 impl Preparation {
+    /// A staged upload can be extended in place only before its final revision.
+    /// Keep its sample count so a mid-load display change invalidates the batch.
+    fn start(
+        map: &resonance_content::field::document::Key,
+        model_revision: Option<Arc<()>>,
+        samples: u32,
+        staged: Option<&Self>,
+        shared: &Shared,
+    ) -> (Self, Report) {
+        let staged = staged.filter(|p| p.map == *map && p.model_revision.is_none());
+        let report = if staged.is_some() {
+            std::mem::take(&mut *shared.0.lock().unwrap())
+        } else {
+            Report {
+                map: Some(map.clone()),
+                ..default()
+            }
+        };
+        (
+            Self {
+                map: map.clone(),
+                model_revision,
+                samples: staged.map_or(samples, |p| p.samples),
+                started: Instant::now(),
+            },
+            report,
+        )
+    }
+
     fn matches(&self, art: &Art) -> bool {
         self.model_revision
             .as_ref()
@@ -113,16 +142,14 @@ fn prepare_capture(
                 return;
             }
         }
-        let preparation = Preparation {
-            map: art.map.clone(),
-            started: Instant::now(),
-            model_revision: Some(art.model_revision.clone()),
+        let (preparation, fresh) = Preparation::start(
+            &art.map,
+            Some(art.model_revision.clone()),
             samples,
-        };
-        *report = Report {
-            map: Some(art.map.clone()),
-            ..default()
-        };
+            None,
+            &shared,
+        );
+        *report = fresh;
         preparation.models(art.models.values().flatten(), &mut report);
         report.draws.images.insert(effects.flashback_mask.id());
         report.draws.armed = true;
@@ -144,22 +171,13 @@ fn retire(
     field: Option<Res<super::loading::FieldPending>>,
     art: Option<Res<Art>>,
 ) {
-    if preparation.as_ref().is_some_and(|preparation| {
-        preparation.model_revision.is_none()
-            && field
-                .as_ref()
-                .is_some_and(|pending| pending.map == preparation.map)
-    }) {
-        return; // The source can be an overworld scene while its field destination warms.
-    }
-    let stale = preparation.as_ref().is_some_and(|preparation| {
-        if preparation.model_revision.is_some() {
-            return art.as_ref().is_none_or(|art| !preparation.matches(art));
-        }
-        !session
-            .as_ref()
-            .is_some_and(|session| session.field_key() == Some(&preparation.map))
-    });
+    let stale = match preparation.as_deref() {
+        None => false,
+        Some(p) if p.model_revision.is_some() => art.is_none_or(|a| !p.matches(&a)),
+        // The source may be an overworld scene while the destination field warms.
+        Some(p) if field.is_some_and(|f| f.map == p.map) => return,
+        Some(p) => session.as_ref().and_then(|s| s.field_key()) != Some(&p.map),
+    };
     if !stale && (session.as_ref().is_some_and(|s| s.is_field()) || pending.is_some()) {
         return;
     }
@@ -171,8 +189,20 @@ fn retire(
     if let Some(preparation) = preparation {
         preparation.retire(&mut commands);
     }
-    if shared.0.lock().unwrap().map.is_some() {
-        *shared.0.lock().unwrap() = Report::default();
+    let mut report = shared.0.lock().unwrap();
+    if report.map.is_some() {
+        *report = Report::default();
+    }
+}
+
+impl gpu::Report {
+    pub(super) fn field(
+        &mut self,
+        mesh: AssetId<Mesh>,
+        material: impl Into<crate::native::Prepare>,
+        samples: u32,
+    ) {
+        self.prepare(gpu::View::Field, mesh, material, false, Some(samples));
     }
 }
 
@@ -199,77 +229,30 @@ impl Preparation {
                     // The sampled depth texture has single- and multisampled
                     // layouts; prepare both before a particle's first frame.
                     for samples in [1, 2] {
-                        report.draws.prepare(
-                            gpu::View::Field,
-                            draw.mesh.id(),
-                            crate::native::Prepare::SceneSample {
-                                masked: false,
-                                depth_test: true,
-                            },
-                            false,
-                            Some(samples),
-                        );
+                        let capture = crate::native::Prepare::SceneSample {
+                            masked: false,
+                            depth_test: true,
+                        };
+                        report.draws.field(draw.mesh.id(), capture, samples);
                     }
                 }
                 let constant = part.spec.outline_color_for(spec).is_some();
                 let blended = crate::materials::scene_blend(spec, false).is_some();
-                let materials = groups
+                let variants = groups
                     .entry((constant, spec.cull, blended))
                     .or_insert_with(|| {
-                        let actor = TitleSurface {
-                            constant_color: constant,
-                            cull: spec.cull,
-                            ..default()
-                        };
-                        model_variants(&actor, blended)
-                            .into_iter()
-                            .map(|surface| crate::native::Prepare::from(&surface))
-                            .collect::<Vec<_>>()
+                        crate::materials::SurfaceKey::field_variants(constant, spec.cull, blended)
                     });
-                for material in materials.iter() {
-                    report.draws.prepare(
-                        crate::gpu_prepare::View::Field,
+                for &variant in variants.iter() {
+                    report.draws.field(
                         draw.mesh.id(),
-                        *material,
-                        false,
-                        Some(self.samples),
+                        crate::native::Prepare::Surface(variant),
+                        self.samples,
                     );
                 }
             }
         }
     }
-}
-
-// Scripts can draw any loaded model as an actor or a particle. Enumerate the
-// structural material keys once; textures and lighting share those pipelines.
-fn model_variants(surface: &TitleSurface, blended: bool) -> Vec<TitleSurface> {
-    use resonance_events::effect::Blend;
-    let mut variants = Vec::new();
-    for depth_write in [false, true] {
-        let base = TitleSurface {
-            depth_write,
-            ..surface.clone()
-        };
-        if !blended {
-            variants.push(base.clone());
-        }
-        for blend in Blend::ACTOR_MODES {
-            for cull in [base.cull, resonance_content::CullFace::None] {
-                variants.push(TitleSurface {
-                    blend: Some(blend),
-                    cull,
-                    ..base.clone()
-                });
-            }
-        }
-        for blend in [Blend::Alpha, Blend::Additive, Blend::Subtractive] {
-            let mut surface = surface.clone();
-            super::field_model_particles::material(&mut surface, blend);
-            surface.depth_write = depth_write;
-            variants.push(surface);
-        }
-    }
-    variants
 }
 
 fn resolve_prefetch(
@@ -310,7 +293,7 @@ fn begin(
     effects: Option<Res<super::field_effects::Artwork>>,
     mut graphics: Option<ResMut<super::loading::FieldPrefetch>>,
     pending: Option<Res<super::loading::FieldPending>>,
-    mut preparation: Option<ResMut<Preparation>>,
+    preparation: Option<Res<Preparation>>,
     resident: Res<Resident>,
     shared: Res<Shared>,
     gpu: Gpu,
@@ -330,178 +313,106 @@ fn begin(
             })
     });
     let samples = gpu.cameras.single().map_or(1, Msaa::samples);
-    if let Some(art) = &art
-        && (resident.active.load(Ordering::Acquire)
-            || preparation.as_ref().is_some_and(|p| p.matches(art)))
-    {
-        return;
-    }
-    let early = art.is_none();
-    let (map, models, toon) = match &art {
-        Some(art) => (art.map.clone(), &art.models, &art.toon_ramp),
-        None => {
-            let Some(graphics) = graphics.as_ref().filter(|graphics| {
-                !graphics.changed.is_empty()
-                    && !graphics.disabled
-                    && gpu.images.contains(&graphics.toon_ramp)
-                    && preparation
-                        .as_ref()
-                        .is_none_or(|p| p.model_revision.is_none() && p.map == graphics.map)
-                    && (pending
-                        .as_ref()
-                        .is_some_and(|pending| pending.map == graphics.map)
-                        || session
-                            .as_ref()
-                            .is_some_and(|session| session.field_key() == Some(&graphics.map)))
-            }) else {
-                return;
-            };
-            (graphics.map.clone(), &graphics.models, &graphics.toon_ramp)
-        }
-    };
-    let backdrop = if early {
-        None
-    } else {
-        let Some(ui) = &ui else { return };
-        let Some(effects) = &effects else { return };
-        let ready = ui.essential_ready(&gpu.images, &server).and_then(|ready| {
-            Ok(ready
-                && super::field_view::image_ready(&server, &gpu.images, &effects.flashback_mask)?)
-        });
-        match ready {
-            Ok(true) => {}
-            Ok(false) => return,
-            Err(error) => {
-                failures.fatal("field essential artwork", error);
-                return;
-            }
-        }
-        let Ok(mesh) = backdrop.single() else {
+    let staged = preparation.as_deref();
+    let Some(art) = art else {
+        let Some(mut graphics) = graphics.take() else {
             return;
         };
-        Some(mesh.clone())
+        let map = &graphics.map;
+        if graphics.changed.is_empty()
+            || graphics.disabled
+            || !gpu.images.contains(&graphics.toon_ramp)
+            || staged.is_some_and(|p| p.model_revision.is_some() || p.map != *map)
+            || !(pending.is_some_and(|p| p.map == *map)
+                || session.as_ref().and_then(|s| s.field_key()) == Some(map))
+        {
+            return;
+        }
+        let (preparation, mut report) = Preparation::start(map, None, samples, staged, &shared);
+        report.draws.restart_submission(true);
+        report.draws.images.insert(graphics.toon_ramp.id());
+        let changed = graphics.changed.iter().filter_map(|(id, index)| {
+            let part = graphics.models.get(id)?.get(*index)?;
+            part.layout.as_ref().map(|_| part)
+        });
+        preparation.models(changed, &mut report);
+        graphics.changed.clear();
+        *shared.0.lock().unwrap() = report;
+        commands.insert_resource(preparation);
+        return;
     };
-    let staged = preparation
-        .as_deref_mut()
-        .filter(|p| p.map == map && p.model_revision.is_none());
-    let (mut preparation, mut report) = match staged {
-        Some(staged) => (
-            staged.clone(),
-            std::mem::take(&mut *shared.0.lock().unwrap()),
-        ),
-        None => (
-            Preparation {
-                map: map.clone(),
-                model_revision: None,
-                samples,
-                started: Instant::now(),
-            },
-            Report {
-                map: Some(map.clone()),
-                ..Default::default()
-            },
-        ),
+    if resident.active.load(Ordering::Acquire) || staged.is_some_and(|p| p.matches(&art)) {
+        return;
+    }
+    let (Some(ui), Some(effects)) = (ui, effects) else {
+        return;
     };
-    preparation.model_revision = art.as_ref().map(|art| art.model_revision.clone());
-    preparation.started = Instant::now();
+    let ready = ui.essential_ready(&gpu.images, &server).and_then(|ready| {
+        Ok(ready && super::field_view::image_ready(&server, &gpu.images, &effects.flashback_mask)?)
+    });
+    match ready {
+        Ok(true) => {}
+        Ok(false) => return,
+        Err(error) => return failures.fatal("field essential artwork", error),
+    }
+    let Ok(mesh) = backdrop.single() else {
+        return;
+    };
+    let (preparation, mut report) = Preparation::start(
+        &art.map,
+        Some(art.model_revision.clone()),
+        samples,
+        staged,
+        &shared,
+    );
     // Early uploads can finish independently. Final admission also needs the
     // newly instantiated scene's materials and actual draws, captured below.
-    report.draws.restart_submission(early);
-    if let Some(backdrop_mesh) = backdrop {
-        let art = art.as_ref().unwrap();
-        let ui = ui.as_ref().unwrap();
-        // Loading may freeze the live cameras until preparation finishes. Warm the
-        // menu backdrop offscreen too, so readiness never depends on that frozen view.
-        report.draws.prepare(
-            crate::gpu_prepare::View::Field,
-            backdrop_mesh.0.id(),
-            crate::native::Prepare::Backdrop,
-            false,
-            Some(samples),
-        );
-        if let Some(panorama) = &art.panorama
-            && let Some(draw) = &panorama.draw
-        {
-            report.draws.prepare(
-                crate::gpu_prepare::View::Field,
-                draw.mesh.id(),
-                gpu.surfaces
-                    .get(&draw.material)
-                    .expect("prepared panorama material"),
-                false,
-                Some(samples),
-            );
-            report.draws.images.insert(panorama.image.id());
-        }
-        for (material, essential) in ui.prepared_layers() {
-            // Optional pages may still be loading, or may never be selected. Their
-            // missing textures must not enter the mandatory submission fence.
-            if !essential
-                && !ui_materials
-                    .get(material)
-                    .is_some_and(|surface| surface.images_ready(&gpu.images))
-            {
-                continue;
-            }
-            report.draws.prepare(
-                crate::gpu_prepare::View::Field,
-                None,
-                ui_materials
-                    .get(material)
-                    .expect("prepared field UI material"),
-                true,
-                Some(samples),
-            );
+    let draws = &mut report.draws;
+    draws.restart_submission(false);
+    draws
+        .images
+        .extend([art.toon_ramp.id(), effects.flashback_mask.id()]);
+    // Warm the backdrop offscreen even when loading has frozen the live cameras.
+    draws.field(mesh.0.id(), crate::native::Prepare::Backdrop, samples);
+    if let Some(panorama) = &art.panorama
+        && let Some(draw) = &panorama.draw
+    {
+        let material = gpu
+            .surfaces
+            .get(&draw.material)
+            .expect("prepared panorama material");
+        draws.field(draw.mesh.id(), material, samples);
+        draws.images.insert(panorama.image.id());
+    }
+    for (material, essential) in ui.prepared_layers() {
+        // Optional pages may still be loading, or may never be selected. Their
+        // missing textures must not enter the mandatory submission fence.
+        let surface = ui_materials.get(material);
+        if essential || surface.is_some_and(|s| s.images_ready(&gpu.images)) {
+            let surface = surface.expect("prepared field UI material");
+            draws.prepare(gpu::View::Field, None, surface, true, Some(samples));
         }
     }
-    if !early {
-        // The loader creates these immutable bindings before Art becomes ready.
-        // They share the models/UI upload, specialization and submission gate.
-        let effects = effects.as_ref().unwrap();
-        report.draws.images.insert(effects.flashback_mask.id());
-        for (mesh, material) in effects
-            .prepared_bindings()
-            .chain(art.as_ref().and_then(|a| a.shadow_binding()))
-        {
-            report.draws.prepare(
-                crate::gpu_prepare::View::Field,
-                mesh.id(),
-                gpu.surfaces
-                    .get(&material)
-                    .expect("prepared field effect material"),
-                false,
-                Some(samples),
-            );
-        }
+    // Immutable effects prepared by the loader share the models/UI fence.
+    for (mesh, material) in effects.prepared_bindings().chain(art.shadow_binding()) {
+        let surface = gpu
+            .surfaces
+            .get(&material)
+            .expect("prepared field effect material");
+        draws.field(mesh.id(), surface, samples);
     }
-    report.draws.images.insert(toon.id());
-    if early || art.as_ref().is_some_and(|art| art.gpu != Some(samples)) {
-        preparation.models(
-            models.iter().flat_map(|(&resource, parts)| {
-                let graphics = &graphics;
-                parts.iter().enumerate().filter_map(move |(index, part)| {
-                    (part.layout.is_some()
-                        && (!early
-                            || graphics
-                                .as_ref()
-                                .unwrap()
-                                .changed
-                                .contains(&(resource, index))))
-                    .then_some(part)
-                })
-            }),
-            &mut report,
-        );
-    }
-    if early {
-        graphics.as_mut().unwrap().changed.clear();
+    if art.gpu != Some(samples) {
+        let models = art
+            .models
+            .values()
+            .flatten()
+            .filter(|part| part.layout.is_some());
+        preparation.models(models, &mut report);
     }
     let count = report.draws.requested.len();
     *shared.0.lock().unwrap() = report;
-    if !early {
-        commands.remove_resource::<super::loading::FieldPrefetch>();
-        info!("Field {} preparing {} pipeline bindings", map, count);
-    }
+    commands.remove_resource::<super::loading::FieldPrefetch>();
+    info!("Field {} preparing {} pipeline bindings", art.map, count);
     commands.insert_resource(preparation);
 }
 
@@ -551,43 +462,40 @@ fn capture_draws(world: &mut World, report: &mut gpu::Report) -> bool {
     use bevy::camera::visibility::RenderLayers;
 
     let layers = RenderLayers::from_layers(&[0, 3]);
-    let cameras: Vec<(Entity, bool)> = world
-        .query_filtered::<(Entity, &Camera, Option<&RenderLayers>, Has<Camera3d>), Or<(With<Camera3d>, With<Camera2d>)>>()
-        .iter(world)
-        // The compiler already selected active cameras and removed views
-        // covered by a later clearing camera.
-        .filter(|(_, _, render_layers, _)| {
-            render_layers
-                .unwrap_or(&Default::default())
-                .intersects(&layers)
-        })
-        .map(|(entity, _, _, model)| (entity, model))
-        .collect();
+    let mut cameras = world.query_filtered::<
+        (Entity, Option<&RenderLayers>, Has<Camera3d>),
+        (With<Camera>, Or<(With<Camera3d>, With<Camera2d>)>),
+    >();
     let compiled = world.resource::<crate::native::Compiled>();
-    if !cameras
-        .iter()
-        .any(|(camera, model)| *model && compiled.views.contains_key(camera))
-    {
+    // The compiler removes inactive cameras and those covered by a later clear.
+    let views: Vec<_> = cameras
+        .iter(world)
+        .filter_map(|(camera, render_layers, model)| {
+            let draws = compiled.views.get(&camera)?;
+            render_layers
+                .is_none_or(|l| l.intersects(&layers))
+                .then_some((model, draws))
+        })
+        .collect();
+    if !views.iter().any(|&(model, _)| model) {
         return false;
     }
-    let draws: Vec<(Entity, bool)> = cameras
-        .iter()
-        .filter_map(|(camera, model)| Some((compiled.views.get(camera)?, *model)))
-        .flat_map(|(draws, model)| draws.iter().map(move |entity| (*entity, model)))
-        .collect();
-    for (entity, model) in draws {
-        if model {
-            if let Some(mesh) = world
-                .get::<Mesh3d>(entity)
-                .filter(|_| world.get::<MeshMaterial3d<TitleSurface>>(entity).is_some())
-            {
+    for (model, entities) in views {
+        for &entity in entities {
+            if model {
+                let Some(mesh) = world.get::<Mesh3d>(entity) else {
+                    continue;
+                };
+                if world.get::<MeshMaterial3d<TitleSurface>>(entity).is_none() {
+                    continue;
+                }
                 report.meshes.insert(mesh.0.id());
-                report.expected.insert(entity.into());
+            } else if world
+                .get::<MeshMaterial2d<super::field_ui::Surface>>(entity)
+                .is_none()
+            {
+                continue;
             }
-        } else if world
-            .get::<MeshMaterial2d<super::field_ui::Surface>>(entity)
-            .is_some()
-        {
             report.expected.insert(entity.into());
         }
     }

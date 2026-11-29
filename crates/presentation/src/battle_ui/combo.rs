@@ -1,5 +1,5 @@
 //! Hit counts stay in the corner; completed damage totals travel there from the victim.
-use super::{Art, Batch, BattleFrame, Side, party, text};
+use super::{Art, Batch, BattleFrame, Side, text};
 use anyhow::{Context as ContextExt, Result, ensure};
 use resonance_battle::ActorId;
 
@@ -88,9 +88,7 @@ impl Combos {
         let art = &hud.combo;
         let mut italic = |label: &str, position, size: [f32; 2], skew, alpha| {
             let colors = art.number_colors.map(|[r, g, b, _]| [r, g, b, alpha]);
-            text::italic(
-                text, &hud.font, label, position, size, size[0], skew, colors,
-            )
+            text.caption(&hud.font, label, position, (size, size[0], skew), colors)
         };
         for (side, summary) in self.displayed.iter().enumerate() {
             let Some(summary) = summary else { continue };
@@ -157,7 +155,7 @@ fn strip(batch: &mut Batch, rect: [f32; 4], mut colors: [[u8; 4]; 4], opacity: u
     for color in &mut colors {
         color[3] = (u16::from(color[3]) * u16::from(opacity) / u16::from(OPACITY)) as u8;
     }
-    party::slanted_quad(batch, rect, [0.5; 4], 6., colors);
+    batch.strip(rect, 6., colors);
 }
 
 #[cfg(test)]

@@ -5,13 +5,9 @@ impl Canvas<'_, '_> {
         let mut maps = MenuArt::WORLD_MAP_TEXTURES;
         let index = maps.nth(world.try_into()?).context("invalid world map")?;
         let texture = self.draw.spec.texture(index)?;
-        self.draw.quad_role(
-            DrawRole::Content,
-            MaterialKey::Texture(index),
-            [x, y, x + w, y + h],
-            [0., 0., texture.width as f32, texture.height as f32],
-            [1.; 4],
-        );
+        let uv = [0., 0., texture.width as f32, texture.height as f32];
+        self.draw
+            .quad_role(Content, Texture(index), bounds([x, y, w, h]), uv, [1.; 4]);
         Ok(())
     }
 }

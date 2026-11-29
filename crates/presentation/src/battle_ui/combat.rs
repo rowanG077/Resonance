@@ -487,7 +487,12 @@ mod tests {
         };
         // Depth must update in the same frame, without transform propagation.
         for actor in [0, 1, 0] {
-            hud.notice_request(ActorId::from_index(actor)?, "Fire Ball", 90, &frame)?;
+            hud.notice(
+                ActorId::from_index(actor)?,
+                Notice::Effect("Fire Ball"),
+                90,
+                &frame,
+            )?;
             hud.render_notices(&frame, party, 0., &mut world.commands())?;
             world.flush();
             for layer in &hud.ui.notice {
@@ -558,13 +563,13 @@ mod tests {
         };
         let hero = ActorId::from_index(0)?;
         let enemy = ActorId::from_index(1)?;
-        hud.item_notice_request(hero, 1, 12, &frame)?;
+        hud.notice(hero, Notice::Item(1), 12, &frame)?;
         assert_eq!(
             hud.party_notice_text(),
             Some(hud.menu_data.item_ui_text(1)?.name.as_str())
         );
-        hud.notice_request(hero, "Indignation Judgment", 12, &frame)?;
-        hud.notice_request(enemy, "Enemy action", 12, &frame)?;
+        hud.notice(hero, Notice::Effect("Indignation Judgment"), 12, &frame)?;
+        hud.notice(enemy, Notice::Effect("Enemy action"), 12, &frame)?;
         frame.cues = vec![combo(enemy, 3, 27), combo(hero, 2, 10)];
         hud.advance(&frame, true)?;
         let notices = hud.draw_notices(&frame, party, 0.)?;
@@ -621,8 +626,8 @@ mod tests {
         hud.advance_ticks(&frame, 15, false)?;
         let mut scanned = hud.scan_batches(&frame)?;
         assert!(scanned[..2].iter().all(|b| !b.is_empty()));
-        hud.notice_request(hero, "Fire Ball", 90, &frame)?;
-        hud.notice_request(enemy, "Poisonous Pollen", 12, &frame)?;
+        hud.notice(hero, Notice::Effect("Fire Ball"), 90, &frame)?;
+        hud.notice(enemy, Notice::Effect("Poisonous Pollen"), 12, &frame)?;
         hud.advance(&frame, false)?;
         let active_notices = hud.draw_notices(&frame, party, 0.)?;
         assert!(!fixtures::blank(&active_notices));
@@ -669,7 +674,7 @@ mod tests {
         hud.advance_ticks(&frame, 4 * 60 + 30, false)?;
         assert!(fixtures::blank(&hud.scan_batches(&frame)?));
 
-        hud.notice_request(hero, "Victory", 90, &frame)?;
+        hud.notice(hero, Notice::Effect("Victory"), 90, &frame)?;
         frame.cues = vec![Cue::EnemyScanned { actor: enemy }, combo(enemy, 2, 8)];
         hud.advance(&frame, false)?;
         frame.cues.clear();

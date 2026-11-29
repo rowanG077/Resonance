@@ -1,4 +1,5 @@
 //! Blend a captured scene into the live image for dissolves and motion trails.
+use crate::renderer::fullscreen::{self, layout};
 use bevy::{
     core_pipeline::FullscreenShader,
     prelude::*,
@@ -171,41 +172,18 @@ fn battle_effects(
         .map_or(0, |enemy| enemy.dissolve)
         .max(frame.summon.as_ref().map_or(0, |summon| summon.dissolve))
         .max(frame.event_dissolve);
-    let feedback = frame
-        .enemy_presentation
-        .as_ref()
-        .and_then(|enemy| enemy.feedback)
-        .map(|feedback| {
-            (
-                feedback,
-                Generation::Enemy(feedback.generation),
-                frame.update,
-            )
-        })
+    // A higher-priority source at zero expansion still masks later sources.
+    let stamp = |f: resonance_battle::UnisonFeedback, source: fn(u64) -> Generation| {
+        (f, source(f.generation), frame.update)
+    };
+    let enemy = frame.enemy_presentation.as_ref().and_then(|e| e.feedback);
+    let unison = frame.unison.as_ref().and_then(|u| u.feedback);
+    let feedback = enemy
+        .map(|f| stamp(f, Generation::Enemy))
+        .or_else(|| unison.map(|f| stamp(f, Generation::Unison)))
         .or_else(|| {
-            frame
-                .unison
-                .as_ref()
-                .and_then(|unison| unison.feedback)
-                .map(|feedback| {
-                    (
-                        feedback,
-                        Generation::Unison(feedback.generation),
-                        frame.update,
-                    )
-                })
-        })
-        .or_else(|| {
-            activation
-                .frame
-                .zip(activation.update)
-                .map(|(feedback, update)| {
-                    (
-                        feedback,
-                        Generation::Activation(feedback.generation),
-                        update,
-                    )
-                })
+            let f = activation.frame?;
+            Some((f, Generation::Activation(f.generation), activation.update?))
         })
         .filter(|(feedback, _, _)| dissolve == 0 && feedback.expansion != 0);
     (dissolve, feedback)
@@ -249,8 +227,8 @@ fn sync(
     }
     let field = state.get();
     let next = prediction
-        .as_ref()
-        .and_then(|p| p.field().map(|f| (&f.events.world, p.alpha)));
+        .as_deref()
+        .and_then(crate::field_view::Prediction::future);
     for view in &views {
         commands.entity(view).insert(field_settings(
             &field.events.world,
@@ -322,19 +300,14 @@ impl Pipeline {
             &cache.get_bind_group_layout(&self.mask_layout),
             &BindGroupEntries::sequential((source, mask, &self.sampler)),
         );
-        let mut pass = encoder.begin_render_pass(&RenderPassDescriptor {
-            label: Some("resonance/flashback"),
-            color_attachments: &[Some(RenderPassColorAttachment {
-                view: target,
-                depth_slice: None,
-                resolve_target: None,
-                ops: Default::default(),
-            })],
-            ..default()
-        });
-        pass.set_pipeline(pipeline);
-        pass.set_bind_group(0, &group, &[]);
-        pass.draw(0..3, 0..1);
+        fullscreen::draw(
+            encoder,
+            "resonance/flashback",
+            pipeline,
+            [target],
+            LoadOp::default(),
+            Some((&group, &[])),
+        );
         true
     }
 
@@ -351,29 +324,16 @@ fn prepare(
     fullscreen: Res<FullscreenShader>,
     cache: Res<PipelineCache>,
 ) {
-    let layout = BindGroupLayoutDescriptor::new(
+    let image = || texture_2d(TextureSampleType::Float { filterable: true });
+    let linear = || sampler(SamplerBindingType::Filtering);
+    let layout = layout!(
         "resonance/dissolve",
-        &BindGroupLayoutEntries::sequential(
-            ShaderStages::FRAGMENT,
-            (
-                texture_2d(TextureSampleType::Float { filterable: true }),
-                sampler(SamplerBindingType::Filtering),
-                uniform_buffer::<Settings>(true),
-            ),
-        ),
+        image(),
+        linear(),
+        uniform_buffer::<Settings>(true)
     );
+    let mask_layout = layout!("resonance/flashback", image(), image(), linear());
     let shader = server.load("embedded://resonance_presentation/field_dissolve.wesl");
-    let mask_layout = BindGroupLayoutDescriptor::new(
-        "resonance/flashback",
-        &BindGroupLayoutEntries::sequential(
-            ShaderStages::FRAGMENT,
-            (
-                texture_2d(TextureSampleType::Float { filterable: true }),
-                texture_2d(TextureSampleType::Float { filterable: true }),
-                sampler(SamplerBindingType::Filtering),
-            ),
-        ),
-    );
     let queue = |layout: &BindGroupLayoutDescriptor,
                  fragment: Handle<Shader>,
                  entry: &'static str,
@@ -423,11 +383,7 @@ fn prepare(
         flashback,
         dissolve,
         battle_trail,
-        sampler: device.create_sampler(&SamplerDescriptor {
-            mag_filter: FilterMode::Linear,
-            min_filter: FilterMode::Linear,
-            ..default()
-        }),
+        sampler: fullscreen::linear(&device),
     });
 }
 
@@ -453,18 +409,39 @@ impl FeedbackCursor {
 }
 
 struct FeedbackHistory {
-    texture: Texture,
-    binding: Option<(BufferId, BindGroup)>,
+    source: Source,
     cursor: FeedbackCursor,
+}
+
+struct Source {
+    image: NativeScene,
+    binding: Option<(BufferId, BindGroup)>,
+}
+impl Source {
+    fn new(device: &RenderDevice, label: &'static str, scene: &NativeScene) -> Self {
+        Self {
+            image: NativeScene::allocate(
+                device,
+                label,
+                scene.texture.size(),
+                scene.texture.format(),
+            ),
+            binding: None,
+        }
+    }
+    fn capture(&self, encoder: &mut CommandEncoder, scene: &NativeScene) {
+        encoder.copy_texture_to_texture(
+            scene.texture.as_image_copy(),
+            self.image.texture.as_image_copy(),
+            scene.texture.size(),
+        );
+    }
 }
 
 struct History {
     /// Main-world camera entity whose scene this keeps.
     camera: Entity,
-    texture: Texture,
-    /// The native frame's view of `texture`, made when it first needs one.
-    view: Option<TextureView>,
-    binding: Option<(BufferId, BindGroup)>,
+    source: Source,
     feedback: Option<FeedbackHistory>,
     /// Whether `texture` holds the previous frame's scene, or the image a
     /// fade or dissolve has held since. A frame drawn without keeping its
@@ -480,29 +457,6 @@ const HISTORY_USAGES: TextureUsages = TextureUsages::COPY_SRC
     .union(TextureUsages::COPY_DST)
     .union(TextureUsages::TEXTURE_BINDING)
     .union(TextureUsages::RENDER_ATTACHMENT);
-
-/// The sRGB view the native frame's SMAA blends through.
-fn srgb_view(format: &TextureFormat) -> &[TextureFormat] {
-    match format {
-        TextureFormat::Bgra8Unorm => &[TextureFormat::Bgra8UnormSrgb],
-        TextureFormat::Rgba8Unorm => &[TextureFormat::Rgba8UnormSrgb],
-        _ => &[],
-    }
-}
-
-fn history_texture(device: &RenderDevice, label: &'static str, like: &Texture) -> Texture {
-    let format = like.format();
-    device.create_texture(&TextureDescriptor {
-        label: Some(label),
-        size: like.size(),
-        mip_level_count: 1,
-        sample_count: 1,
-        dimension: TextureDimension::D2,
-        format,
-        usage: HISTORY_USAGES,
-        view_formats: srgb_view(&format),
-    })
-}
 
 /// One scene view's dissolve inputs for the native frame.
 #[derive(Clone, Copy)]
@@ -555,16 +509,15 @@ pub(crate) struct NativeScene {
 }
 impl NativeScene {
     pub(crate) fn new(device: &RenderDevice, size: Extent3d, format: TextureFormat) -> Self {
-        let texture = device.create_texture(&TextureDescriptor {
-            label: Some("resonance/native-scene"),
-            size,
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: TextureDimension::D2,
-            format,
-            usage: HISTORY_USAGES,
-            view_formats: srgb_view(&format),
-        });
+        Self::allocate(device, "resonance/native-scene", size, format)
+    }
+    fn allocate(
+        device: &RenderDevice,
+        label: &'static str,
+        size: Extent3d,
+        format: TextureFormat,
+    ) -> Self {
+        let texture = fullscreen::texture(device, label, size, format, 1, HISTORY_USAGES, true);
         let view = texture.create_view(&TextureViewDescriptor::default());
         Self { texture, view }
     }
@@ -584,13 +537,13 @@ impl SceneHistory {
         self.0
             .as_ref()
             .filter(|history| history.valid)
-            .map(|history| &history.texture)
+            .map(|history| &history.source.image.texture)
     }
 
     /// The texture behind a view [`Self::native`] returned other than the
     /// scene's own: the image it just kept.
     pub(crate) fn kept_texture(&self) -> Option<&Texture> {
-        self.0.as_ref().map(|history| &history.texture)
+        self.0.as_ref().map(|history| &history.source.image.texture)
     }
 
     /// Blend the kept scene over the one just resolved and keep this one for
@@ -610,16 +563,14 @@ impl SceneHistory {
     ) -> TextureView {
         let replace = self.0.as_ref().is_none_or(|h| {
             h.camera != dissolve.camera
-                || h.texture.size() != scene.texture.size()
-                || h.texture.format() != scene.texture.format()
-                || !h.texture.usage().contains(HISTORY_USAGES)
+                || h.source.image.texture.size() != scene.texture.size()
+                || h.source.image.texture.format() != scene.texture.format()
+                || !h.source.image.texture.usage().contains(HISTORY_USAGES)
         });
         if replace {
             self.0 = Some(History {
                 camera: dissolve.camera,
-                texture: history_texture(device, "resonance/dissolve-history", &scene.texture),
-                view: None,
-                binding: None,
+                source: Source::new(device, "resonance/dissolve-history", scene),
                 feedback: None,
                 valid: false,
             });
@@ -631,41 +582,21 @@ impl SceneHistory {
         }
         // Exchange instead of copying: the kept image becomes the next render
         // target and the scene just drawn becomes the history.
-        fn keep(history: &mut History, scene: &mut NativeScene) -> TextureView {
-            let target = history.view.take().unwrap_or_else(|| {
-                history
-                    .texture
-                    .create_view(&TextureViewDescriptor::default())
-            });
-            std::mem::swap(&mut history.texture, &mut scene.texture);
-            let kept = std::mem::replace(&mut scene.view, target);
-            history.view = Some(kept.clone());
-            history.binding = None;
-            history.valid = true;
-            kept
-        }
         let feedback = dissolve.feedback.filter(|frame| frame.generation.is_some());
         let mut capture_feedback = false;
         if let Some(frame) = feedback {
             let buffer = history.feedback.get_or_insert_with(|| FeedbackHistory {
-                texture: history_texture(device, "resonance/feedback-history", &scene.texture),
-                binding: None,
+                source: Source::new(device, "resonance/feedback-history", scene),
                 cursor: Default::default(),
             });
             let (changed, fresh) = buffer.cursor.advance(frame);
             if changed && !fresh {
-                std::mem::swap(&mut history.texture, &mut buffer.texture);
-                std::mem::swap(&mut history.binding, &mut buffer.binding);
-                history.view = None;
+                std::mem::swap(&mut history.source, &mut buffer.source);
             }
             capture_feedback = changed;
             if buffer.cursor.capture_only {
                 if changed {
-                    encoder.copy_texture_to_texture(
-                        scene.texture.as_image_copy(),
-                        buffer.texture.as_image_copy(),
-                        scene.texture.size(),
-                    );
+                    buffer.source.capture(encoder, scene);
                 }
                 return scene.view.clone();
             }
@@ -674,7 +605,10 @@ impl SceneHistory {
         }
         if reset || dissolve.opacity.x == 0. {
             if reset || !dissolve.fading_out {
-                return keep(history, scene);
+                std::mem::swap(&mut history.source.image, scene);
+                history.source.binding = None;
+                history.valid = true;
+                return history.source.image.view.clone();
             }
             return scene.view.clone();
         }
@@ -686,16 +620,15 @@ impl SceneHistory {
         let Some(gpu_pipeline) = cache.get_render_pipeline(id) else {
             return scene.view.clone();
         };
-        let (source, binding) = (&history.texture, &mut history.binding);
+        let Source { image, binding } = &mut history.source;
         if binding.as_ref().is_none_or(|(id, _)| *id != uniforms.id()) {
-            let texture_view = source.create_view(&TextureViewDescriptor::default());
             *binding = Some((
                 uniforms.id(),
                 device.create_bind_group(
                     "resonance/dissolve",
                     &cache.get_bind_group_layout(&pipeline.layout),
                     &BindGroupEntries::sequential((
-                        &texture_view,
+                        &image.view,
                         &pipeline.sampler,
                         BufferBinding {
                             buffer: uniforms,
@@ -706,30 +639,21 @@ impl SceneHistory {
                 ),
             ));
         }
-        {
-            let mut pass = encoder.begin_render_pass(&RenderPassDescriptor {
-                label: Some("resonance/dissolve"),
-                color_attachments: &[Some(RenderPassColorAttachment {
-                    view: &scene.view,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: Operations {
-                        load: LoadOp::Load,
-                        store: StoreOp::Store,
-                    },
-                })],
-                ..default()
-            });
-            pass.set_pipeline(gpu_pipeline);
-            pass.set_bind_group(0, &binding.as_ref().unwrap().1, &[offset]);
-            pass.draw(0..3, 0..1);
-        }
+        fullscreen::draw(
+            encoder,
+            "resonance/dissolve",
+            gpu_pipeline,
+            [&scene.view],
+            LoadOp::Load,
+            Some((&binding.as_ref().unwrap().1, &[offset])),
+        );
         if capture_feedback {
-            encoder.copy_texture_to_texture(
-                scene.texture.as_image_copy(),
-                history.feedback.as_ref().unwrap().texture.as_image_copy(),
-                scene.texture.size(),
-            );
+            history
+                .feedback
+                .as_ref()
+                .unwrap()
+                .source
+                .capture(encoder, scene);
         }
         scene.view.clone()
     }

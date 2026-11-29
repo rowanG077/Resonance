@@ -352,10 +352,7 @@ fn play(
         }
         stage.seek(tick)?;
         let particles = stage.playing.frames();
-        let order = ActorOrder {
-            actors: vec![0],
-            independent: vec![],
-        };
+        let order = ActorOrder::preview(vec![0]);
         stage.draws.apply(
             effects::View::Battle(&stage.frame, Mat3::from_quat(camera.rotation)),
             &default(),

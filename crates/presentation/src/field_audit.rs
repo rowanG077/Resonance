@@ -60,6 +60,15 @@ impl Applied {
         Ok(ready)
     }
 
+    pub fn record(&mut self, requests: impl IntoIterator<Item = Request>, ready: bool) {
+        for request in requests {
+            if ready {
+                self.ack(request)
+            } else {
+                self.loading(request)
+            }
+        }
+    }
     pub fn ack(&mut self, request: Request) {
         self.loading.remove(&request);
         self.requests.insert(request);
@@ -75,45 +84,26 @@ pub(super) fn begin(state: State, art: Res<Art>, mut applied: ResMut<Applied>) {
             .live
             .as_ref()
             .is_none_or(|s| s.ready_for_field && art.belongs_to(s));
-    applied.expected = expected(&state.get().events.world, |resource| {
-        art.models.get(&resource).map_or(1, Vec::len)
-    });
-    if state.get().menu_is_open() {
-        applied.expected.insert(Request::Menu);
+    let field = state.get();
+    let world = &field.events.world;
+    let applied = &mut *applied;
+    applied.expected = expected(
+        world,
+        |r| art.models.get(&r).map_or(1, Vec::len),
+        Some((&art, field)),
+    );
+    let expected = &mut applied.expected;
+    if field.menu_is_open() {
+        expected.insert(Request::Menu);
     }
-    if state.get().active_skit.is_some() {
-        applied.expected.insert(Request::Skit);
-        for (&slot, request) in &state.get().dialogue_scene().0.dialogue {
+    if field.active_skit.is_some() {
+        expected.insert(Request::Skit);
+        for (&slot, request) in &field.dialogue_scene().0.dialogue {
             if request.operation.is_pending() {
-                applied.expected.insert(Request::Dialogue(slot));
+                expected.insert(Request::Dialogue(slot));
             }
         }
     }
-    for (&id, actor) in state.get().events.world.field_model_actors() {
-        let pose = actor.field_model_pose();
-        if pose.visible() {
-            if actor.model_resource().is_some_and(|r| art.has_eyes(r)) {
-                applied.expected.insert(Request::Eyes(id));
-            }
-            for part in actor
-                .model_resource()
-                .into_iter()
-                .flat_map(|resource| art.secondary_parts(resource))
-            {
-                applied.expected.insert(Request::SecondaryMotion(id, part));
-            }
-            if pose.casts_shadow && state.get().events.world.tick >= actor.visible_from {
-                applied.expected.insert(Request::Shadow(id));
-            }
-        }
-        if pose.visible()
-            && (pose.mouth.is_some() || state.get().talking.contains_key(&id))
-            && actor.model_resource().is_some_and(|r| art.has_mouth(r))
-        {
-            applied.expected.insert(Request::Mouth(id));
-        }
-    }
-    let expected = applied.expected.clone();
     applied
         .loading
         .retain(|request, _| expected.contains(request));
@@ -123,43 +113,69 @@ pub(super) fn actor_requests(
     part: usize,
     actor: &resonance_events::Actor,
 ) -> impl Iterator<Item = Request> + '_ {
+    let animations = actor
+        .field_model_animation()
+        .into_iter()
+        .chain(actor.scenery_animations.values())
+        .map(move |a| Request::Animation {
+            actor: id,
+            part,
+            resource: a.resource,
+            slot: a.slot,
+        });
+    let attached = actor
+        .attachment
+        .as_ref()
+        .map(|_| Request::Attachment(id, part));
+    let joints = actor
+        .appearance
+        .bone_adjustments
+        .keys()
+        .map(move |&slot| Request::Bone(id, part, slot));
     std::iter::once(Request::Actor(id, part))
-        .chain(
-            actor
-                .field_model_animation()
-                .into_iter()
-                .chain(actor.scenery_animations.values())
-                .map(move |a| Request::Animation {
-                    actor: id,
-                    part,
-                    resource: a.resource,
-                    slot: a.slot,
-                }),
-        )
-        .chain(
-            actor
-                .attachment
-                .iter()
-                .map(move |_| Request::Attachment(id, part)),
-        )
-        .chain(
-            actor
-                .appearance
-                .bone_adjustments
-                .keys()
-                .map(move |slot| Request::Bone(id, part, *slot)),
-        )
+        .chain(animations)
+        .chain(attached)
+        .chain(joints)
 }
 
 fn expected(
     world: &resonance_events::GameWorld,
     parts: impl Fn(u32) -> usize,
+    scene: Option<(&Art, &resonance_game::field::FieldSession)>,
 ) -> BTreeSet<Request> {
     let mut expected = BTreeSet::new();
     for (&id, actor) in world.field_model_actors() {
-        if actor.field_model_pose().visible() {
-            for part in 0..actor.model_resource().map_or(0, &parts).max(1) {
-                expected.extend(actor_requests(id, part, actor));
+        let pose = actor.field_model_pose();
+        if !pose.visible() {
+            continue;
+        }
+        let resource = actor.model_resource();
+        for part in 0..resource.map_or(0, &parts).max(1) {
+            expected.extend(actor_requests(id, part, actor));
+        }
+        let Some((art, field)) = scene else { continue };
+        if pose.casts_shadow && world.tick >= actor.visible_from {
+            expected.insert(Request::Shadow(id));
+        }
+        let Some(parts) = resource.and_then(|id| art.models.get(&id)) else {
+            continue;
+        };
+        for (index, part) in parts.iter().enumerate() {
+            if part.has_eye_material {
+                expected.insert(Request::Eyes(id));
+            }
+            if part.spec.secondary_motion.has_active_chains() {
+                expected.insert(Request::SecondaryMotion(id, index));
+            }
+            if index == 0
+                && (pose.mouth.is_some() || field.talking.contains_key(&id))
+                && part
+                    .spec
+                    .appearance
+                    .as_ref()
+                    .is_some_and(|a| a.mouth.is_some())
+            {
+                expected.insert(Request::Mouth(id));
             }
         }
     }
@@ -183,20 +199,16 @@ fn expected(
         (0..world.save_points.len())
             .flat_map(|index| (0..2).map(move |pass| Request::SavePoint(index, pass))),
     );
-    expected.extend(
-        world
-            .dialogue
-            .iter()
-            .filter(|(_, d)| d.operation.is_pending())
-            .map(|(slot, _)| Request::Dialogue(*slot)),
-    );
-    expected.extend(
-        world
-            .choices
-            .iter()
-            .filter(|(_, c)| c.operation.is_pending())
-            .map(|(slot, _)| Request::Choice(*slot)),
-    );
+    for (&slot, d) in &world.dialogue {
+        if d.operation.is_pending() {
+            expected.insert(Request::Dialogue(slot));
+        }
+    }
+    for (&slot, c) in &world.choices {
+        if c.operation.is_pending() {
+            expected.insert(Request::Choice(slot));
+        }
+    }
     expected.extend(world.overlays.keys().map(|id| Request::Overlay(*id)));
     if world.field_camera.is_some() {
         expected.insert(Request::Camera);
@@ -268,7 +280,7 @@ mod tests {
             },
         );
         let mut applied = Applied {
-            expected: expected(&world, |_| 1),
+            expected: expected(&world, |_| 1, None),
             ..Default::default()
         };
         applied.ack(Request::Actor(1, 0));
@@ -289,7 +301,7 @@ mod tests {
             unlock_flag: None,
             glow_scale: 0.08,
         });
-        applied.expected = expected(&world, |_| 1);
+        applied.expected = expected(&world, |_| 1, None);
         assert!(
             validate(0, &applied, Instant::now())
                 .unwrap_err()
@@ -300,7 +312,7 @@ mod tests {
         applied.ack(Request::SavePoint(0, 1));
         world.actors.get_mut(&1).unwrap().visible = false;
         applied.requests.remove(&Request::Actor(1, 0));
-        applied.expected = expected(&world, |_| 1);
+        applied.expected = expected(&world, |_| 1, None);
         validate(0, &applied, Instant::now()).unwrap();
         let pulse = world
             .emit_refraction(resonance_events::effect::RefractionPulse {
@@ -326,7 +338,7 @@ mod tests {
                 fade: resonance_events::effect::Fade::Tail { after: 0 },
             })
             .unwrap();
-        applied.expected = expected(&world, |_| 1);
+        applied.expected = expected(&world, |_| 1, None);
         assert!(validate(0, &applied, Instant::now()).is_err());
         applied.ack(Request::Refraction(pulse));
         validate(0, &applied, Instant::now()).unwrap();
@@ -359,7 +371,7 @@ mod tests {
         });
         world.actors.insert(2, actor);
         let mut applied = Applied {
-            expected: expected(&world, |_| 2),
+            expected: expected(&world, |_| 2, None),
             ..Default::default()
         };
         for part in 0..2 {

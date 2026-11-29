@@ -4,16 +4,9 @@ use ffv1::decoder::Decoder;
 use matroska_demuxer::{MatroskaFile, TrackEntry, TrackType};
 use std::{collections::BTreeSet, io::BufReader};
 
-#[derive(Deserialize, Serialize)]
-struct Stream {
-    codec_name: String,
-    pix_fmt: String,
-    width: u32,
-    height: u32,
-    time_base: String,
-    r_frame_rate: String,
-}
-#[derive(Deserialize)]
+const RESOLUTION: (u32, u32) = (640, 480);
+const TIME_BASE: f64 = 1e-9;
+
 struct Timestamp {
     pts: i64,
 }
@@ -24,11 +17,19 @@ struct Frame {
     vi: i64,
 }
 
-fn ratio(value: &str) -> Result<f64> {
-    let (n, d) = value.split_once('/').context("invalid video time base")?;
-    let value = n.parse::<u64>()? as f64 / d.parse::<u64>()? as f64;
-    ensure!(value.is_finite() && value > 0., "invalid video time base");
-    Ok(value)
+impl Timestamp {
+    fn vi(&self, time_base: f64, first_vi: i64) -> Result<i64> {
+        // GQSEAF uses the NTSC 60000/1001 Hz VI clock. Matroska rounds PTS to
+        // milliseconds; permit that quantization, never a half-tick ambiguity.
+        let tick = self.pts as f64 * time_base * (60_000. / 1001.);
+        ensure!(
+            self.pts >= 0 && tick <= f64::from(u32::MAX) && (tick - tick.round()).abs() <= 0.04,
+            "timestamp is not on the NTSC VI clock"
+        );
+        first_vi
+            .checked_add(tick.round() as i64)
+            .context("VI index overflow")
+    }
 }
 
 fn index(timestamps: &[Timestamp], time_base: f64, first_vi: i64) -> Result<Vec<Frame>> {
@@ -38,16 +39,7 @@ fn index(timestamps: &[Timestamp], time_base: f64, first_vi: i64) -> Result<Vec<
     );
     let mut frames = Vec::with_capacity(timestamps.len());
     for (index, sample) in timestamps.iter().enumerate() {
-        // GQSEAF uses the NTSC 60000/1001 Hz VI clock. Matroska rounds PTS to
-        // milliseconds; permit that quantization, never a half-tick ambiguity.
-        let tick = sample.pts as f64 * time_base * (60_000. / 1001.);
-        ensure!(
-            sample.pts >= 0 && tick <= f64::from(u32::MAX) && (tick - tick.round()).abs() <= 0.04,
-            "timestamp is not on the NTSC VI clock"
-        );
-        let vi = first_vi
-            .checked_add(tick.round() as i64)
-            .context("VI index overflow")?;
+        let vi = sample.vi(time_base, first_vi)?;
         ensure!(
             frames
                 .last()
@@ -71,8 +63,7 @@ pub(super) fn reuse(
     first_vi: i64,
     requested: &[u32],
 ) -> Result<bool> {
-    let mut record: serde_json::Value =
-        serde_json::from_slice(&fs::read(cache.join("frames.json"))?)?;
+    let mut record: serde_json::Value = read_json(cache.join("frames.json"))?;
     if record["complete"] != true
         || record["video_sha256"] != hash
         || record["first_vi"] != first_vi
@@ -113,7 +104,7 @@ fn rgb_decoder(track: &TrackEntry) -> Result<Decoder> {
     let width = u32::try_from(video.pixel_width().get())?;
     let height = u32::try_from(video.pixel_height().get())?;
     ensure!(
-        (width, height) == (640, 480),
+        (width, height) == RESOLUTION,
         "expected native-resolution lossless RGB FFV1"
     );
     ensure!(track.codec_id() == "V_FFV1", "expected an FFV1 movie track");
@@ -155,14 +146,7 @@ pub(super) fn run(video: &Path, output: &Path, first_vi: i64, requested: &[u32])
     let id = track.track_number().get();
     let mut decoder = rgb_decoder(track)?;
     let scale = input.info().timestamp_scale().get();
-    let stream = Stream {
-        codec_name: "ffv1".into(),
-        pix_fmt: "bgr0".into(),
-        width: 640,
-        height: 480,
-        time_base: "1/1000000000".into(),
-        r_frame_rate: "60000/1001".into(),
-    };
+    let (width, height) = RESOLUTION;
     let requested: BTreeSet<_> = requested.iter().copied().collect();
     let mut timestamps = Vec::new();
     let mut images = Vec::new();
@@ -181,22 +165,20 @@ pub(super) fn run(video: &Path, output: &Path, first_vi: i64, requested: &[u32])
         )?;
         // Unselected frames still advance FFV1 entropy state.
         let frame = decoder.decode_frame(&packet.data)?;
-        let pixels = (stream.width * stream.height) as usize;
+        let pixels = (width * height) as usize;
         ensure!(
             frame.buf.len() == 3 && frame.buf.iter().all(|p| p.len() == pixels),
             "invalid decoded RGB planes"
         );
         let frame_index = timestamps.len();
-        timestamps.push(Timestamp { pts });
-        let tick = pts as f64 / 1e9 * (60_000. / 1001.);
-        let vi = first_vi
-            .checked_add(tick.round() as i64)
-            .context("VI index overflow")?;
+        let stamp = Timestamp { pts };
+        let vi = stamp.vi(TIME_BASE, first_vi)?;
+        timestamps.push(stamp);
         if u32::try_from(vi).is_ok_and(|vi| requested.contains(&vi)) {
             let name = format!("vi-{vi:06}.png");
             let path = output.join(&name);
-            RgbImage::from_fn(stream.width, stream.height, |x, y| {
-                let i = (y * stream.width + x) as usize;
+            RgbImage::from_fn(width, height, |x, y| {
+                let i = (y * width + x) as usize;
                 image::Rgb([2, 0, 1].map(|plane| frame.buf[plane][i]))
             })
             .save(&path)?;
@@ -205,7 +187,7 @@ pub(super) fn run(video: &Path, output: &Path, first_vi: i64, requested: &[u32])
     }
     // Validate every timestamp, including gaps and unrequested frames, before
     // marking an extraction complete. Never substitute a neighboring image.
-    let frames = index(&timestamps, ratio(&stream.time_base)?, first_vi)?;
+    let frames = index(&timestamps, TIME_BASE, first_vi)?;
     for vi in requested {
         ensure!(
             frames.iter().any(|frame| frame.vi == i64::from(vi)),
@@ -215,7 +197,9 @@ pub(super) fn run(video: &Path, output: &Path, first_vi: i64, requested: &[u32])
     fs::write(
         output.join("frames.json"),
         serde_json::to_vec_pretty(&serde_json::json!({
-            "complete":true,"video_sha256":pair::file_hash(video)?,"stream":stream,
+            "complete":true,"video_sha256":pair::file_hash(video)?,
+            "stream":{"codec_name":"ffv1","pix_fmt":"bgr0","width":width,"height":height,
+                "time_base":"1/1000000000","r_frame_rate":"60000/1001"},
             "first_vi":first_vi,"vi_rate":"60000/1001","frames":frames,"images":images,
         }))?,
     )?;

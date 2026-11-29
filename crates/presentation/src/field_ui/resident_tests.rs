@@ -528,19 +528,13 @@ fn common_images_share_identity_and_retirement_keeps_only_resident_entities() {
         surfaces: Vec::new(),
         layers: [common, transient]
             .into_iter()
-            .enumerate()
-            .map(|(index, entity)| {
-                (
-                    (0, index),
-                    Layer {
-                        entity,
-                        geometry: UiGeometry::default(),
-                        material: Handle::default(),
-                        populated: false,
-                        uploaded: None,
-                        visible: true,
-                    },
-                )
+            .map(|entity| Layer {
+                entity,
+                geometry: UiGeometry::default(),
+                material: Handle::default(),
+                populated: false,
+                uploaded: None,
+                visible: true,
             })
             .collect(),
         head_heights: Default::default(),

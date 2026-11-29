@@ -196,7 +196,7 @@ fn advance(
             selector.merge_retained(&menu.ui);
         }
         commands.remove_resource::<TitleMenu>();
-        reset_edges(&mut pending);
+        pending.reset_edges();
     }
 }
 pub(crate) fn cue_name(cue: i16) -> &'static str {
@@ -249,13 +249,6 @@ fn render(
         commands.queue(move |world: &mut World| unavailable(world, error));
     }
 }
-fn reset_edges(pending: &mut PendingInput) {
-    *pending = PendingInput {
-        held: pending.held,
-        ..default()
-    };
-}
-
 fn unavailable(world: &mut World, error: anyhow::Error) {
     if !world.contains_resource::<TitleMenu>() {
         // A broken root selector has no parent screen to return to.
@@ -264,7 +257,7 @@ fn unavailable(world: &mut World, error: anyhow::Error) {
     }
     let scope = "load menu artwork";
     retire(world);
-    reset_edges(&mut world.resource_mut::<PendingInput>());
+    world.resource_mut::<PendingInput>().reset_edges();
     if let Err(error) = crate::diagnostics::policy(world).report(scope, error) {
         crate::diagnostics::fatal(world, scope, error);
     }

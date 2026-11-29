@@ -287,16 +287,19 @@ pub(super) fn prepare_field(
                 ready = false;
                 continue;
             }
-            for ([color, multiply], spec) in part.art.views.iter().zip(&part.art.spec.materials) {
-                part.materials.push(surfaces.add(TitleSurface {
-                    multiply: multiply.clone(),
-                    vertex_color: spec.vertex_color,
-                    alpha_cutoff: spec.alpha_cutoff,
-                    blend: crate::materials::scene_blend(spec, false),
-                    depth_write: spec.depth_write,
-                    ..TitleSurface::textured(color.clone())
-                }));
-            }
+            // The title retains its own lighting, tint and culling defaults.
+            part.materials = part.art.materials(|_, _, surface| {
+                surfaces.add(TitleSurface {
+                    color: surface.color,
+                    sampling: surface.sampling,
+                    multiply: surface.multiply,
+                    vertex_color: surface.vertex_color,
+                    alpha_cutoff: surface.alpha_cutoff,
+                    blend: surface.blend,
+                    depth_write: surface.depth_write,
+                    ..default()
+                })
+            });
             let instance = part.art.instantiate(&mut commands, part.root);
             if !part.art.spec.clips.is_empty() {
                 commands.entity(part.root).insert(AnimatedPart {
