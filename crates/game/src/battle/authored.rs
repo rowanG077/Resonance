@@ -223,7 +223,8 @@ impl Context<'_> {
         })
     }
     fn martial(&mut self, source: &source::Martial) -> Result<engine::PreparedAttack> {
-        use super::martial::authored::{append_poses, pose_tick};
+        use super::martial::authored::append_poses;
+        use resonance_content::battle_martial::pose_tick;
         let mut timeline = source
             .events
             .iter()
@@ -290,13 +291,23 @@ impl Context<'_> {
                     appearance: (self.effect)(key)?,
                     origin: engine::AttackOrigin::ActorRoot,
                 },
-                Event::Sound(key) => {
-                    engine::AttackEvent::Sound(Some((self.sound)(key, sound::Role::Effect)?))
-                }
+                Event::Sound { cue, priority } => engine::AttackEvent::Sound {
+                    sound: Some((self.sound)(cue, sound::Role::Effect)?),
+                    priority: *priority,
+                },
                 Event::Voice(Some(key)) if self.voices => engine::AttackEvent::Voice {
                     sound: (self.sound)(key, sound::Role::ActionVoice)?,
                     priority: engine::VoicePriority::Action,
                 },
+                Event::WeightedVoice(choice) if self.voices => {
+                    choice.validate()?;
+                    engine::AttackEvent::WeightedVoice {
+                        choice: choice
+                            .clone()
+                            .try_map(|key| (self.sound)(&key, sound::Role::ActionVoice))?,
+                        priority: engine::VoicePriority::Action,
+                    }
+                }
                 Event::VoiceChoice {
                     options,
                     elemental_change,
@@ -314,7 +325,7 @@ impl Context<'_> {
                         short_if_delayed: short_if_delayed.as_ref().map(voice).transpose()?,
                     }
                 }
-                Event::Voice(_) | Event::VoiceChoice { .. } => continue,
+                Event::Voice(_) | Event::VoiceChoice { .. } | Event::WeightedVoice(_) => continue,
                 Event::Throw {
                     slot,
                     flight,
@@ -386,33 +397,24 @@ impl Context<'_> {
                 flash: None,
             })
             .collect();
+        let origin = match spell.origin {
+            source::Origin::Caster => engine::SpellOrigin::Caster,
+            source::Origin::CasterRoot => engine::SpellOrigin::CasterRoot,
+            source::Origin::Target { toward_caster } => {
+                engine::SpellOrigin::GroundAtRelease { toward_caster }
+            }
+            source::Origin::Fixed { position } => engine::SpellOrigin::FixedAtRelease { position },
+        };
         Ok(Arc::new(engine::PreparedSpell {
             sounds: spell
                 .sounds
                 .iter()
                 .map(|(at, key)| Ok((*at, (self.sound)(key, sound::Role::Effect)?)))
                 .collect::<Result<_>>()?,
-            summon: None,
-            policy: engine::SpellPolicy::Static,
             projectiles,
             effects,
             recovery,
-            origin: match spell.origin {
-                source::Origin::Caster => engine::SpellOrigin::Caster,
-                source::Origin::CasterRoot => engine::SpellOrigin::CasterRoot,
-                source::Origin::Target { toward_caster } => {
-                    engine::SpellOrigin::GroundAtRelease { toward_caster }
-                }
-                source::Origin::Fixed { position } => {
-                    engine::SpellOrigin::FixedAtRelease { position }
-                }
-            },
-            transition_ticks: 0,
-            stage_tint: None,
-            camera: None,
-            duration: spell.duration,
-            startup: None,
-            sound: None,
+            ..engine::PreparedSpell::new(origin, spell.duration)
         }))
     }
     fn casting(&mut self, spell: &source::Spell) -> Result<engine::CastingDefinition> {
@@ -432,8 +434,10 @@ impl Context<'_> {
                 .map(|key| (self.sound)(key, sound::Role::ActionVoice))
                 .transpose()?,
             armor: None,
-            duration: u32::from(spell.cast_ticks),
+            duration_override: Some(u32::from(spell.cast_ticks)),
             incantation_lead: None,
+            self_incantation_lead: None,
+            fallback_incantation_lead: None,
             fixed_timing: spell.fixed_timing,
             profile_ticks: i16::try_from(spell.cast_ticks)
                 .context("casting ticks exceed supported range")?,
