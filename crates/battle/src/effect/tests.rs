@@ -12,6 +12,7 @@ fn frame() -> BattleFrame {
                     state,
                     activity: crate::Activity::Idle,
                     cast_releasing: false,
+                    cast_target: None,
                     stun_remaining: 0,
                     stun_struggling: false,
                 }

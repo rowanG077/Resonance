@@ -113,6 +113,8 @@ pub struct ControlInput {
     pub assist: [ButtonInput; 2],
     /// One mapped navigation repeat while the target selector is open: -1/0/1.
     pub target_step: i8,
+    /// Horizontal stick edge while choosing the recipient of a support spell.
+    pub cast_target_step: i8,
 }
 
 impl ControlInput {
@@ -131,6 +133,7 @@ impl ControlInput {
             target: Default::default(),
             assist: Default::default(),
             target_step: 0,
+            cast_target_step: 0,
         }
     }
 }
@@ -967,6 +970,7 @@ impl Battle {
             );
             ensure!(
                 (-1..=1).contains(&input.target_step)
+                    && (-1..=1).contains(&input.cast_target_step)
                     && (-1..=1).contains(&input.horizontal_pressed)
                     && (-1..=1).contains(&input.vertical_pressed),
                 "invalid battle direction input"

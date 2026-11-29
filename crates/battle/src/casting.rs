@@ -130,6 +130,7 @@ pub(crate) struct CastInput {
     pub(crate) attack: bool,
     pub(crate) attack_held: bool,
     pub(crate) up_pressed: bool,
+    support_step: i8,
     pub(crate) technique: bool,
     pub(crate) guard: bool,
     pub(crate) delay_spell: bool,
@@ -314,6 +315,9 @@ impl Battle {
             sample.attack |= input.attack.pressed;
             sample.attack_held |= input.attack.held;
             sample.up_pressed |= input.vertical_pressed > 0;
+            if input.cast_target_step != 0 {
+                sample.support_step = input.cast_target_step;
+            }
             sample.technique |= input.technique.held;
             sample.guard |= input.guard.held;
             sample.delay_spell |= input.delay_spell.held;
@@ -387,6 +391,7 @@ enum CastStage {
 pub(crate) struct CastRun {
     pub(crate) held: bool,
     pub(crate) remaining: u32,
+    support_cursor: Option<crate::ControllerPort>,
     rhythm_presses: u8,
     incantation_pending: bool,
     stage: CastStage,
@@ -396,6 +401,50 @@ pub(crate) struct CastRun {
 impl CastRun {
     pub(crate) fn releasing(&self) -> bool {
         !matches!(self.stage, CastStage::Chanting | CastStage::Learning)
+    }
+
+    /// A zero step observes the current portrait. Navigation skips empty slots,
+    /// but keeps fallen and petrified party members available for selection.
+    pub(crate) fn support_target(
+        &self,
+        battle: &Battle,
+        sequence: &crate::action::Sequence,
+        step: i8,
+    ) -> Option<crate::CastTarget> {
+        let cursor = self.support_cursor?.index() as i8;
+        let owner = sequence.actor;
+        if self.stage != CastStage::Chanting
+            || !matches!(
+                battle.actors[owner.index()].control,
+                crate::Control::Manual | crate::Control::SemiAuto
+            )
+        {
+            return None;
+        }
+        let slots = crate::PARTY_CAPACITY as i8;
+        for distance in 1..=slots {
+            let slot = (cursor + distance * step).rem_euclid(slots) as usize;
+            if let Some((index, recipient)) = battle.actors.iter().enumerate().find(|(_, actor)| {
+                actor.side == crate::Side::Party
+                    && actor.availability != crate::ActorAvailability::Absent
+                    && actor.control_slot.index() == slot
+            }) {
+                let actor = ActorId(index as u8);
+                // Charge can mark any portrait, and revival can mark a petrified ally.
+                // The spell checks who can receive its benefit when it lands.
+                let eligible = matches!(
+                    self.definition.release.policy,
+                    crate::SpellPolicy::TransferRecovery { .. }
+                ) || battle.technique_target_eligible(owner, sequence.action, actor)
+                    || (recipient.is_petrified()
+                        && battle
+                            .prepared
+                            .technique(owner, sequence.action)
+                            .is_some_and(|row| row.capabilities.revives));
+                return Some(crate::CastTarget { actor, eligible });
+            }
+        }
+        None
     }
 
     fn chant_pose(&self, battle: &mut Battle, actor: ActorId, age: u32) {
@@ -534,6 +583,15 @@ impl CastRun {
             incantation_pending: definition
                 .incantation_lead
                 .is_some_and(|lead| remaining >= lead),
+            support_cursor: (!sequence.unison
+                && battle
+                    .prepared
+                    .technique(sequence.actor, sequence.action)
+                    .is_some_and(|row| row.capabilities.target == crate::TechniqueTarget::Ally))
+            .then(|| {
+                let target = battle.runtime[sequence.actor.index()].support_target;
+                battle.actors[target.index()].control_slot
+            }),
             rhythm_presses: 0,
             stage: CastStage::Chanting,
             definition,
@@ -864,6 +922,14 @@ impl CastRun {
             }
             self.feedback(sequence, cues);
             return Ok(Progress::Casting);
+        }
+        let step = battle.cast_inputs[battle.actors[index].control_slot.index()].support_step;
+        if step != 0
+            && let Some(target) = self.support_target(battle, sequence, step)
+        {
+            self.support_cursor = Some(battle.actors[target.actor.index()].control_slot);
+            battle.runtime[index].support_target =
+                if target.eligible { target.actor } else { actor };
         }
         let remaining = self.remaining;
         let guard = battle.cast_guard_requested(actor);
