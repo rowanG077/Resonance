@@ -1,5 +1,5 @@
 //! Ordinary Escape operands, resolved against the same roster before activation.
-use super::{model::ModelSource, party::Character, voice};
+use super::{model::ModelSource, voice};
 use anyhow::{Context, Result, ensure};
 use resonance_battle::{ActorId, EscapeActorDefinition, EscapeDefinition, Sound};
 use resonance_content::menu_data::MenuData;
@@ -9,19 +9,15 @@ use resonance_events::party::Party;
 pub(super) fn magic_mist(
     party: &Party,
     menus: &MenuData,
-    characters: impl IntoIterator<Item = Character>,
+    characters: impl IntoIterator<Item = resonance_content::characters::Key>,
 ) -> Result<bool> {
     let mut active = false;
     for character in characters {
         let member = party
-            .members
-            .get(character.index())
+            .member(&character)
             .context("missing Escape party member")?;
-        for &item in &member.equipment {
-            let item = menus
-                .items
-                .get(usize::from(item))
-                .context("missing Escape equipment")?;
+        for key in member.equipment.iter().flatten() {
+            let item = menus.items.get(key).context("missing Escape equipment")?;
             active |= item.properties.quick_escape;
         }
     }
@@ -54,9 +50,9 @@ pub fn prepare(
         .map(|(actor, source)| {
             Ok(EscapeActorDefinition {
                 actor,
-                request: voices.select(source, |v| v.escape_request, &mut sound)?,
-                success: voices.select(source, |v| v.escape_success, &mut sound)?,
-                cancel: voices.select(source, |v| v.escape_cancel, &mut sound)?,
+                request: voices.select(source.clone(), |v| v.escape_request.clone(), &mut sound)?,
+                success: voices.select(source.clone(), |v| v.escape_success.clone(), &mut sound)?,
+                cancel: voices.select(source.clone(), |v| v.escape_cancel.clone(), &mut sound)?,
             })
         })
         .collect::<Result<_>>()?;

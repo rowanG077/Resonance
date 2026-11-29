@@ -1,33 +1,21 @@
 //! Escape voice bindings for every playable character.
 use super::*;
 use battle::model::ModelSource;
-use resonance_content::{battle_profile, menu_data::MenuData, session::SessionData};
+use resonance_content::battle_profile;
 use resonance_events::party::Party;
 
 #[test]
 #[ignore = "requires current party profiles and escape voices; CPU only"]
 fn all_party_escape_voices_are_prepared() -> Result<()> {
-    let root = common::asset_root();
-
-    let files = resonance_content::preparation::capture(
-        &resonance_content::library::Library::open(&root, &[])?,
-        &[],
-        || false,
-        resonance_content::diagnostics::Diagnostics::new(true),
-    )?;
-    let menus: MenuData = resonance_content::menu_data::MenuData::load(&files)?;
-    let mut data: SessionData = resonance_content::session::SessionData::load(&files)?;
-    data.rules = Some(Arc::new(menus.clone()));
+    let (files, data, menus) = super::installed_session()?;
     let mut party = Party::new(&data, Default::default())?;
     for member in &mut party.members {
-        member.ex_skills = [0; 4];
+        member.ex_skills = Default::default();
         member.compound_ex_skills.clear();
         member.recent_compound_ex_skills.clear();
     }
-    let sources: Vec<_> = battle::party::Character::ALL
-        .into_iter()
-        .map(ModelSource::Party)
-        .collect();
+    let owners = native_members(&files, &[1, 2, 3, 4, 5, 6, 7, 8, 9])?;
+    let sources: Vec<_> = owners.iter().cloned().map(ModelSource::Party).collect();
 
     let profiles: battle_profile::Table = resonance_content::battle_rules::party(&files)?;
     let prepared = resonance_battle::PreparedBattle::new(
@@ -37,13 +25,13 @@ fn all_party_escape_voices_are_prepared() -> Result<()> {
     )?;
     let actor_id = prepared.actor_ids().next().unwrap();
     let resolve = |sound| Ok(Some(sound));
-    let resolver = battle::voice::Resolver::new(&files, &profiles, []);
-    for (index, &source) in sources.iter().enumerate() {
+    let resolver = battle::voice::Resolver::new(&files, &profiles, [])?;
+    for (index, source) in sources.iter().cloned().enumerate() {
         let roster = [(actor_id, source)];
         for allowed in [false, true] {
             let definition = battle::escape::prepare(
                 &resolver,
-                roster.iter().copied(),
+                roster.iter().cloned(),
                 &party,
                 &menus,
                 allowed,
@@ -55,26 +43,39 @@ fn all_party_escape_voices_are_prepared() -> Result<()> {
             assert_eq!(definition.actors.len(), 1);
             let binding = &definition.actors[0];
             assert_eq!(binding.actor, actor_id);
-            let voices = profiles.records[index].voices.as_ref().unwrap();
+            let voices = profiles
+                .member(&owners[index])?
+                .profile
+                .voices
+                .as_ref()
+                .unwrap();
             for (sound, binding) in [
-                (voices.escape_request, binding.request),
-                (voices.escape_success, binding.success),
-                (voices.escape_cancel, binding.cancel),
+                (voices.escape_request.as_ref(), binding.request),
+                (voices.escape_success.as_ref(), binding.success),
+                (voices.escape_cancel.as_ref(), binding.cancel),
             ] {
-                assert_eq!(binding, Some(sound.context("missing Escape voice")?));
+                assert_eq!(
+                    binding,
+                    Some(resolver.sound(
+                        sound.context("missing Escape voice")?,
+                        resonance_content::sound::Role::ActionVoice
+                    )?)
+                );
             }
         }
     }
     assert!(!files.diagnostics().has_errors());
     let roster = [(
         actor_id,
-        ModelSource::Party(battle::party::Character::Kratos),
+        ModelSource::Party(native_key::<resonance_content::characters::Entry>(
+            &files, 9,
+        )?),
     )];
     for bad_level in [-9, 9] {
         assert!(
             battle::escape::prepare(
                 &resolver,
-                roster.iter().copied(),
+                roster.iter().cloned(),
                 &party,
                 &menus,
                 true,
@@ -84,11 +85,14 @@ fn all_party_escape_voices_are_prepared() -> Result<()> {
             .is_err()
         );
     }
-    party.members[8].ex_skills[0] = 6;
+    let kratos = party.member_index(&owners[8]).map_err(anyhow::Error::msg)?;
+    party.members[kratos].ex_skills[0] = Some(native_key::<resonance_content::ex_skills::Skill>(
+        &files, 6,
+    )?);
     assert!(
         battle::escape::prepare(
             &resolver,
-            roster.iter().copied(),
+            roster.iter().cloned(),
             &party,
             &menus,
             true,

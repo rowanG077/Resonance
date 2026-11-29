@@ -1,5 +1,8 @@
 use crate::menu::{MenuAction, Transition, TransitionStatus, fade_description};
 use resonance_battle::ActorId;
+use symphonia_constants::BattleCue;
+use symphonia_constants::InventoryTab;
+use symphonia_constants::ServiceCue;
 
 pub use crate::menu::Input as InventoryInput;
 
@@ -152,11 +155,17 @@ impl Owner {
                     if let Some(target) = target {
                         self.phase = Phase::Enemy { item, target };
                     } else {
-                        visit.cues.push(4);
+                        visit.cues.push(ServiceCue::Error as u16);
                         self.phase = Phase::Inventory(List::open(memory, inventory, battle)?);
                     }
                 }
-                Some(Effect::PartyRecover { .. } | Effect::AllDivide | Effect::Hourglass) => {
+                Some(
+                    Effect::PartyRecover { .. }
+                    | Effect::AllDivide
+                    | Effect::AllMultiply
+                    | Effect::UnisonGauge
+                    | Effect::Hourglass,
+                ) => {
                     let user = self.user.context("item inventory has no selected user")?;
                     battle.queue_item(Release {
                         user,
@@ -189,7 +198,7 @@ impl Owner {
                     memory.slot = (memory.slot as isize + step)
                         .rem_euclid(inventory.roster.len() as isize)
                         as usize;
-                    cues.push(1);
+                    cues.push(ServiceCue::Navigate as u16);
                 }
             }
             let item = match self.phase {
@@ -209,7 +218,7 @@ impl Owner {
                 ..Default::default()
             };
             if cancelling {
-                visit.cues.push(3);
+                visit.cues.push(ServiceCue::Cancel as u16);
                 if item.is_some() {
                     let list = List::open(memory, inventory, battle)?;
                     self.phase = Phase::Inventory(list);
@@ -220,7 +229,7 @@ impl Owner {
             }
             if input.confirm_a.pressed {
                 if selected.eligible {
-                    visit.cues.push(2);
+                    visit.cues.push(ServiceCue::Confirm as u16);
                     if let Some(item) = item {
                         battle.queue_item(Release {
                             user: self.user.context("item target has no selected user")?,
@@ -235,7 +244,7 @@ impl Owner {
                     }
                     return Ok(visit);
                 }
-                visit.cues.push(4);
+                visit.cues.push(ServiceCue::Error as u16);
             }
             return Ok(visit);
         }
@@ -247,7 +256,7 @@ impl Owner {
             .context("item enemy picker has no selected user")?;
         if input.cancel_b.pressed || input.cancel_y.pressed {
             return Ok(Visit {
-                cues: vec![3],
+                cues: vec![ServiceCue::Cancel as u16],
                 outcome: Outcome::Strip,
             });
         }
@@ -263,13 +272,13 @@ impl Owner {
             let Some(next) = battle.cycle_item_target(*item, user, *target, direction)? else {
                 self.phase = Phase::Inventory(List::open(memory, inventory, battle)?);
                 return Ok(Visit {
-                    cues: vec![4],
+                    cues: vec![ServiceCue::Error as u16],
                     ..Default::default()
                 });
             };
             if next != *target {
                 *target = next;
-                cues.push(crate::battle::audio::TARGET_CHANGED);
+                cues.push(BattleCue::TargetChanged.raw());
             }
         }
         let mut visit = Visit {
@@ -282,7 +291,7 @@ impl Owner {
                 target: *target,
                 item: *item,
             })?;
-            visit.cues.push(2);
+            visit.cues.push(ServiceCue::Confirm as u16);
             visit.outcome = Outcome::Close;
         }
         Ok(visit)
@@ -295,7 +304,7 @@ fn selection(
     battle: &Battle,
     item: Option<u16>,
 ) -> Result<ActorSelection> {
-    let &(actor, character) = inventory
+    let (actor, character) = inventory
         .roster
         .get(memory.slot)
         .context("item picker slot is absent")?;
@@ -304,11 +313,11 @@ fn selection(
         .get(actor.index())
         .context("item picker actor is absent")?;
     Ok(ActorSelection {
-        actor,
+        actor: *actor,
         slot: memory.slot as u8,
-        name: inventory.names[character.index()].to_owned(),
+        name: inventory.name(character)?.to_owned(),
         eligible: match item {
-            Some(item) => battle.item_target_eligible(item, actor)?,
+            Some(item) => battle.item_target_eligible(item, *actor)?,
             None => live.available(),
         },
     })
@@ -328,25 +337,29 @@ struct List {
 impl List {
     fn open(memory: &Memory, inventory: &Inventory<'_>, battle: &Battle) -> Result<Self> {
         let mut rows = vec![];
-        for (&id, &count) in inventory.counts {
-            let definition = inventory
-                .definitions
-                .get(usize::from(id))
+        for (key, &count) in &inventory.party.items {
+            let (index, _, definition) = inventory
+                .menus
+                .items
+                .get_full(key)
                 .context("inventory item definition is absent")?;
             if count == 0
                 || !definition.battle_usable
-                || !matches!(definition.category, 1..=6 | 43 | 44 | 46 | 47)
+                || definition.category.inventory_tab() != Some(InventoryTab::Items)
             {
                 continue;
             }
-            rows.push(ItemRow {
-                id,
-                count,
-                recent: inventory.recent.contains(&id),
-                urgent: urgent(definition.attention, inventory, battle)?,
-            });
+            rows.push((
+                (definition.category, definition.sort_priority()),
+                ItemRow {
+                    id: resonance_content::menu_data::ui_handle(index)?,
+                    count,
+                    recent: inventory.party.recent_items.contains(key),
+                    urgent: urgent(definition.attention, inventory, battle)?,
+                },
+            ));
         }
-        rows.sort_by_key(|row| (inventory.definitions[usize::from(row.id)].category, row.id));
+        rows.sort_by_key(|(order, _)| *order);
         let (row, first) = if memory.row < rows.len() {
             let first = memory.first.min(memory.row / 2 * 2) & !1;
             (
@@ -361,7 +374,7 @@ impl List {
             (0, 0)
         };
         Ok(Self {
-            rows,
+            rows: rows.into_iter().map(|(_, row)| row).collect(),
             row,
             first,
             scroll: 0,
@@ -395,19 +408,19 @@ impl List {
                 Some(MenuAction::Cancel) => {
                     self.closing = Some(None);
                     self.transition.close();
-                    cues.push(3);
+                    cues.push(ServiceCue::Cancel as u16);
                 }
                 Some(MenuAction::Confirm) if !self.rows.is_empty() => {
                     let item = self.selected().unwrap();
                     if supported(item) {
                         self.closing = Some(Some(item));
                         self.transition.close();
-                        cues.push(2);
+                        cues.push(ServiceCue::Confirm as u16);
                     } else {
-                        cues.push(4);
+                        cues.push(ServiceCue::Error as u16);
                     }
                 }
-                Some(MenuAction::Details) => cues.push(1),
+                Some(MenuAction::Details) => cues.push(ServiceCue::Navigate as u16),
                 action if !self.rows.is_empty() => self.navigate(action, &mut cues),
                 _ => {}
             },
@@ -442,14 +455,14 @@ impl List {
             Some(MenuAction::PageDown) if self.rows.len().div_ceil(2) > self.first / 2 + 9 => {
                 self.first += 18;
                 self.row = (self.row + 18).min(self.rows.len() - 1);
-                cues.push(38);
+                cues.push(ServiceCue::Page as u16);
                 return;
             }
             Some(MenuAction::PageUp) if self.first != 0 => {
                 let next = self.first.saturating_sub(18);
                 self.row -= self.first - next;
                 self.first = next;
-                cues.push(38);
+                cues.push(ServiceCue::Page as u16);
                 return;
             }
             _ => (),
@@ -457,7 +470,7 @@ impl List {
         if self.row == before {
             return;
         }
-        cues.push(1);
+        cues.push(ServiceCue::Navigate as u16);
         if self.row < self.first && self.first != 0 {
             self.first -= 2;
             self.scroll = -1;
@@ -474,7 +487,7 @@ fn urgent(
     battle: &Battle,
 ) -> Result<bool> {
     use resonance_battle::{ActorAvailability, conditions::Cure};
-    for &(id, _) in inventory.roster {
+    for (id, _) in inventory.roster {
         let actor = battle
             .actors()
             .get(id.index())
@@ -497,7 +510,17 @@ fn urgent(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::battle::party::Character;
+    use crate::battle::results::item_tests::{native_item, native_session};
+
+    fn supported(ui: u16) -> bool {
+        let session = native_session();
+        session
+            .rules
+            .as_ref()
+            .unwrap()
+            .item_ui(ui)
+            .is_some_and(|item| item.battle_use.is_some())
+    }
 
     fn list(count: u16) -> List {
         List {
@@ -528,15 +551,21 @@ mod tests {
 
     #[test]
     fn inventory_returns_confirmation_or_cancellation_after_closing() {
+        let session = native_session();
+        let item = session
+            .rules
+            .as_ref()
+            .unwrap()
+            .item_ui_handle(&native_item(session, 13).unwrap())
+            .unwrap();
         for (input, cue, expected) in [
-            (MenuAction::Confirm, 2, Some(13)),
+            (MenuAction::Confirm, 2, Some(item)),
             (MenuAction::Cancel, 3, None),
         ] {
             let mut list = ready(14);
             list.row = 12;
-            let (returned, cues) = list.step(Some(input), |item| {
-                crate::battle::items::policies().contains_key(&item)
-            });
+            list.rows[12].id = item;
+            let (returned, cues) = list.step(Some(input), |item| supported(item));
             assert_eq!((returned, cues), (None, vec![cue]));
             let choice = (0..16).find_map(|_| list.step(InventoryInput::default(), |_| true).0);
             assert_eq!(choice, Some(expected));
@@ -564,17 +593,21 @@ mod tests {
 
     #[test]
     fn unsupported_rows_remain_visible_and_never_enter_a_close_or_queue() {
+        let session = native_session();
+        let item = session
+            .rules
+            .as_ref()
+            .unwrap()
+            .item_ui_handle(&native_item(session, 22).unwrap())
+            .unwrap();
         let mut list = ready(23);
         list.row = 21;
-        let (returned, cues) = list.step(Some(MenuAction::Confirm), |item| {
-            crate::battle::items::policies().contains_key(&item)
-        });
-        assert_eq!(list.selected(), Some(22));
+        list.rows[21].id = item;
+        let (returned, cues) = list.step(Some(MenuAction::Confirm), |item| supported(item));
+        assert_eq!(list.selected(), Some(item));
         assert_eq!(cues, [4]);
         assert!(returned.is_none() && list.closing.is_none());
-        let (_, cues) = list.step(Some(MenuAction::Details), |item| {
-            crate::battle::items::policies().contains_key(&item)
-        });
+        let (_, cues) = list.step(Some(MenuAction::Details), |item| supported(item));
         assert_eq!(cues, [1]);
     }
 
@@ -598,32 +631,35 @@ mod tests {
     }
     #[test]
     fn shared_cursor_survives_a_new_owner_and_clamps_to_filtered_inventory() {
-        use resonance_content::menu_data::Item;
-        use std::collections::BTreeMap;
-        let definitions: Vec<_> = (0..=32)
-            .map(|_| Item {
-                category: 1,
-                field_usable: false,
-                battle_usable: true,
-                view: None,
-                equipment_stats: [0; 7],
-                properties: Default::default(),
-                price: 0,
-                transforms_to: 0,
-                field_use: None,
-                attention: None,
-            })
-            .collect();
-        let counts: BTreeMap<_, _> = (1..=32).map(|id| (id, 1)).collect();
+        let session = native_session();
+        let mut menus = session.rules.as_ref().unwrap().as_ref().clone();
+        // The unbound item sorts before all native entries in the key catalogue.
+        let added = resonance_content::items::Key::new("items/reward-1").unwrap();
+        let keys = (1..=31)
+            .map(|id| native_item(session, id).unwrap())
+            .chain([added.clone()])
+            .collect::<std::collections::BTreeSet<_>>();
+        menus.items.retain(|key, _| keys.contains(key));
+        for item in menus.items.values_mut() {
+            item.category = symphonia_constants::ItemCategory::Gel;
+            item.battle_usable = true;
+        }
+        let mut party = resonance_events::party::Party::new(session, Default::default()).unwrap();
+        party.items = keys.into_iter().map(|key| (key, 1)).collect();
+        party.recent_items = vec![native_item(session, 1).unwrap()];
         let (mut battle, setup) = super::super::tests::battle();
         let id = setup.actors[0];
-        let roster = [(id, Character::Lloyd)];
+        let roster = [(
+            id,
+            super::super::super::results::item_tests::native_key::<
+                resonance_content::characters::Entry,
+            >(session, 1)
+            .unwrap(),
+        )];
         let inventory = Inventory {
-            counts: &counts,
-            definitions: &definitions,
-            recent: &[1],
+            party: &party,
+            menus: &menus,
             roster: &roster,
-            names: ["Party"; 9],
         };
         let mut list = ready(32);
         list.row = 20;
@@ -680,11 +716,20 @@ mod tests {
         assert!(next_owner.memory().item_statistics);
         let reopened = List::open(&next_owner.item_memory, &inventory, &battle).unwrap();
         assert_eq!((reopened.row, reopened.first), (20, 4));
+        assert_eq!(menus.item_ui_key(reopened.rows[31].id), Some(&added));
+        assert_eq!(reopened.rows[31].id, 1);
         assert!(reopened.rows[0].recent);
         assert!(!reopened.rows[0].urgent);
-        let fewer = BTreeMap::from([(1, 1), (2, 1)]);
+        let mut fewer = party.clone();
+        fewer.items.retain(|key, _| {
+            [
+                native_item(session, 1).unwrap(),
+                native_item(session, 2).unwrap(),
+            ]
+            .contains(key)
+        });
         let inventory = Inventory {
-            counts: &fewer,
+            party: &fewer,
             ..inventory
         };
         let reopened = List::open(&next_owner.item_memory, &inventory, &battle).unwrap();
@@ -693,16 +738,29 @@ mod tests {
     #[test]
     #[ignore = "requires current prepared battle assets; CPU only"]
     fn lens_picker_returns_to_inventory_when_its_last_target_becomes_ineligible() -> Result<()> {
-        let (mut candidate, mut battle, _) = crate::battle::results::item_tests::fixture(&[4], 2)?;
+        let loaded = crate::battle::results::item_tests::load_fixture(
+            &[4],
+            2,
+            &[],
+            Default::default(),
+            |_, _, _, _, _| Ok(()),
+        )?;
+        let lens = crate::battle::results::item_tests::native_item_id(&loaded.session, 37)?;
+        let crate::battle::results::item_tests::PreparedFixture {
+            mut candidate,
+            mut battle,
+            ..
+        } = loaded.prepare(2500, |sound| Ok(Some(sound)))?;
+        crate::battle::results::item_tests::enter_battle(&mut candidate, &mut battle)?;
         let inventory = candidate.items();
-        let stock = inventory.counts.clone();
+        let stock = inventory.party.items.clone();
         let user = inventory.roster[0].0;
         let target = battle
             .actor_ids()
-            .find(|&id| battle.item_target_eligible(37, id).unwrap())
+            .find(|&id| battle.item_target_eligible(lens, id).unwrap())
             .context("fixture has no eligible Lens target")?;
         let mut owner = Owner {
-            phase: Phase::Enemy { item: 37, target },
+            phase: Phase::Enemy { item: lens, target },
             user: Some(user),
         };
         let mut memory = Memory::default();
@@ -714,7 +772,7 @@ mod tests {
         assert!(battle.recognize_result().is_some());
         battle.retire_combat()?;
         battle.hide_result_enemies()?;
-        assert_eq!(battle.cycle_item_target(37, user, target, 1)?, None);
+        assert_eq!(battle.cycle_item_target(lens, user, target, 1)?, None);
         let visit = owner.step(
             Input {
                 confirm_a: resonance_battle::ButtonInput {
@@ -756,7 +814,7 @@ mod tests {
         );
         assert!(battle.pending_item().is_none());
         crate::battle::results::item_tests::step(&mut candidate, &mut battle)?;
-        assert_eq!(candidate.items().counts, &stock);
+        assert_eq!(candidate.items().party.items, stock);
         assert!(battle.pending_item().is_none());
         assert!(!battle.enemy_scanned(target)?);
         Ok(())
@@ -772,15 +830,19 @@ mod tests {
             },
         };
         use resonance_content::menu_data::ItemAttention;
-        use std::collections::BTreeMap;
         let (initial, setup) = super::super::tests::battle();
-        let roster = [(setup.actors[0], Character::Lloyd)];
+        let session = native_session();
+        let party = resonance_events::party::Party::new(session, Default::default())?;
+        let roster = [(
+            setup.actors[0],
+            crate::battle::results::item_tests::native_key::<resonance_content::characters::Entry>(
+                session, 1,
+            )?,
+        )];
         let inventory = Inventory {
-            counts: &BTreeMap::new(),
-            definitions: &[],
-            recent: &[],
+            party: &party,
+            menus: session.rules.as_ref().unwrap(),
             roster: &roster,
-            names: ["Party"; 9],
         };
         for (base, intrinsic, petrified, expected) in [
             (
