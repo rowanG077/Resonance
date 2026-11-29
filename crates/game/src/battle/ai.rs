@@ -4,8 +4,8 @@ use resonance_battle::{Difficulty, EnemyChoice, EnemyChoiceId, EnemyDecisionDefi
 use resonance_content::battle_enemy;
 use std::collections::BTreeSet;
 
-pub fn disabled_by_flags(
-    rows: &[resonance_content::battle_action::EnemyAction],
+pub fn disabled_by_flags<E, A, I>(
+    rows: &[resonance_content::battle_action::EnemyAction<E, A, I>],
     flags: &BTreeSet<u16>,
 ) -> Vec<EnemyChoiceId> {
     rows.iter()
@@ -16,12 +16,14 @@ pub fn disabled_by_flags(
 }
 
 pub fn definition(
-    enemy_id: u8,
-    source: &battle_enemy::Definition,
+    enemy: &battle_enemy::document::Key,
+    source: &battle_enemy::rules::Rules,
     action_ids: &[resonance_battle::ActionKey],
     difficulty: Difficulty,
     model: Option<&resonance_battle::ModelDefinition>,
+    files: &resonance_content::prepared::Files,
 ) -> Result<EnemyDecisionDefinition> {
+    let enemies = files.catalogue::<battle_enemy::document::Entry>()?;
     let policy = &source.actions.policy;
     if let Some(reason) = &policy.unsupported_reason {
         anyhow::bail!("{reason}");
@@ -77,11 +79,12 @@ pub fn definition(
                     },
                 ),
                 row.run_return.then_some(source.profile.run_speed),
+                enemies,
             )
         })
         .collect::<Result<_>>()?;
     Ok(EnemyDecisionDefinition {
-        enemy_id: EnemyId(enemy_id),
+        enemy_id: EnemyId(u32::try_from(enemies.resolve(enemy)?)?),
         disabled_choices: Vec::new(),
         strategy: source
             .target_strategy
@@ -273,25 +276,30 @@ fn behavior(
 }
 
 fn choice(
-    row: &resonance_content::battle_action::EnemyAction,
+    row: &resonance_content::battle_action::EnemyAction<
+        resonance_content::action::Key,
+        resonance_content::sound::Key,
+        battle_enemy::document::Key,
+    >,
     action: resonance_battle::ActionKey,
     approach: Option<resonance_battle::ApproachParameters>,
     returning: Option<resonance_battle::MotionBinding>,
     return_speed: Option<f32>,
+    enemies: &resonance_content::resources::Catalogue<battle_enemy::document::Entry>,
 ) -> Result<EnemyChoice> {
     if let Some(reason) = &row.unsupported_reason {
         anyhow::bail!("{reason}");
     }
     Ok(EnemyChoice {
         action,
-        physical_arte: matches!(
-            &row.execution,
-            Some(resonance_content::battle_action::EnemyExecution::Physical { .. })
-        ),
+        physical_arte: row.physical_arte,
         weight: row.weight,
         chain_group: row.chain_group,
         followup_chance: row.followup_chance,
-        requirements: row.requirements.clone(),
+        requirements: row
+            .requirements
+            .clone()
+            .try_map(|key| Ok::<_, anyhow::Error>(u32::try_from(enemies.resolve(&key)?)?))?,
         target_policy: row.target_policy,
         target_allies: row.target_allies,
         return_to_formation: row.return_to_formation,

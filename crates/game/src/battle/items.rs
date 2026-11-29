@@ -1,18 +1,29 @@
 //! Prepared ordinary-item resources and a borrowed view of the session inventory.
-use super::{model::ModelSource, party::Character, voice};
+use super::{model::ModelSource, voice};
 use anyhow::{Context, Result, ensure};
 use resonance_battle::{ActorId, EffectAppearance, ModelDefinition, Sound, item};
-use resonance_content::{battle_effect::Tints, battle_profile::Profile, menu_data::Item};
+use resonance_content::{battle_effect::Tints, battle_profile::ProfileBody};
 use std::{collections::BTreeMap, sync::Arc};
+use symphonia_constants::BattleCue;
+use symphonia_constants::CommonEffect;
 
 /// Menu observations borrow the same Party that the synchronous release spends.
 /// Live conditions, availability and vitals belong to Battle.
 pub struct Inventory<'a> {
-    pub counts: &'a BTreeMap<u16, u8>,
-    pub definitions: &'a [Item],
-    pub recent: &'a [u16],
-    pub roster: &'a [(ActorId, Character)],
-    pub names: [&'a str; 9],
+    pub party: &'a resonance_events::party::Party,
+    pub menus: &'a resonance_content::menu_data::MenuData,
+    pub roster: &'a [(ActorId, resonance_content::characters::Key)],
+}
+impl Inventory<'_> {
+    pub fn name(&self, owner: &resonance_content::characters::Key) -> Result<&str> {
+        let member = self
+            .party
+            .member(owner)
+            .context("missing inventory actor owner")?;
+        member
+            .display_name(self.menus)
+            .context("missing inventory actor caption")
+    }
 }
 
 /// Scene feedback for committed item releases. Each use requests one user voice.
@@ -37,8 +48,16 @@ pub struct ActorFeedback {
 pub fn prepare<'a>(
     resolver: &voice::Resolver<'_>,
     tints: Option<&Tints>,
-    actors: impl IntoIterator<Item = (ModelSource, Option<&'a ModelDefinition>, &'a Profile, bool)>,
+    actors: impl IntoIterator<
+        Item = (
+            ModelSource,
+            Option<&'a ModelDefinition>,
+            &'a ProfileBody,
+            bool,
+        ),
+    >,
     common_resource: resonance_battle::ResourceId,
+    policies: Arc<BTreeMap<u16, item::Policy>>,
     mut resolve: impl FnMut(voice::Sound) -> Result<Option<Sound>>,
 ) -> Result<(item::Definition, Feedback)> {
     let mut rows = Vec::new();
@@ -49,7 +68,7 @@ pub fn prepare<'a>(
             inactive_selectable: profile.traits.inactive_item_target,
             excluded: profile.traits.item_target_excluded,
         });
-        let ModelSource::Party(character) = source else {
+        let ModelSource::Party(ref character) = source else {
             ensure!(
                 matches!(source, ModelSource::Enemy(_)),
                 "item roster contains a non-actor"
@@ -63,14 +82,14 @@ pub fn prepare<'a>(
             quick,
         }));
         feedback.push(ActorFeedback {
-            use_offset: *resolver
-                .party_table()
-                .item_use_offsets
-                .get(character.index())
-                .context("missing item-use effect offset")?,
-            used: resolver.select(source, |v| v.item_use, &mut resolve)?,
-            discovery: if character == super::party::Character::Raine {
-                resolver.absolute(source, Some(voice::Sound::Cue(878)), &mut resolve)?
+            use_offset: resolver.party_table().member(character)?.item_use_offset,
+            used: resolver.select(source.clone(), |v| v.item_use.clone(), &mut resolve)?,
+            discovery: if resolver.original_role(&source)? == Some(super::party::Character::Raine) {
+                resolver.absolute(
+                    source.clone(),
+                    Some(voice::Sound::from(BattleCue::RaineLearnedArte)),
+                    &mut resolve,
+                )?
             } else {
                 None
             },
@@ -78,20 +97,20 @@ pub fn prepare<'a>(
     }
     Ok((
         item::Definition {
-            policies: Arc::new(policies()),
+            policies,
             actors: rows,
             targets,
         },
         Feedback {
             use_effect: EffectAppearance {
                 resource: common_resource,
-                member: 9,
+                member: CommonEffect::ItemUse.raw(),
             },
             revival_effect: EffectAppearance {
                 resource: common_resource,
-                member: 42,
+                member: CommonEffect::Revival.raw(),
             },
-            sound: resolve(voice::Sound::Cue(76))?,
+            sound: resolve(voice::Sound::from(BattleCue::ItemUse))?,
             scan_tint: tints.map(|tints| tints.actors.scan[..3].try_into().unwrap()),
             buff_tint: tints.map(|tints| tints.actors.buff[..3].try_into().unwrap()),
             actors: feedback,
@@ -99,56 +118,68 @@ pub fn prepare<'a>(
     ))
 }
 
-/// Interpret the current game's inventory identities once, before battle starts.
-pub(super) fn policies() -> BTreeMap<u16, item::Policy> {
-    use item::Effect::*;
+/// The picker, simulation, inventory and notices all use the same one-based handle.
+pub(super) fn policies(
+    menus: &resonance_content::menu_data::MenuData,
+) -> Result<BTreeMap<u16, item::Policy>> {
     use resonance_battle::{
-        Element,
         conditions::{Buff, Cure},
+        item::Effect,
     };
-    [
-        (1, Recover { hp: 30, tp: 0 }),
-        (2, Recover { hp: 60, tp: 0 }),
-        (3, Recover { hp: 0, tp: 30 }),
-        (4, Recover { hp: 0, tp: 60 }),
-        (5, Recover { hp: 30, tp: 30 }),
-        (6, Recover { hp: 60, tp: 60 }),
-        (7, FullRecovery),
-        (8, PartyRecover { hp: 30, tp: 0 }),
-        (9, PartyRecover { hp: 0, tp: 30 }),
-        (10, item::Effect::Cure(Cure::Physical)),
-        (11, Revive),
-        (12, item::Effect::Cure(Cure::All)),
-        (13, item::Effect::Cure(Cure::AntiMagic)),
-        (14, item::Effect::Buff(Buff::Flare)),
-        (15, item::Effect::Buff(Buff::Flare)),
-        (16, item::Effect::Buff(Buff::Guard)),
-        (17, item::Effect::Buff(Buff::Acuity)),
-        (18, item::Effect::Buff(Buff::PhysicalAilmentGuard)),
-        (19, item::Effect::Buff(Buff::PhysicalAilmentGuard)),
-        (20, item::Effect::Buff(Buff::MagicalAilmentGuard)),
-        (21, item::Effect::Buff(Buff::MagicalAilmentGuard)),
-        (37, Scan),
-        (38, AllDivide),
-        (39, Hourglass),
-        (44, item::Effect::Buff(Buff::Quartz(Element::Water))),
-        (45, item::Effect::Buff(Buff::Quartz(Element::Wind))),
-        (46, item::Effect::Buff(Buff::Quartz(Element::Fire))),
-        (47, item::Effect::Buff(Buff::Quartz(Element::Earth))),
-        (48, item::Effect::Buff(Buff::Quartz(Element::Ice))),
-        (49, item::Effect::Buff(Buff::Quartz(Element::Lightning))),
-        (50, item::Effect::Buff(Buff::Quartz(Element::Darkness))),
-        (51, item::Effect::Buff(Buff::Quartz(Element::Light))),
-    ]
-    .into_iter()
-    .map(|(id, effect)| {
-        (
-            id,
-            item::Policy {
-                effect,
-                records_gel_use: (1..=6).contains(&id),
-            },
-        )
-    })
-    .collect()
+    use resonance_content::items::BattleUse as Source;
+    menus
+        .items
+        .values()
+        .enumerate()
+        .filter_map(|(handle, entry)| entry.battle_use.map(|policy| (handle, policy)))
+        .map(|(handle, policy)| {
+            let effect = match policy.effect {
+                Source::Recover {
+                    hp,
+                    tp,
+                    party: false,
+                } => Effect::Recover { hp, tp },
+                Source::Recover {
+                    hp,
+                    tp,
+                    party: true,
+                } => Effect::PartyRecover { hp, tp },
+                Source::FullRecovery => Effect::FullRecovery,
+                Source::Revive => Effect::Revive,
+                Source::Cure => Effect::Cure(Cure::Physical),
+                Source::CureAll => Effect::Cure(Cure::All),
+                Source::AntiMagic => Effect::Cure(Cure::AntiMagic),
+                Source::Flare => Effect::Buff(Buff::Flare),
+                Source::Guard => Effect::Buff(Buff::Guard),
+                Source::Acuity => Effect::Buff(Buff::Acuity),
+                Source::PhysicalAilmentGuard => Effect::Buff(Buff::PhysicalAilmentGuard),
+                Source::MagicalAilmentGuard => Effect::Buff(Buff::MagicalAilmentGuard),
+                Source::PhysicalBarrier { persistent } => {
+                    Effect::Buff(Buff::PhysicalBarrier { persistent })
+                }
+                Source::MagicalBarrier { persistent } => {
+                    Effect::Buff(Buff::MagicalBarrier { persistent })
+                }
+                Source::Quartz { element } => Effect::Buff(Buff::Quartz(element)),
+                Source::Scan => Effect::Scan,
+                Source::AllDivide => Effect::AllDivide,
+                Source::AllMultiply => Effect::AllMultiply,
+                Source::UnisonGauge => Effect::UnisonGauge,
+                Source::OverLimit => Effect::Overlimit,
+                Source::Hourglass => Effect::Hourglass,
+                Source::Haste { percent, duration } => Effect::Haste {
+                    percent,
+                    updates: duration,
+                },
+            };
+            Ok((
+                resonance_content::menu_data::ui_handle(handle)?,
+                item::Policy {
+                    effect,
+                    records_gel_use: policy.records_gel_use,
+                    records_potion_use: policy.records_potion_use,
+                },
+            ))
+        })
+        .collect()
 }

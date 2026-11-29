@@ -1,5 +1,7 @@
 use anyhow::{Context, Result, ensure};
 use resonance_battle::{ActorId, Battle, ButtonInput, Control, ControllerPort, Side, TechniqueId};
+use symphonia_constants::BattleCue;
+use symphonia_constants::ServiceCue;
 mod items;
 pub use items::{ActorSelection, InventoryInput, ItemRow, ListFrame};
 
@@ -38,7 +40,7 @@ pub struct TechTarget {
     pub selected: Option<ActorId>,
 }
 
-const UNISON_UNLOCK_STORY: i32 = 1_403_000;
+use crate::menu::unison::UNLOCK_STORY as UNISON_UNLOCK_STORY;
 const COLISEUM_EQUIPMENT_CHANGE_TICKS: u32 = 300;
 
 pub fn enabled_rows(escape_restricted: bool, story: i32) -> u8 {
@@ -428,7 +430,10 @@ impl Owner {
                 page: Page::Strip,
             });
             return Ok(Step {
-                events: vec![Event::Cue(2), Event::VoiceStreamsPaused(true)],
+                events: vec![
+                    Event::Cue(ServiceCue::Confirm as u16),
+                    Event::VoiceStreamsPaused(true),
+                ],
                 paused: true,
             });
         };
@@ -444,11 +449,11 @@ impl Owner {
                         && let Some(actor) = candidate.change_character(battle, input.controller)?
                     {
                         session.admission.actor = actor;
-                        result.events.push(Event::Cue(1));
+                        result.events.push(Event::Cue(ServiceCue::Navigate as u16));
                     }
                     if input.control_mode {
                         candidate.show_or_cycle_control_mode(battle, session.admission.actor)?;
-                        result.events.push(Event::Cue(1));
+                        result.events.push(Event::Cue(ServiceCue::Navigate as u16));
                     }
                     if input.formation {
                         // The first press reveals the current order. A second press
@@ -462,13 +467,13 @@ impl Owner {
                     }
                     if input.step != 0 {
                         self.selected = self.selected.next(input.step);
-                        result.events.push(Event::Cue(1));
+                        result.events.push(Event::Cue(ServiceCue::Navigate as u16));
                     }
                     if !input.change_character
                         && input.confirm_a.pressed
                         && enabled & self.selected.mask() == 0
                     {
-                        result.events.push(Event::Cue(4));
+                        result.events.push(Event::Cue(ServiceCue::Error as u16));
                     }
                 }
                 match self
@@ -477,11 +482,11 @@ impl Owner {
                 {
                     StripIntent::Stay => Some(Page::Strip),
                     StripIntent::Close => {
-                        result.events.push(Event::Cue(3));
+                        result.events.push(Event::Cue(ServiceCue::Cancel as u16));
                         None
                     }
                     StripIntent::Choose(command) => {
-                        result.events.push(Event::Cue(2));
+                        result.events.push(Event::Cue(ServiceCue::Confirm as u16));
                         match command {
                             Command::Tech => {
                                 let tech = candidate.begin_tech(
@@ -517,7 +522,8 @@ impl Owner {
                                 self.escape_requested =
                                     candidate.toggle_escape(battle, session.admission.actor)?;
                                 if !self.escape_requested {
-                                    *result.events.last_mut().unwrap() = Event::Cue(3);
+                                    *result.events.last_mut().unwrap() =
+                                        Event::Cue(ServiceCue::Cancel as u16);
                                 }
                                 None
                             }
@@ -535,7 +541,9 @@ impl Owner {
                     session.admission.actor,
                     input.shared_menu,
                 )?;
-                result.events.extend(visit.cue.map(Event::Cue));
+                result
+                    .events
+                    .extend(visit.cue.map(|cue| Event::Cue(cue as u16)));
                 match visit.exit {
                     Some(exit) => {
                         self.tech_character = tech.state.character;
@@ -553,7 +561,7 @@ impl Owner {
                                 Some(Page::TechTarget(TechTarget {
                                     actor,
                                     issuer: session.admission.actor,
-                                    technique: TechniqueId(technique),
+                                    technique: candidate.technique_handle(&technique)?,
                                     selected,
                                 }))
                             }
@@ -577,14 +585,20 @@ impl Owner {
                     && target.selected != previous
                     && target.selected.is_some()
                 {
-                    result.events.push(Event::Cue(super::audio::TARGET_CHANGED));
+                    result
+                        .events
+                        .push(Event::Cue(BattleCue::TargetChanged.raw()));
                 }
                 let queued = owns_input
                     && input.confirm_a.pressed
                     && candidate.queue_tech_target(battle, target)?;
                 if owns_input && (queued || input.cancel_b.pressed || input.cancel_y.pressed) {
                     battle.project_command_target(None)?;
-                    result.events.push(Event::Cue(if queued { 2 } else { 3 }));
+                    result.events.push(Event::Cue(if queued {
+                        ServiceCue::Confirm
+                    } else {
+                        ServiceCue::Cancel
+                    } as u16));
                     (!queued).then_some(Page::Strip)
                 } else {
                     battle.project_command_target(
@@ -592,7 +606,7 @@ impl Owner {
                     )?;
                     result.paused = target.selected.is_none();
                     if owns_input && input.confirm_a.pressed {
-                        result.events.push(Event::Cue(4));
+                        result.events.push(Event::Cue(ServiceCue::Error as u16));
                     }
                     Some(Page::TechTarget(target))
                 }
@@ -603,7 +617,9 @@ impl Owner {
                     self.unison_character = unison.character;
                     self.tech_character = unison.character;
                 }
-                result.events.extend(visit.cue.map(Event::Cue));
+                result
+                    .events
+                    .extend(visit.cue.map(|cue| Event::Cue(cue as u16)));
                 Some(if visit.closed {
                     Page::Strip
                 } else {
@@ -618,7 +634,9 @@ impl Owner {
                     input.shared_menu,
                 )?;
                 self.item_statistics = equipment.statistics;
-                result.events.extend(visit.cue.map(Event::Cue));
+                result
+                    .events
+                    .extend(visit.cue.map(|cue| Event::Cue(cue as u16)));
                 Some(if visit.closed {
                     Page::Strip
                 } else {
@@ -627,7 +645,9 @@ impl Owner {
             }
             Page::Strategy(mut strategy) => {
                 let visit = candidate.step_strategy(&mut strategy, input.shared_menu)?;
-                result.events.extend(visit.cue.map(Event::Cue));
+                result
+                    .events
+                    .extend(visit.cue.map(|cue| Event::Cue(cue as u16)));
                 if visit.closed {
                     candidate.finish_strategy(battle)?;
                 }
