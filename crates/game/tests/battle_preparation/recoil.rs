@@ -1,5 +1,7 @@
 use super::*;
-use resonance_battle::{Character, VerticalRecoil};
+use resonance_battle::VerticalRecoil;
+#[path = "../common/menu_fixture.rs"]
+pub(super) mod native_source;
 use resonance_content::{
     battle_profile::{ProfileTraits, RecoilWeight},
     battle_recoil,
@@ -23,26 +25,19 @@ pub(super) fn source() -> resonance_content::battle_rules::Recoil {
         guard_speed: 3.,
         light_vertical_scale: 1.15,
         heavy_vertical_scale: 0.75,
-        default_guard_recovery_bonuses: [
-            ("lloyd", 0),
-            ("colette", 5),
-            ("genis", 25),
-            ("raine", 10),
-        ]
-        .into_iter()
-        .map(|(name, bonus)| (name.into(), bonus))
-        .collect(),
+        default_guard_recovery_bonuses: [(1, 0), (2, 5), (3, 25), (4, 10)]
+            .into_iter()
+            .map(|(id, bonus)| (native_source::character(id), bonus))
+            .collect(),
+        default_guard_recovery_bonus: 0,
     }
 }
 
 fn snapshot(source: &resonance_content::battle_rules::Recoil) -> Files {
-    let mut files = files();
-    files.insert(resonance_content::battle_model::document::PARTY.into(),br#"{"1":"lloyd","2":"colette","3":"genis","4":"raine","5":"sheena","6":"zelos","7":"presea","8":"regal","9":"kratos"}"#.to_vec().into());
-    files.insert(
-        battle_recoil::PATH.into(),
-        serde_json::to_vec(source).unwrap().into(),
-    );
-    files
+    let (_root, library) =
+        native_source::library_with(|root| native_source::write(root, battle_recoil::PATH, source))
+            .unwrap();
+    (*native_source::files(&library).unwrap()).clone()
 }
 
 #[test]
@@ -51,19 +46,21 @@ fn preparation_requires_assets_and_resolves_weight_and_guard_preferences() -> Re
     let files = snapshot(&source());
     let parameters = Parameters::load(&files)?;
     for (character, bonus) in [
-        (Character::Lloyd, 0),
-        (Character::Colette, 5),
-        (Character::Genis, 25),
-        (Character::Raine, 10),
+        (native_source::character(1), 0),
+        (native_source::character(2), 5),
+        (native_source::character(3), 25),
+        (native_source::character(4), 10),
     ] {
-        assert_eq!(parameters.guard_recovery_bonus(0, character)?, bonus);
+        assert_eq!(parameters.guard_recovery_bonus(0, &character)?, bonus);
     }
-    assert!(
-        parameters
-            .guard_recovery_bonus(0, Character::Sheena)
-            .is_err()
+    assert_eq!(
+        parameters.guard_recovery_bonus(0, &native_source::character(5))?,
+        source().default_guard_recovery_bonus
     );
-    assert_eq!(parameters.guard_recovery_bonus(3, Character::Sheena)?, 25);
+    assert_eq!(
+        parameters.guard_recovery_bonus(3, &native_source::character(5))?,
+        25
+    );
     let ordinary = ProfileTraits::default();
     for (weight, vertical) in [
         (RecoilWeight::Light, VerticalRecoil::Scale(1.15)),
