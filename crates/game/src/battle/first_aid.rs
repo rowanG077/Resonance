@@ -2,12 +2,10 @@
 use super::{ActionResources, EffectResource};
 use anyhow::Result;
 use resonance_battle::{PreparedSpell, SpellOrigin, SpellRecovery};
-
-pub const CATALOGUE: u16 = 98;
-pub const KNIGHT_CATALOGUE: u16 = 221;
+use symphonia_constants::TechniqueEffect;
 
 pub fn prepare(bank: &EffectResource, resources: &mut ActionResources) -> Result<PreparedSpell> {
-    let effect = resources.effect_member(bank, 20)?;
+    let effect = resources.effect_member(bank, TechniqueEffect::Healing.raw())?;
     Ok(PreparedSpell {
         recovery: vec![SpellRecovery {
             duration: 1,

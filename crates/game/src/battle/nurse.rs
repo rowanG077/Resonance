@@ -9,7 +9,6 @@ use resonance_battle::{
     SpellOrigin, SpellRecovery, SpellStartup,
 };
 
-pub const CATALOGUE: u16 = 99;
 const MODEL_START_SCENE_TICK: u16 = 1;
 const RECOVERY_SCENE_TICK: u16 = 122;
 const ACTIVE_SCENE_TICKS: u16 = 250;

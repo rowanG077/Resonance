@@ -5,68 +5,66 @@ use resonance_battle::{
     EffectAppearance, PreparedSpell, PreparedSummon, Sound, SpellOrigin, SummonBlessing,
     SummonContact, SummonEffect, SummonEntryDefinition, SummonHeading, SummonOrigin, SummonPoint,
 };
-use resonance_content::{battle_scene, prepared::Files};
+use resonance_content::prepared::Files;
 use std::sync::Arc;
+use symphonia_constants::BattleCue;
+use symphonia_constants::BattleStream;
+use symphonia_constants::CommonEffect;
+use symphonia_constants::TechniqueEffect;
+use symphonia_constants::{BattleSequenceId, TechniqueId};
 
-const EFREET: u16 = 235;
-const UNDINE: u16 = 236;
-const SYLPH: u16 = 237;
-const LUNA: u16 = 238;
-const GNOME: u16 = 239;
-const CELSIUS: u16 = 240;
-const VOLT: u16 = 241;
-const SHADOW: u16 = 242;
-const ORIGIN: u16 = 243;
-const MAXWELL: u16 = 244;
 const ACTIVE_START: u16 = 1;
 // Summon contacts enter the next projectile update after their scene callback.
 const PROJECTILE_VISIT_DELAY: u16 = 1;
-const ENTRY_EFFECT: u16 = 36;
-const ENTRY_SOUND: u16 = 122;
-const HEALING_EFFECT: u16 = 20;
 const BLESSING_RADIUS: f32 = 512.;
-const CELSIUS_ICE_SOUND: u16 = 126;
 const CELSIUS_ICE_SOUND_TICKS: [u16; 6] = [126, 134, 142, 150, 158, 166];
 const PATTERN_HEADING: f32 = 20.;
 const PATTERN_FIRST_STRIKE: u16 = 140;
 
-pub const SCENES: [(u16, u16); 10] = [
-    (EFREET, 284),
-    (UNDINE, 285),
-    (SYLPH, 286),
-    (LUNA, 290),
-    (GNOME, 287),
-    (CELSIUS, 288),
-    (VOLT, 289),
-    (SHADOW, 291),
-    (ORIGIN, 293),
-    (MAXWELL, 292),
+const SCENES: [(TechniqueId, BattleSequenceId); 10] = [
+    (TechniqueId::SummonFire, BattleSequenceId::SummonFire),
+    (TechniqueId::SummonWater, BattleSequenceId::SummonWater),
+    (TechniqueId::SummonWind, BattleSequenceId::SummonWind),
+    (TechniqueId::SummonLight, BattleSequenceId::SummonLight),
+    (TechniqueId::SummonEarth, BattleSequenceId::SummonEarth),
+    (TechniqueId::SummonIce, BattleSequenceId::SummonIce),
+    (
+        TechniqueId::SummonLightning,
+        BattleSequenceId::SummonLightning,
+    ),
+    (
+        TechniqueId::SummonDarkness,
+        BattleSequenceId::SummonDarkness,
+    ),
+    (TechniqueId::SummonOrigin, BattleSequenceId::SummonOrigin),
+    (TechniqueId::SummonBirth, BattleSequenceId::SummonBirth),
 ];
 
 pub fn scene(catalogue: u16) -> Option<u16> {
+    let catalogue = TechniqueId::try_from(catalogue).ok()?;
     SCENES
         .iter()
-        .find_map(|&(key, scene)| (key == catalogue).then_some(scene))
+        .find_map(|&(key, scene)| (key == catalogue).then_some(scene.raw()))
 }
 
 pub fn prepare(
     files: &Files,
+    recoil: &recoil::Parameters,
     catalogue: u16,
-    bank: &EffectResource,
+    selected: &super::encounter::EncounterScene<EffectResource>,
     common: &EffectResource,
     techniques: &EffectResource,
     resources: &mut ActionResources,
     sound: &mut impl FnMut(voice::Sound) -> Result<Option<Sound>>,
 ) -> Result<PreparedSpell> {
-    let scene_id = scene(catalogue).context("unknown summon")?;
-    let scene =
-        battle_scene::document::load(files, battle_scene::document::Kind::Technique, scene_id)?;
+    let scene = &selected.choreography;
+    let bank = &selected.bank;
     let healing = EffectAppearance {
         resource: techniques.resource,
-        member: HEALING_EFFECT,
+        member: TechniqueEffect::Healing.raw(),
     };
+    let catalogue = TechniqueId::try_from(catalogue)?;
     let recipe = recipe(catalogue, healing)?;
-    let recoil = recoil::Parameters::load(files)?;
     let appearance = |member| EffectAppearance {
         resource: bank.resource,
         member,
@@ -87,7 +85,10 @@ pub fn prepare(
             heading: captured,
         },
     ];
-    if matches!(catalogue, VOLT | SHADOW | ORIGIN) {
+    if matches!(
+        catalogue,
+        TechniqueId::SummonLightning | TechniqueId::SummonDarkness | TechniqueId::SummonOrigin
+    ) {
         effects.swap(0, 1);
     }
     const WAVES: [[f32; 3]; 4] = [
@@ -96,7 +97,7 @@ pub fn prepare(
         [300., 0., -250.],
         [0.; 3],
     ];
-    if catalogue == UNDINE {
+    if catalogue == TechniqueId::SummonWater {
         effects.remove(0);
         effects[0].point = SummonPoint::World;
         for (index, offset) in WAVES.into_iter().enumerate() {
@@ -110,27 +111,31 @@ pub fn prepare(
         resources.effect_member(techniques, healing.member)?;
     }
     const ICE_LANES: [f32; 4] = [45., 135., 225., 315.];
-    let announcements: &[(u16, u16)] = match catalogue {
-        EFREET => &[(66, 1347)],
-        UNDINE => &[(105, 1291)],
-        SYLPH => &[(54, 1308), (113, 1323), (187, 1331)],
-        LUNA => &[(ACTIVE_START + 90, 1412)],
-        GNOME => &[(37, 1364)],
-        CELSIUS => &[(75, 1380)],
-        SHADOW => &[(80, 1400)],
-        ORIGIN => &[(85, 1437)],
-        MAXWELL => &[(ACTIVE_START + 90, 1428)],
+    let announcements: &[(u16, BattleStream)] = match catalogue {
+        TechniqueId::SummonFire => &[(66, BattleStream::EfreetSummon)],
+        TechniqueId::SummonWater => &[(105, BattleStream::UndineSummon)],
+        TechniqueId::SummonWind => &[
+            (54, BattleStream::SephieSummon),
+            (113, BattleStream::YutisSummon),
+            (187, BattleStream::FairessWindBlade),
+        ],
+        TechniqueId::SummonLight => &[(ACTIVE_START + 90, BattleStream::LunaSummon)],
+        TechniqueId::SummonEarth => &[(37, BattleStream::GnomeSummon)],
+        TechniqueId::SummonIce => &[(75, BattleStream::CelsiusSummon)],
+        TechniqueId::SummonDarkness => &[(80, BattleStream::ShadowDarkSphere)],
+        TechniqueId::SummonOrigin => &[(85, BattleStream::OriginSummon)],
+        TechniqueId::SummonBirth => &[(ACTIVE_START + 90, BattleStream::MaxwellMeteorStorm)],
         _ => &[],
     };
     let mut voices = Vec::new();
     for &(at, stream) in announcements {
-        if let Some(announcement) = sound(voice::Sound::Stream(stream))? {
+        if let Some(announcement) = sound(voice::Sound::from(stream))? {
             voices.push((at, announcement));
         }
     }
     let mut sounds = Vec::new();
-    if catalogue == CELSIUS {
-        if let Some(ice) = sound(voice::Sound::Cue(CELSIUS_ICE_SOUND))? {
+    if catalogue == TechniqueId::SummonIce {
+        if let Some(ice) = sound(voice::Sound::from(BattleCue::IceImpact))? {
             sounds.extend(CELSIUS_ICE_SOUND_TICKS.map(|at| (at, ice)));
         }
         effects.remove(0);
@@ -151,13 +156,13 @@ pub fn prepare(
         let rule = source.hit()?;
         let mut definition = source.projectile.clone();
         // Summon birth and trail effects belong to the active scene.
-        definition.birth_effect.bank = 6;
-        definition.trail_effect.bank = 6;
+        definition.bindings.birth_effect.bank = 6;
+        definition.bindings.trail_effect.bank = 6;
         resources.scene_projectile(
             files,
             &definition,
             rule,
-            &recoil,
+            recoil,
             bank,
             &[(0, common), (1, techniques), (2, bank), (6, bank)],
         )
@@ -165,7 +170,7 @@ pub fn prepare(
     let mut contacts = Vec::new();
     for (index, &(tick, row)) in recipe.pulses.iter().enumerate() {
         let projectile = projectile(row)?;
-        let headings: &[f32] = if catalogue == CELSIUS {
+        let headings: &[f32] = if catalogue == TechniqueId::SummonIce {
             &ICE_LANES
         } else {
             &[0.]
@@ -174,12 +179,12 @@ pub fn prepare(
             contacts.push(SummonContact {
                 at: ACTIVE_START + tick + PROJECTILE_VISIT_DELAY,
                 projectile: Arc::clone(&projectile),
-                point: if catalogue == UNDINE {
+                point: if catalogue == TechniqueId::SummonWater {
                     SummonPoint::Arrival(WAVES[index])
                 } else {
                     arrival
                 },
-                heading: if matches!(catalogue, SYLPH | CELSIUS) {
+                heading: if matches!(catalogue, TechniqueId::SummonWind | TechniqueId::SummonIce) {
                     SummonHeading::Captured(heading)
                 } else {
                     SummonHeading::Caster
@@ -187,13 +192,20 @@ pub fn prepare(
             });
         }
     }
-    if matches!(catalogue, LUNA | MAXWELL) {
+    if matches!(
+        catalogue,
+        TechniqueId::SummonLight | TechniqueId::SummonBirth
+    ) {
         ensure!(
             !scene.strike_points.is_empty(),
             "missing summon strike pattern"
         );
         let projectile = projectile(1)?;
-        let (interval, member) = if catalogue == LUNA { (6, 2) } else { (15, 3) };
+        let (interval, member) = if catalogue == TechniqueId::SummonLight {
+            (6, 2)
+        } else {
+            (15, 3)
+        };
         let heading = SummonHeading::Captured(PATTERN_HEADING);
         effects = vec![SummonEffect {
             at: 0,
@@ -215,7 +227,7 @@ pub fn prepare(
                 at: at + PROJECTILE_VISIT_DELAY,
                 projectile: Arc::clone(&projectile),
                 point,
-                heading: if catalogue == LUNA {
+                heading: if catalogue == TechniqueId::SummonLight {
                     SummonHeading::Caster
                 } else {
                     heading
@@ -229,11 +241,11 @@ pub fn prepare(
         .map(|effect| effect.appearance.member)
         .collect();
     resources.effect(scene_effects)?;
-    let entry_effect = resources.effect_member(common, ENTRY_EFFECT)?;
+    let entry_effect = resources.effect_member(common, CommonEffect::SummonEntry.raw())?;
     let summon = PreparedSummon {
         entry: SummonEntryDefinition {
             effect: entry_effect,
-            sound: sound(voice::Sound::Cue(ENTRY_SOUND))?,
+            sound: sound(voice::Sound::from(BattleCue::StoredSpellRelease))?,
         },
         origin: recipe.origin,
         effects,
@@ -244,7 +256,13 @@ pub fn prepare(
         title: recipe.title.into(),
         focus_distance: recipe.focus_distance,
         focus_ticks: recipe.focus_ticks,
-        focus_world: matches!(catalogue, UNDINE | CELSIUS | LUNA | MAXWELL),
+        focus_world: matches!(
+            catalogue,
+            TechniqueId::SummonWater
+                | TechniqueId::SummonIce
+                | TechniqueId::SummonLight
+                | TechniqueId::SummonBirth
+        ),
         blessing: recipe.blessing,
         blessing_radius: BLESSING_RADIUS,
     };
@@ -273,7 +291,7 @@ struct Recipe {
     blessing: SummonBlessing,
 }
 
-fn recipe(catalogue: u16, healing: EffectAppearance) -> Result<Recipe> {
+fn recipe(catalogue: TechniqueId, healing: EffectAppearance) -> Result<Recipe> {
     let direction = |distance| SummonOrigin::TargetDirection {
         height: 0.,
         distance,
@@ -284,7 +302,7 @@ fn recipe(catalogue: u16, healing: EffectAppearance) -> Result<Recipe> {
         direction_threshold: 0.5,
     };
     Ok(match catalogue {
-        EFREET => Recipe {
+        TechniqueId::SummonFire => Recipe {
             title: "-Efreet-",
             lifetime: 315,
             origin: direction(-150.),
@@ -293,7 +311,7 @@ fn recipe(catalogue: u16, healing: EffectAppearance) -> Result<Recipe> {
             focus_ticks: 120,
             blessing: SummonBlessing::Attack(15),
         },
-        UNDINE => Recipe {
+        TechniqueId::SummonWater => Recipe {
             title: "-Undine-",
             lifetime: 385,
             origin: ground(0.),
@@ -305,7 +323,7 @@ fn recipe(catalogue: u16, healing: EffectAppearance) -> Result<Recipe> {
                 effect: healing,
             },
         },
-        SYLPH => Recipe {
+        TechniqueId::SummonWind => Recipe {
             title: "-Sylph-",
             lifetime: 375,
             origin: direction(-150.),
@@ -322,7 +340,7 @@ fn recipe(catalogue: u16, healing: EffectAppearance) -> Result<Recipe> {
             focus_ticks: 150,
             blessing: SummonBlessing::Speed,
         },
-        LUNA => Recipe {
+        TechniqueId::SummonLight => Recipe {
             title: "-Luna-",
             lifetime: 335,
             origin: SummonOrigin::World,
@@ -331,7 +349,7 @@ fn recipe(catalogue: u16, healing: EffectAppearance) -> Result<Recipe> {
             focus_ticks: 130,
             blessing: SummonBlessing::Magic(15),
         },
-        GNOME => Recipe {
+        TechniqueId::SummonEarth => Recipe {
             title: "-Gnome-",
             lifetime: 255,
             origin: ground(0.),
@@ -340,7 +358,7 @@ fn recipe(catalogue: u16, healing: EffectAppearance) -> Result<Recipe> {
             focus_ticks: 120,
             blessing: SummonBlessing::Defense(15),
         },
-        CELSIUS => Recipe {
+        TechniqueId::SummonIce => Recipe {
             title: "-Celsius-",
             lifetime: 310,
             origin: SummonOrigin::World,
@@ -349,7 +367,7 @@ fn recipe(catalogue: u16, healing: EffectAppearance) -> Result<Recipe> {
             focus_ticks: 150,
             blessing: SummonBlessing::Accuracy(15),
         },
-        VOLT => Recipe {
+        TechniqueId::SummonLightning => Recipe {
             title: "-Volt-",
             lifetime: 315,
             origin: ground(300.),
@@ -358,7 +376,7 @@ fn recipe(catalogue: u16, healing: EffectAppearance) -> Result<Recipe> {
             focus_ticks: 120,
             blessing: SummonBlessing::PhysicalProtection,
         },
-        SHADOW => Recipe {
+        TechniqueId::SummonDarkness => Recipe {
             title: "-Shadow-",
             lifetime: 330,
             origin: direction(-200.),
@@ -367,7 +385,7 @@ fn recipe(catalogue: u16, healing: EffectAppearance) -> Result<Recipe> {
             focus_ticks: 120,
             blessing: SummonBlessing::MagicalProtection,
         },
-        ORIGIN => Recipe {
+        TechniqueId::SummonOrigin => Recipe {
             title: "-Origin-",
             lifetime: 315,
             origin: direction(-400.),
@@ -376,7 +394,7 @@ fn recipe(catalogue: u16, healing: EffectAppearance) -> Result<Recipe> {
             focus_ticks: 120,
             blessing: SummonBlessing::AttackDefense(10),
         },
-        MAXWELL => Recipe {
+        TechniqueId::SummonBirth => Recipe {
             title: "-Maxwell-",
             lifetime: 445,
             origin: SummonOrigin::World,
