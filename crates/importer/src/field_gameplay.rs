@@ -48,6 +48,7 @@ pub(crate) fn prepare(id: usize, bytes: &[u8]) -> Result<Cow<'_, [u8]>> {
         Some(FieldId::Meltokio0377) => place_castle_wood,
         Some(FieldId::ToizeValleyMine0413) => reset_boulder_attempt,
         Some(FieldId::Luin0448) => separate_sheena_introduction,
+        Some(FieldId::GaoracchiaForest0515) => separate_hidden_enemy_from_sword_dancer,
         Some(FieldId::Niflheim0524) => adjust_niflheim,
         _ => return Ok(Cow::Borrowed(bytes)),
     };
@@ -65,6 +66,30 @@ fn header(bytes: &[u8]) -> Result<symphonia_script::scenario::Header> {
         "invalid gameplay correction code range"
     );
     Ok(header)
+}
+
+/// Give the enemy behind the bush its own ID so winning its battle leaves Sword Dancer available.
+fn separate_hidden_enemy_from_sword_dancer(bytes: &[u8]) -> Result<Vec<u8>> {
+    const ENEMY_ID: usize = 0x1b46;
+    const SPAWN: usize = 0x1bb2;
+    let header = header(bytes)?;
+    ensure!(
+        header.code_base() <= ENEMY_ID && SPAWN + 2 <= header.auxiliary_offset(),
+        "hidden enemy spawn lies outside script code"
+    );
+    expect_words(
+        bytes,
+        ENEMY_ID,
+        &[20, 0x3000, 0x4000, 123, 0x3000, 0x4000, 46],
+    )?;
+    expect_words(
+        bytes,
+        SPAWN,
+        &[0x2000 | symphonia_script::NativeCall::SpawnEnemyActor as u16],
+    )?;
+    let mut corrected = bytes.to_vec();
+    corrected[ENEMY_ID..ENEMY_ID + 2].copy_from_slice(&21_u16.to_be_bytes());
+    Ok(corrected)
 }
 
 /// Both answers to the truce offer can join a second spoken sentence onto an
