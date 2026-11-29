@@ -333,19 +333,29 @@ impl Battle {
             self.advance_ai_approach(actor)?;
             approach = self.runtime[index].task().approach().unwrap();
         }
-        if self.pending_technique(actor) == Some(approach.action)
-            && let Some(target) = self.pending_technique_target(actor)
+        let command = self
+            .queued_technique(actor)
+            .filter(|pending| pending.action == approach.action);
+        let support_command = command.filter(|_| {
+            self.prepared
+                .technique(actor, approach.action)
+                .is_some_and(|row| row.capabilities.target != crate::TechniqueTarget::Enemy)
+        });
+        let explicit_target = command.and_then(|pending| pending.target);
+        if explicit_target
+            .is_some_and(|target| !self.technique_target_eligible(actor, approach.action, target))
         {
-            if !self.technique_target_eligible(actor, approach.action, target) {
-                self.clear_technique_command(actor);
-                self.cancel_approach(index);
-                return Ok(false);
-            }
-            approach.target = target;
-        } else if let Some(target) = self
-            .target(actor)
-            .filter(|target| self.target_available(actor, *target))
-        {
+            self.clear_technique_command(actor);
+            self.cancel_approach(index);
+            return Ok(false);
+        }
+        let movement_target = explicit_target
+            .filter(|_| support_command.is_none())
+            .or_else(|| {
+                self.target(actor)
+                    .filter(|target| self.target_available(actor, *target))
+            });
+        if let Some(target) = movement_target {
             approach.target = target;
         }
         if !self.actors[approach.target.index()].available() {
@@ -533,6 +543,15 @@ impl Battle {
                 approach.retreating = false;
                 self.set_task(index, ActorTask::Approach(approach));
                 return Ok(true);
+            }
+            if let Some(command) = support_command {
+                // The approach can predate the shortcut and even the switch to Auto.
+                let Some(target) = self.resolve_queued_target(actor, command)? else {
+                    self.clear_technique_command(actor);
+                    self.cancel_approach(index);
+                    return Ok(false);
+                };
+                approach.action_target = Some(target);
             }
             self.set_task(index, ActorTask::None);
             let request = ActionRequest {

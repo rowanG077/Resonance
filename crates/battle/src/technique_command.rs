@@ -358,37 +358,29 @@ impl Battle {
             }
     }
 
-    /// Current membership selects from the actor's immutable action capacity.
-
-    pub fn pending_technique(&self, actor: ActorId) -> Option<crate::ActionKey> {
-        Some(
-            self.runtime
-                .get(actor.index())?
-                .control
-                .as_ref()?
-                .queued_technique?
-                .action,
-        )
-    }
-
-    pub fn pending_technique_issuer(&self, actor: ActorId) -> Option<crate::ControllerPort> {
+    pub(crate) fn queued_technique(
+        &self,
+        actor: ActorId,
+    ) -> Option<crate::control::PendingTechnique> {
         self.runtime
             .get(actor.index())?
             .control
             .as_ref()?
-            .queued_technique?
-            .issuer
+            .queued_technique
+    }
+
+    pub fn pending_technique(&self, actor: ActorId) -> Option<crate::ActionKey> {
+        Some(self.queued_technique(actor)?.action)
+    }
+
+    pub fn pending_technique_issuer(&self, actor: ActorId) -> Option<crate::ControllerPort> {
+        self.queued_technique(actor)?.issuer
     }
 
     /// Target retained by an explicit Tech command, kept separate from the
     /// actor's ordinary decision target until the command is released.
     pub fn pending_technique_target(&self, actor: ActorId) -> Option<ActorId> {
-        self.runtime
-            .get(actor.index())?
-            .control
-            .as_ref()?
-            .queued_technique?
-            .target
+        self.queued_technique(actor)?.target
     }
 
     pub(crate) fn clear_technique_command(&mut self, actor: ActorId) {
@@ -410,6 +402,41 @@ impl Battle {
         }
     }
 
+    pub(crate) fn resolve_queued_target(
+        &mut self,
+        actor: ActorId,
+        command: crate::control::PendingTechnique,
+    ) -> Result<Option<ActorId>> {
+        if let Some(target) = command.target {
+            return Ok(Some(target));
+        }
+        let action = command.action;
+        let Some(row) = self.prepared.technique(actor, action) else {
+            return Ok(None);
+        };
+        if row.capabilities.target == TechniqueTarget::Enemy {
+            let policy = self
+                .companion_policy(actor)
+                .context("actor has no companion policy")?
+                .target;
+            return self.decision_target(actor, policy);
+        }
+        let mut eligible = self.actors.iter().enumerate().filter(|(index, _)| {
+            self.technique_target_eligible(actor, action, ActorId(*index as u8))
+        });
+        let recipient = if row.capabilities.revives {
+            eligible.next()
+        } else {
+            eligible.min_by_key(|(_, candidate)| {
+                (
+                    candidate.hp_percent(),
+                    std::cmp::Reverse(candidate.control_slot.index()),
+                )
+            })
+        };
+        Ok(recipient.map(|(index, _)| ActorId(index as u8)))
+    }
+
     pub(crate) fn request_queued_technique(
         &mut self,
         actor: ActorId,
@@ -419,41 +446,15 @@ impl Battle {
         if self.actors[index].control != Control::Auto || !self.decision_ready(actor) {
             return Ok(false);
         }
-        let Some(control) = self.runtime[index].control.as_ref() else {
-            return Ok(false);
-        };
-        let Some(pending) = control.queued_technique else {
+        let Some(pending) = self.queued_technique(actor) else {
             return Ok(false);
         };
         let action = pending.action;
         let Some(binding) = self.learned_technique(actor, action) else {
             return Ok(false);
         };
-        let target = if let Some(target) = pending.target {
-            target
-        } else if binding.capabilities.target == TechniqueTarget::Enemy {
-            let policy = self
-                .companion_policy(actor)
-                .context("actor has no companion policy")?
-                .target;
-            let Some(target) = self.decision_target(actor, policy)? else {
-                return Ok(false);
-            };
-            target
-        } else {
-            let target = self
-                .actors
-                .iter()
-                .enumerate()
-                .filter(|(index, _)| {
-                    self.technique_target_eligible(actor, action, ActorId(*index as u8))
-                })
-                .min_by_key(|(_, candidate)| candidate.hp_percent())
-                .map(|(index, _)| ActorId(index as u8));
-            let Some(target) = target else {
-                return Ok(false);
-            };
-            target
+        let Some(target) = self.resolve_queued_target(actor, pending)? else {
+            return Ok(false);
         };
         if !self.technique_target_eligible(actor, action, target) {
             self.clear_technique_command(actor);
@@ -516,11 +517,7 @@ impl Battle {
         let Some(action) = self.pending_technique(actor) else {
             return Ok(None);
         };
-        if !self.technique_ready(actor, action)
-            || self.prepared.actions.get(action).is_some_and(|definition| {
-                matches!(&definition.execution, crate::ActionExecution::Casting(_))
-            })
-        {
+        if !self.technique_ready(actor, action) || self.prepared.casting(action).is_some() {
             return Ok(Some(false));
         }
         Ok(Some(self.queue_companion_chain(actor, action)?))
@@ -556,16 +553,8 @@ impl Battle {
             return Ok(());
         }
         if self.with_command_cues(cues, |battle| {
-            battle.queue_technique_from(actor, binding, owner)
+            battle.queue_technique_command(actor, binding, None, owner)
         })? {
-            self.runtime[actor.index()]
-                .control
-                .as_mut()
-                .unwrap()
-                .queued_technique
-                .as_mut()
-                .unwrap()
-                .target = None;
             let count = &mut self.ledger.achievements[owner.index()].assist_commands;
             *count = count.saturating_add(1).min(10);
         }
