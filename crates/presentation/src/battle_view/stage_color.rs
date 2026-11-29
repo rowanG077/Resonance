@@ -80,9 +80,15 @@ impl State {
         }
     }
 
-    pub fn advance(&mut self, clock: BattleClock, cues: &[Cue]) {
+    pub fn advance(&mut self, clock: BattleClock, mut cues: &[Cue]) {
         if clock.feedback_paused() {
             return;
+        }
+        if let Some(reset) = cues.iter().rposition(|cue| *cue == Cue::ClearStageTint) {
+            // Unison cuts to neutral lighting before scenery resumes its usual color step.
+            *self = Self::new(self.original);
+            self.color[..3].fill(64);
+            cues = &cues[reset + 1..];
         }
         for cue in cues {
             if let Cue::InitializedStageTint { tint, step } = cue {
@@ -217,5 +223,37 @@ mod tests {
             state.advance(BattleClock::Running, &[]);
         }
         assert_eq!(state.color(), [8, 64, 64, 127]);
+    }
+
+    #[test]
+    fn unison_scene_clears_spell_lighting_before_the_new_tech_tint() {
+        let arena = [61, 62, 63, 127];
+        let mut state = State::new(arena);
+        let spell = StageTint {
+            color: [24, 20, 20],
+            duration: 210,
+        };
+        let selected = StageTint {
+            color: [58, 60, 61],
+            duration: 10,
+        };
+        state.advance(BattleClock::Running, &[Cue::StageTint(spell)]);
+        state.advance(BattleClock::Running, &[]);
+        assert_eq!(state.color(), [57, 58, 59, 127]);
+        state.advance(
+            BattleClock::Running,
+            &[
+                Cue::StageTint(spell),
+                Cue::ClearStageTint,
+                Cue::StageTint(selected),
+            ],
+        );
+        assert_eq!(state.color(), [62, 62, 63, 127]);
+        state.advance(BattleClock::Running, &[]);
+        assert_eq!(state.color(), [58, 60, 61, 127]);
+        state.advance(BattleClock::Running, &[Cue::ClearStageTint]);
+        assert_eq!(state.color(), [62, 62, 63, 127]);
+        state.advance(BattleClock::Running, &[]);
+        assert_eq!(state.color(), arena);
     }
 }

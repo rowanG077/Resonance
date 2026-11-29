@@ -394,6 +394,8 @@ pub enum Cue {
     EffectDuringPause(crate::EffectRequest),
     /// Scene-owned scenery tint; its timer is independent of the released spell.
     StageTint(crate::StageTint),
+    /// Clear scene lighting to neutral before the next scene starts.
+    ClearStageTint,
     /// Apply an entrance tint before this update’s scenery color step.
     InitializedStageTint {
         tint: crate::StageTint,
