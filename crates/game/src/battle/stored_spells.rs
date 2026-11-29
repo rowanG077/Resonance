@@ -1,51 +1,59 @@
 //! Stored spells share scene preparation and independent release timing.
-use super::{ActionResources, EffectResource, recoil};
+use super::{ActionResources, EffectResource, encounter::EncounterScene, recoil};
 use anyhow::{Context, Result};
 use resonance_battle::{PreparedSpell, SpellOrigin};
 use resonance_content::{battle_scene, prepared::Files};
-use std::sync::Arc;
+use std::{collections::BTreeMap, sync::Arc};
+use symphonia_constants::{BattleSequenceId, TechniqueId};
 
-pub const ANGEL_FEATHERS: u16 = 56;
-pub const ERUPTION: u16 = 67;
-pub const STALAGMITE: u16 = 75;
-pub const GRAVE: u16 = 77;
-pub const SCENES: [(u16, u16); 36] = [
-    (super::corrine::CORRINE, super::corrine::SCENE),
-    (super::corrine::HEART, super::corrine::SCENE),
-    (super::ground_pulse::SPREAD, 201),
-    (super::aqua_laser::CATALOGUE, 203),
-    (super::ground_pulse::AIR_THRUST, 209),
-    (super::ground_pulse::CYCLONE, 210),
-    (super::ground_pulse::AIR_BLADE, 211),
-    (super::ground_pulse::GROUND_DASHER, 214),
-    (super::ground_pulse::GRAVITY_WELL, 228),
-    (super::ground_pulse::RAGING_MIST, 223),
-    (super::prism::CATALOGUE, 232),
-    (super::lance::CATALOGUE, 283),
-    (super::lance::HOLY_LANCE, 253),
-    (super::stored_recovery::HEAL, 238),
-    (super::stored_recovery::CURE, 257),
-    (super::stored_recovery::ACID_RAIN, 265),
-    (102, 240),
-    (103, 241),
-    (105, 243),
-    (106, 244),
-    (108, 246),
-    (109, 247),
-    (111, 249),
-    (112, 250),
-    (117, 255),
-    (118, 256),
-    (120, 258),
-    (121, 259),
-    (122, 260),
-    (123, 261),
-    (super::photon::CATALOGUE, 251),
-    (ANGEL_FEATHERS, 267),
-    (ERUPTION, 205),
-    (STALAGMITE, 213),
-    (GRAVE, 215),
-    (super::nurse::CATALOGUE, 237),
+const SCENES: [(TechniqueId, BattleSequenceId); 41] = [
+    (
+        TechniqueId::SummonCorrine,
+        BattleSequenceId::SummonCorrineAndSummonHeart,
+    ),
+    (
+        TechniqueId::SummonHeart,
+        BattleSequenceId::SummonCorrineAndSummonHeart,
+    ),
+    (TechniqueId::Spread, BattleSequenceId::Spread),
+    (TechniqueId::TidalWave, BattleSequenceId::TidalWave),
+    (TechniqueId::DreadedWave, BattleSequenceId::DreadedWave),
+    (TechniqueId::Atlas, BattleSequenceId::Atlas),
+    (TechniqueId::EarthBite, BattleSequenceId::EarthBite),
+    (TechniqueId::DarkSphere, BattleSequenceId::DarkSphere),
+    (TechniqueId::AquaLaser, BattleSequenceId::AquaLaser),
+    (TechniqueId::AirThrustGenis, BattleSequenceId::AirThrust),
+    (TechniqueId::Cyclone, BattleSequenceId::Cyclone),
+    (TechniqueId::AirBlade, BattleSequenceId::AirBlade),
+    (TechniqueId::GroundDasher, BattleSequenceId::GroundDasher),
+    (TechniqueId::GravityWell, BattleSequenceId::GravityWell),
+    (TechniqueId::RagingMist, BattleSequenceId::RagingMist),
+    (TechniqueId::PrismSword, BattleSequenceId::PrismSword),
+    (TechniqueId::BloodyLance, BattleSequenceId::BloodyLance),
+    (TechniqueId::HolyLance, BattleSequenceId::HolyLance),
+    (TechniqueId::Heal, BattleSequenceId::Heal),
+    (TechniqueId::Cure, BattleSequenceId::Cure),
+    (TechniqueId::AcidRain, BattleSequenceId::AcidRain),
+    (TechniqueId::Purify, BattleSequenceId::Purify),
+    (TechniqueId::Restore, BattleSequenceId::Restore),
+    (TechniqueId::Nullify, BattleSequenceId::Nullify),
+    (TechniqueId::AntiMagic, BattleSequenceId::AntiMagic),
+    (TechniqueId::Acuteness, BattleSequenceId::Acuteness),
+    (TechniqueId::Keenness, BattleSequenceId::Keenness),
+    (TechniqueId::FieldBarrier, BattleSequenceId::FieldBarrier),
+    (TechniqueId::Permaguard, BattleSequenceId::Permaguard),
+    (TechniqueId::HealingStream, BattleSequenceId::HealingStream),
+    (TechniqueId::HealingWind, BattleSequenceId::HealingWind),
+    (TechniqueId::HealingCircle, BattleSequenceId::HealingCircle),
+    (TechniqueId::Resurrection, BattleSequenceId::Resurrection),
+    (TechniqueId::Revitalize, BattleSequenceId::Revitalize),
+    (TechniqueId::Revive, BattleSequenceId::Revive),
+    (TechniqueId::Photon, BattleSequenceId::Photon),
+    (TechniqueId::AngelFeathers, BattleSequenceId::AngelFeathers),
+    (TechniqueId::EruptionGenis, BattleSequenceId::Eruption),
+    (TechniqueId::Stalagmite, BattleSequenceId::Stalagmite),
+    (TechniqueId::GraveGenis, BattleSequenceId::Grave),
+    (TechniqueId::Nurse, BattleSequenceId::Nurse),
 ];
 pub const TRANSITION_TICKS: u16 = 60;
 // Initialization follows the transition; active age zero follows initialization.
@@ -98,167 +106,140 @@ impl ActionResources {
     }
 }
 
+impl EncounterScene<EffectResource> {
+    /// Spell callbacks can launch the same projectile repeatedly. Resolve each
+    /// row and hit variant once; individual launches retain their own timing.
+    pub(super) fn scheduled_projectiles(
+        &self,
+        files: &Files,
+        recoil: &recoil::Parameters,
+        resources: &mut ActionResources,
+        contacts: impl Iterator<Item = (u16, usize, Option<usize>)>,
+        banks: &[(u8, &EffectResource)],
+    ) -> Result<Vec<resonance_battle::SpellProjectile>> {
+        use std::collections::btree_map::Entry;
+        let mut definitions = BTreeMap::new();
+        contacts
+            .map(|(tick, row, variant)| {
+                let definition = match definitions.entry((row, variant)) {
+                    Entry::Occupied(entry) => entry.into_mut(),
+                    Entry::Vacant(entry) => {
+                        let source = self
+                            .choreography
+                            .projectiles
+                            .get(row)
+                            .with_context(|| format!("missing spell projectile {row}"))?;
+                        let hit = match variant {
+                            Some(index) => source.hit_variant(index)?,
+                            None => source.hit()?,
+                        };
+                        entry.insert(resources.scene_projectile(
+                            files,
+                            &source.projectile,
+                            hit,
+                            recoil,
+                            &self.bank,
+                            banks,
+                        )?)
+                    }
+                };
+                Ok(resonance_battle::SpellProjectile::new(
+                    TRANSITION_TICKS + ACTIVE_START_TICKS + tick + CONTACT_INITIALIZATION_TICKS,
+                    Arc::clone(definition),
+                ))
+            })
+            .collect()
+    }
+}
+
 pub fn scene(catalogue: u16) -> Option<u16> {
-    let catalogue = canonical(catalogue);
+    let catalogue = canonical(TechniqueId::try_from(catalogue).ok()?);
     SCENES
         .iter()
         .chain(&super::elemental_spells::SCENES)
-        .chain(&super::advanced_ground_spells::SCENES)
         .chain(&super::colette_spells::SCENES)
-        .find_map(|&(key, scene)| (key == catalogue).then_some(scene))
+        .find_map(|&(key, scene)| (key == catalogue).then_some(scene.raw()))
 }
 
-fn canonical(catalogue: u16) -> u16 {
+fn canonical(catalogue: TechniqueId) -> TechniqueId {
     match catalogue {
-        super::ground_pulse::KNIGHT_AIR_THRUST => super::ground_pulse::AIR_THRUST,
-        214 => ERUPTION,
-        218 => GRAVE,
-        252 => super::colette_spells::JUDGMENT,
+        TechniqueId::AirThrustZelosAndKratos => TechniqueId::AirThrustGenis,
+        TechniqueId::EruptionZelosAndKratos => TechniqueId::EruptionGenis,
+        TechniqueId::GraveZelosAndKratos => TechniqueId::GraveGenis,
+        TechniqueId::JudgmentKratos => TechniqueId::JudgmentColetteAndZelos,
         _ => catalogue,
     }
 }
 
 pub fn prepare(
     files: &Files,
+    recoil: &recoil::Parameters,
     catalogue: u16,
-    bank: &EffectResource,
+    selected: &EncounterScene<EffectResource>,
     common: &EffectResource,
     techniques: &EffectResource,
     resources: &mut ActionResources,
 ) -> Result<PreparedSpell> {
-    let catalogue = canonical(catalogue);
-    let scene_id = scene(catalogue).context("unknown ground spell")?;
-    let scene =
-        battle_scene::document::load(files, battle_scene::document::Kind::Technique, scene_id)?;
+    let catalogue = canonical(TechniqueId::try_from(catalogue)?);
+    let scene = selected.choreography.as_ref();
+    let bank = &selected.bank;
     scene.validate()?;
     if let Some(recipe) = &scene.spell_recipe {
-        return super::pattern_spells::prepare(files, &scene, recipe, bank, resources);
+        return super::pattern_spells::prepare(files, recoil, selected, recipe, resources);
     }
     if super::colette_spells::SCENES
         .iter()
         .any(|&(key, _)| key == catalogue)
     {
-        return super::colette_spells::prepare(files, catalogue, &scene, bank, resources);
+        return super::colette_spells::prepare(files, recoil, catalogue, scene, bank, resources);
     }
-    if matches!(catalogue, super::corrine::CORRINE | super::corrine::HEART) {
-        return super::corrine::prepare(files, &scene, bank, common, techniques, resources);
+    if matches!(
+        catalogue,
+        TechniqueId::SummonCorrine | TechniqueId::SummonHeart
+    ) {
+        return super::corrine::prepare(files, recoil, scene, bank, common, techniques, resources);
     }
     if super::elemental_spells::SCENES
         .iter()
         .any(|&(key, _)| key == catalogue)
     {
-        return super::elemental_spells::prepare(files, catalogue, &scene, bank, resources);
+        return super::elemental_spells::prepare(files, recoil, catalogue, selected, resources);
     }
-    if super::advanced_ground_spells::SCENES
-        .iter()
-        .any(|&(key, _)| key == catalogue)
-    {
-        return super::advanced_ground_spells::prepare(files, catalogue, &scene, bank, resources);
-    }
-    if catalogue == super::aqua_laser::CATALOGUE {
-        return super::aqua_laser::prepare(files, &scene, bank, resources);
-    }
-    if catalogue == super::nurse::CATALOGUE {
-        return super::nurse::prepare(&scene, bank, resources);
+    if catalogue == TechniqueId::Nurse {
+        return super::nurse::prepare(scene, bank, resources);
     }
     if matches!(
         catalogue,
-        super::stored_recovery::HEAL
-            | super::stored_recovery::CURE
-            | super::stored_recovery::ACID_RAIN
-            | 102
-            | 103
-            | 105
-            | 106
-            | 108
-            | 109
-            | 111
-            | 112
-            | 117
-            | 118
-            | 120..=123
+        TechniqueId::Heal
+            | TechniqueId::Cure
+            | TechniqueId::AcidRain
+            | TechniqueId::Purify
+            | TechniqueId::Restore
+            | TechniqueId::Nullify
+            | TechniqueId::AntiMagic
+            | TechniqueId::Acuteness
+            | TechniqueId::Keenness
+            | TechniqueId::FieldBarrier
+            | TechniqueId::Permaguard
+            | TechniqueId::HealingStream
+            | TechniqueId::HealingWind
+            | TechniqueId::HealingCircle
+            | TechniqueId::Resurrection
+            | TechniqueId::Revitalize
+            | TechniqueId::Revive
     ) {
-        return super::stored_recovery::prepare(catalogue, &scene, bank, techniques, resources);
+        return super::stored_recovery::prepare(catalogue, scene, bank, techniques, resources);
     }
-    if catalogue == super::photon::CATALOGUE {
-        return super::photon::prepare(files, &scene, bank, resources);
+    if catalogue == TechniqueId::PrismSword {
+        return super::prism::prepare(files, recoil, scene, bank, resources);
     }
-    if catalogue == super::prism::CATALOGUE {
-        return super::prism::prepare(files, &scene, bank, resources);
+    if matches!(catalogue, TechniqueId::BloodyLance | TechniqueId::HolyLance) {
+        return super::lance::prepare(files, recoil, scene, bank, resources);
     }
-    if matches!(
-        catalogue,
-        super::lance::CATALOGUE | super::lance::HOLY_LANCE
-    ) {
-        return super::lance::prepare(files, &scene, bank, resources);
+    if catalogue == TechniqueId::AngelFeathers {
+        return angel_feathers(files, scene, bank, resources, recoil);
     }
-    if matches!(
-        catalogue,
-        super::ground_pulse::SPREAD
-            | super::ground_pulse::AIR_THRUST
-            | super::ground_pulse::KNIGHT_AIR_THRUST
-            | super::ground_pulse::CYCLONE
-            | super::ground_pulse::AIR_BLADE
-            | super::ground_pulse::GROUND_DASHER
-            | super::ground_pulse::GRAVITY_WELL
-            | super::ground_pulse::RAGING_MIST
-    ) {
-        return super::ground_pulse::prepare(files, catalogue, &scene, bank, resources);
-    }
-    let recoil = recoil::Parameters::load(files)?;
-    if catalogue == ANGEL_FEATHERS {
-        return angel_feathers(files, &scene, bank, resources, &recoil);
-    }
-    let (lifetime, schedule): (_, &[(u16, usize, usize)]) = match catalogue {
-        ERUPTION => (210, &[(30, 2, 0), (60, 3, 1), (90, 2, 0)]),
-        STALAGMITE => (245, &[(44, 0, 0), (60, 1, 1), (90, 2, 2)]),
-        GRAVE => (
-            215,
-            &[(34, 0, 0), (78, 1, 1), (88, 1, 1), (98, 1, 1), (108, 1, 1)],
-        ),
-        _ => unreachable!(),
-    };
-    let mut projectiles = Vec::new();
-    for &(at, row, rule_index) in schedule {
-        let source = scene
-            .projectiles
-            .get(row)
-            .context("missing ground spell pulse")?;
-        let rule = source.hit_variant(rule_index)?;
-        let projectile = resources.scene_projectile(
-            files,
-            &source.projectile,
-            rule,
-            &recoil,
-            bank,
-            &[(0, bank)],
-        )?;
-        projectiles.push(resonance_battle::SpellProjectile::new(
-            TRANSITION_TICKS + ACTIVE_START_TICKS + at + CONTACT_INITIALIZATION_TICKS,
-            projectile,
-        ));
-    }
-    let startup = resources.effect_member(bank, 1)?;
-    Ok(PreparedSpell {
-        projectiles,
-        startup: Some((
-            TRANSITION_TICKS + 1,
-            if matches!(catalogue, ERUPTION | STALAGMITE) {
-                resonance_battle::SpellStartup::DeferredEffect(startup)
-            } else {
-                resonance_battle::SpellStartup::Effect(startup)
-            },
-        )),
-        ..scene_spell(
-            &scene,
-            match catalogue {
-                ERUPTION | STALAGMITE => SpellOrigin::SceneGround { toward_caster: 1. },
-                GRAVE => SpellOrigin::GroundAtRelease { toward_caster: 1. },
-                _ => SpellOrigin::TargetGround,
-            },
-            lifetime,
-        )?
-    })
+    super::ground_pulse::prepare(files, recoil, catalogue, selected, resources)
 }
 
 fn angel_feathers(
