@@ -4009,6 +4009,36 @@ fn confirmed_polygons_preserve_their_coordinates_and_transition_hints() {
 }
 
 #[test]
+fn a_full_trigger_table_keeps_running_and_accepts_new_triggers_after_removal() {
+    let mut code = Vec::new();
+    for _ in 0..199 {
+        native(
+            &mut code,
+            Call::CreateCircleTrigger,
+            &[6001, 0, 0, 0, 300, 200],
+        );
+    }
+    code.extend(script(&[
+        (Call::CreateCircleTrigger, &[6002, 10, 0, 0, 40, 80]),
+        (Call::CreateCircleTrigger, &[6003, 20, 0, 0, 40, 80]),
+        (Call::RemoveTouchTriggers, &[6001]),
+        (Call::CreateCircleTrigger, &[6004, 30, 0, 0, 40, 80]),
+    ]));
+    let events = runtime(
+        program(&code, &[0x20ff]),
+        Default::default(),
+        Default::default(),
+    );
+    let keys: Vec<_> = events
+        .world
+        .triggers
+        .iter()
+        .map(|trigger| trigger.key)
+        .collect();
+    assert_eq!(keys, [6002, 6004]);
+}
+
+#[test]
 fn touch_metadata_updates_the_first_touch_shape_without_changing_activation() {
     let code = script(&[
         (
