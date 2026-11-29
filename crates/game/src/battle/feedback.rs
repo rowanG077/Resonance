@@ -55,7 +55,7 @@ impl CastingFeedback {
     pub fn notice_duration(&self) -> u16 {
         const RESIDENT_SPELL_TICKS: u16 = 90;
         const STORED_SPELL_TICKS: u16 = 315;
-        if super::stored_spells::scene(self.catalogue.0).is_some() {
+        if self.opening_effect.is_some() {
             STORED_SPELL_TICKS
         } else {
             RESIDENT_SPELL_TICKS
