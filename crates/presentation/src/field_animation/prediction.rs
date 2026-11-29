@@ -74,6 +74,7 @@ pub(crate) fn prepare(
         Option<&crate::secondary_motion::Rig>,
     )>,
     helper: Helper,
+    attachments: crate::field_pose::AttachedActors,
 ) {
     let _timer = crate::performance::smoothing_profile::Timer::start(1);
     if prediction.field().is_none() || prediction.poses().is_some() {
@@ -92,24 +93,72 @@ pub(crate) fn prepare(
     let result = prediction.scratch(|next, _| {
         let mut output = Vec::new();
         let world = &next.events.world;
-        for (root, part, rig, secondary) in &rigs {
-            let Some(current) = state.get().events.world.field_model_actor(part.actor) else {
-                continue;
-            };
-            let Some(actor) = world.field_model_actor(part.actor) else {
-                continue;
-            };
+        let current_world = &state.get().events.world;
+        let endpoints = |part: &ActorPart| {
+            let current = current_world.field_model_actor(part.actor)?;
+            let actor = world.field_model_actor(part.actor)?;
             if !part.prepared || !crate::field_view::prediction::continuous_pose(current, actor) {
-                continue;
+                return None;
             }
-            // Echo slots shift when an older echo expires. Keep this draw's
-            // snapshot while advancing its age; never morph it into its neighbor.
-            let echo = current.wings.as_ref().and_then(|w| {
-                w.layer(part.pass, state.get().events.world.effect_tick)
-                    .echo
-            });
-            let target_root =
+            // Echo slots can shift when the oldest expires. Keep this draw's snapshot.
+            let echo = current
+                .wings
+                .as_ref()
+                .and_then(|w| w.layer(part.pass, current_world.effect_tick).echo);
+            let root =
                 crate::field_view::actor_transform(actor, part.actor, part.pass, world, echo);
+            Some((current, actor, echo, root))
+        };
+        let mut samples = BTreeMap::new();
+        let frames = if rigs.iter().any(|(_, part, _, secondary)| {
+            secondary.is_some()
+                && world
+                    .field_model_actor(part.actor)
+                    .is_some_and(|a| a.attachment.is_some())
+        }) {
+            // The draw keeps its current attachment through a discontinuous handoff.
+            attachments.carrier_frames(
+                current_world,
+                |root, part| {
+                    endpoints(part)
+                        .map(|(_, _, _, t)| t.into())
+                        .or_else(|| helper.local(root).ok())
+                },
+                |owner, bone, parents| {
+                    let (_, part, rig, _) = rigs.get(owner).ok()?;
+                    let Some((current, actor, echo, root)) = endpoints(part) else {
+                        return helper.global_with(bone, parents, None).ok();
+                    };
+                    let placed = parents.get(&owner).copied().unwrap_or_else(|| root.into());
+                    if let Some(rig) = rig.filter(|_| !current.animation_culled) {
+                        let (locals, adjustments, _) = samples.entry(owner).or_insert_with(|| {
+                            rig.next_pose(
+                                part,
+                                &art.models[&part.resource][part.part],
+                                actor,
+                                world,
+                                echo,
+                                camera,
+                            )
+                        });
+                        locals.insert(owner, placed);
+                        helper
+                            .predicted_global(bone, locals, adjustments, &BTreeMap::new(), None)
+                            .ok()
+                    } else {
+                        helper
+                            .global_with(bone, &BTreeMap::from([(owner, placed)]), None)
+                            .ok()
+                    }
+                },
+            )
+        } else {
+            BTreeMap::new()
+        };
+        for (root, part, rig, secondary) in &rigs {
+            let Some((current, actor, echo, target_root)) = endpoints(part) else {
+                continue;
+            };
             if let Ok(current_root) = helper.local(root) {
                 output.push(PoseEndpoint {
                     entity: root,
@@ -125,8 +174,9 @@ pub(crate) fn prepare(
             if model.spec.outline_color.is_some() {
                 continue;
             }
-            let (mut locals, adjustments, animated_roots) =
-                rig.next_pose(part, model, actor, world, echo, camera);
+            let (mut locals, adjustments, animated_roots) = samples
+                .remove(&root)
+                .unwrap_or_else(|| rig.next_pose(part, model, actor, world, echo, camera));
             locals.insert(root, target_root.into());
             let empty = BTreeMap::new();
             let mut future_cache = bevy::ecs::entity::EntityHashMap::default();
@@ -136,8 +186,8 @@ pub(crate) fn prepare(
                 && let Some(pose) = secondary.predict(
                     actor,
                     world,
-                    world.tick,
                     target_root.scale,
+                    frames.get(&root).copied(),
                     &animated_roots,
                     |entity| {
                         Some((
