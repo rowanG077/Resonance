@@ -1,12 +1,12 @@
 //! A result meal is a game transaction; notices display its completed outcome.
 use super::{Candidate, ResultNotice};
-use crate::battle::party::Character;
 use anyhow::{Context, Result, ensure};
 use resonance_battle::{Battle, BattlePhase, Side};
+use resonance_content::characters::Key as CharacterKey;
 
 struct Reload {
     actor: resonance_battle::ActorId,
-    character: Character,
+    character: CharacterKey,
     max_hp: i32,
     max_tp: u16,
     conditions: resonance_battle::conditions::Conditions,
@@ -26,16 +26,18 @@ impl Candidate {
 
         let mut party = self.snapshot_party(battle)?;
         let mut random = self.gameplay_random;
-        let recipe = party.cooking.recipe;
+        let Some(recipe) = party.cooking.recipe.clone() else {
+            return Ok(());
+        };
         let Ok(meal) = party.cook(&self.menus, || random.next_u32()) else {
             return Ok(());
         };
-        let character = Character::from_index(usize::from(party.cooking.chef))?;
+        let character = party.cooking.chef.clone();
         let reloads = self
             .setup
             .actors
             .iter()
-            .map(|&(actor, character)| {
+            .map(|(actor, character)| {
                 let live = battle
                     .actors()
                     .get(actor.index())
@@ -44,8 +46,14 @@ impl Candidate {
                     live.side == Side::Party,
                     "cooking actor is not a party member"
                 );
-                let member = &party.members[character.index()];
-                let loadout = super::super::party::loadout(&self.menus, member, character)?;
+                let member = party
+                    .member(character)
+                    .context("cooking owner is missing")?;
+                let loadout = super::super::party::loadout(
+                    &self.menus,
+                    member,
+                    self.native_role(character)?,
+                )?;
                 let max_hp = loadout.attributes.max_hp;
                 let max_tp = loadout.attributes.max_tp;
                 let [base_hp, base_tp] = member.maximum_vitals();
@@ -65,8 +73,8 @@ impl Candidate {
                     loadout.attributes.recovery.boost,
                 )?;
                 Ok(Reload {
-                    actor,
-                    character,
+                    actor: *actor,
+                    character: character.clone(),
                     max_hp,
                     max_tp,
                     conditions,
@@ -75,7 +83,9 @@ impl Candidate {
             })
             .collect::<Result<Vec<_>>>()?;
         for reload in reloads {
-            let member = &party.members[reload.character.index()];
+            let member = party
+                .member(&reload.character)
+                .context("cooking owner is missing")?;
             battle.refresh_result_member_conditions(
                 reload.actor,
                 i32::from(member.hp),
