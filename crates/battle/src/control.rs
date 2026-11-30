@@ -843,6 +843,14 @@ impl Battle {
         action: crate::ActionKey,
         issuer: ActorId,
     ) -> Result<bool> {
+        if self.prepared.casting(action).is_some()
+            && self.prepared.technique(actor, action).is_some_and(|row| {
+                row.capabilities.target == crate::TechniqueTarget::Ally && !row.capabilities.revives
+            })
+            && self.actors[actor.index()].control == Control::Auto
+        {
+            return self.queue_technique_command(actor, action, None, issuer);
+        }
         let target = self
             .target(actor)
             .filter(|&target| self.technique_target_eligible(actor, action, target))
@@ -877,6 +885,16 @@ impl Battle {
         target: ActorId,
         issuer: ActorId,
     ) -> Result<bool> {
+        self.queue_technique_command(actor, action, Some(target), issuer)
+    }
+
+    pub(crate) fn queue_technique_command(
+        &mut self,
+        actor: ActorId,
+        action: crate::ActionKey,
+        target: Option<ActorId>,
+        issuer: ActorId,
+    ) -> Result<bool> {
         let issuer = self.actor(issuer)?;
         ensure!(
             issuer.side == crate::Side::Party,
@@ -894,8 +912,12 @@ impl Battle {
                 .is_some_and(|actor| actor.side == crate::Side::Party),
             "Tech queue owner is not a party member"
         );
-        if !self.actors[index].available() || !self.technique_target_eligible(actor, action, target)
-        {
+        let eligible = |target| self.technique_target_eligible(actor, action, target);
+        let has_target = match target {
+            Some(target) => eligible(target),
+            None => (0..self.actors.len()).any(|index| eligible(ActorId(index as u8))),
+        };
+        if !self.actors[index].available() || !has_target {
             return Ok(false);
         }
         if let Err(reason) = self.technique_readiness(actor, action) {
@@ -916,7 +938,7 @@ impl Battle {
         // toggle.  `disabled_techniques` only gates automatic admissions.
         control.queued_technique = Some(PendingTechnique {
             action,
-            target: Some(target),
+            target,
             issuer: Some(issuer),
         });
         self.pending_cues.push(Cue::TechniqueQueued { actor });
