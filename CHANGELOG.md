@@ -1,5 +1,59 @@
 # Changelog
 
+## 0.7.0 - *30 Nov, 2026*
+
+**Upgrading from v0.6.1?** Reimport your original game discs with the v0.7.0 importer before playing.
+
+### Changed:
+- Fresh imports pack battle HUD icons and gauges into one texture, saving 11 MiB while preserving their colors.
+  [P153](https://github.com/rowanG077/Resonance/pull/153)
+
+### Fixed:
+- Show the complete portraits of Kratos, Regal, and Presea during Unison Attacks.
+  [P157](https://github.com/rowanG077/Resonance/pull/157)
+- Pronyma’s Agarazium and other unblockable projectiles now hit through guard.
+  [P158](https://github.com/rowanG077/Resonance/pull/158)
+- Field enemies keep moving while the player holds, pushes, or pulls a block.
+  [P160](https://github.com/rowanG077/Resonance/pull/160)
+- Party members now cast smaller shadows when they shrink in the Meltokio Sewers.
+  [P161](https://github.com/rowanG077/Resonance/pull/161)
+- Keep the party visible through the Mt. Fooji trap as it spins and fades.
+  [P156](https://github.com/rowanG077/Resonance/pull/156)
+- Closing the villager’s conversation in Iselia now returns control to the player.
+  [P163](https://github.com/rowanG077/Resonance/pull/163)
+- Prevent the menu highlight from briefly moving to the next option when the stick is released just before a navigation repeat with high-FPS smoothing enabled.
+  [P165](https://github.com/rowanG077/Resonance/pull/165)
+- The battle camera now follows the newly controlled party member when switching characters in the command menu.
+  [P155](https://github.com/rowanG077/Resonance/pull/155)
+- Restore the pale green spray when blocks fall into the Meltokio Sewers water.
+  [P154](https://github.com/rowanG077/Resonance/pull/154)
+- Keep the player outside blocks when using the shrinking Sorcerer’s Ring while running against them.
+  [P162](https://github.com/rowanG077/Resonance/pull/162)
+- Show the scheduled casting circle even when a spell is cancelled on the same frame.
+  [P159](https://github.com/rowanG077/Resonance/pull/159)
+- Colette’s hair hangs and sways as the wyvern carries her away in Ozette.
+  [P168](https://github.com/rowanG077/Resonance/pull/168)
+- Walking away from the rustling bush in Gaoracchia Forest now resets its clearing timer and no longer sends you to the title screen.
+  [P167](https://github.com/rowanG077/Resonance/pull/167)
+- The enemy revealed behind the chest in Gaoracchia Forest can now chase the party.
+  [P166](https://github.com/rowanG077/Resonance/pull/166)
+- Sword Dancer remains available to challenge after the party defeats the enemy hidden behind the chest in Gaoracchia Forest.
+  [P166](https://github.com/rowanG077/Resonance/pull/166)
+- The Tethe'alla Base terminal now accepts the password Orochi gives you, beeps once for each correct part, and gives a double beep at the first wrong part.
+  [P169](https://github.com/rowanG077/Resonance/pull/169)
+- Clear lingering Tech effects and reset arena lighting when the first selected Unison move starts, when a combination begins, and when normal battle resumes.
+  [P171](https://github.com/rowanG077/Resonance/pull/171)
+- Sheena now casts elemental seals on her own only when an enemy has a known weakness to that element.
+  [P172](https://github.com/rowanG077/Resonance/pull/172)
+- AI allies now aim healing and buff shortcuts at the eligible party member with the lowest percentage of HP.
+  [P173](https://github.com/rowanG077/Resonance/pull/173)
+- Use either stick to choose a party member while casting a healing or support spell. The battle HUD marks the selected portrait.
+  [P174](https://github.com/rowanG077/Resonance/pull/174)
+- The camera now zooms in on the character starting the Unison attack and pulls back as they swing. Choosing an arte holds the camera angle and the active spell’s framing timer.
+  [P170](https://github.com/rowanG077/Resonance/pull/170)
+- Starting a Unison Attack now briefly protects the initiating character from incoming hits, even if the opening swing misses. Attacks that force a stagger can still interrupt the opener without dealing damage.
+  [P170](https://github.com/rowanG077/Resonance/pull/170)
+
 ## 0.6.1 - *23 Nov, 2026*
 
 ### Fixed:
