@@ -8,23 +8,43 @@ fn equipped_artwork_binds_without_attaching_inventory_models() -> Result<()> {
 
     let mut fixture = super::all_party_encounter::ColdEncounter::load()?;
     let mut party = resonance_events::party::Party::new(&fixture.session, Default::default())?;
-    party.formation = vec![1, 2, 3];
-    party.field_leader = 1;
+    party.formation = [1, 2, 3]
+        .map(|id| native_key::<resonance_content::characters::Entry>(&fixture.files, id))
+        .into_iter()
+        .collect::<Result<_>>()?;
+    party.field_leader = Some(party.formation[0].clone());
     party.settings.battle_controls = [1, 1, 1, 0];
     for member in &mut party.members {
         member.techniques.clear();
         member.disabled_techniques.clear();
-        member.shortcuts = [0; 4];
-        member.assist_shortcuts = [None; 2];
-        member.ex_skills = [0; 4];
+        member.shortcuts = Default::default();
+        member.assist_shortcuts = Default::default();
+        member.ex_skills = Default::default();
         member.compound_ex_skills.clear();
         member.recent_compound_ex_skills.clear();
     }
     for (slot, item) in [(0, 155), (1, 171), (2, 175)] {
-        party.members[slot].equipment = [item, 0, 0, 0, 0, 0];
+        let index = party
+            .member_index(&party.formation[slot])
+            .map_err(anyhow::Error::msg)?;
+        party.members[index].equipment = [
+            Some(native_key::<resonance_content::items::Entry>(
+                &fixture.files,
+                item,
+            )?),
+            None,
+            None,
+            None,
+            None,
+            None,
+        ];
     }
     party
-        .change_item(&fixture.session, 135, 1)
+        .change_item(
+            &fixture.session,
+            &native_key::<resonance_content::items::Entry>(&fixture.files, 135)?,
+            1,
+        )
         .map_err(anyhow::Error::msg)?;
     let (_, prepared) = fixture.prepare(&party)?;
     let mut equipped = BTreeSet::new();
@@ -36,11 +56,13 @@ fn equipped_artwork_binds_without_attaching_inventory_models() -> Result<()> {
         (0, 135, false),
     ] {
         let owner = prepared.results.actors[slot].0;
+        let key = native_key::<resonance_content::items::Entry>(&fixture.files, item)?;
+        let handle = fixture.menus.item_ui_handle(&key)?;
         let bundle = prepared
             .core
             .models()
             .unwrap()
-            .equipment_for_items(owner, [item, 0]);
+            .equipment_for_items(owner, [Some(handle), None]);
         assert!(!bundle.is_empty(), "item {item} was not prepared");
         let resources = if worn { &mut equipped } else { &mut inventory };
         resources.extend(bundle.iter().map(|weapon| weapon.primary_resource()));
