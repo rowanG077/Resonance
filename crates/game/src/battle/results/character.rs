@@ -32,11 +32,11 @@ impl Candidate {
         }
         let mut next = self.setup.actors.clone();
         for (index, &slot) in slots.iter().enumerate() {
-            next[slot] = self.setup.actors[slots[(index + 1) % slots.len()]];
+            next[slot] = self.setup.actors[slots[(index + 1) % slots.len()]].clone();
         }
         battle.reorder_party(&next.iter().map(|&(actor, _)| actor).collect::<Vec<_>>())?;
-        for (slot, &(_, character)) in next.iter().enumerate() {
-            self.party.formation[slot] = character as u8;
+        for (slot, (_, character)) in next.iter().enumerate() {
+            self.party.formation[slot] = character.clone();
         }
         Arc::make_mut(&mut self.setup).actors = next;
         self.menu_party = None;
@@ -156,6 +156,7 @@ mod tests {
             [4, 1, 2, 3, 5],
             [1, 2, 3, 4, 5],
         ] {
+            let expected = formation_keys(&f.candidate.session, &expected)?;
             let before = f.battle.snapshot();
             assert_eq!(change(&mut f)?, [command::Event::Cue(1)]);
             assert_eq!(f.candidate.persistent_party().formation, expected);
@@ -174,9 +175,9 @@ mod tests {
                 f.battle.actors()[selected_actor.index()].control_label_ticks,
                 60
             );
-            for (slot, &(id, character)) in f.candidate.setup.actors.iter().enumerate() {
+            for (slot, &(id, ref character)) in f.candidate.setup.actors.iter().enumerate() {
                 let actor = &f.battle.actors()[id.index()];
-                assert_eq!(character as u8, expected[slot]);
+                assert_eq!(character, &expected[slot]);
                 assert_eq!(actor.control_slot.index(), slot);
                 assert_eq!(
                     actor.control,
@@ -208,8 +209,9 @@ mod tests {
             60
         );
         let outcome = escape(&mut f.candidate, &mut f.battle)?;
+        let expected = formation_keys(&f.candidate.session, &[2, 3, 4, 1, 5])?;
         let completed = f.candidate.finish(&f.battle, &outcome)?;
-        assert_eq!(completed.party.formation, [2, 3, 4, 1, 5]);
+        assert_eq!(completed.party.formation, expected);
         assert_eq!(completed.party.settings.battle_controls, [1, 2, 2, 2]);
         Ok(())
     }
@@ -231,7 +233,10 @@ mod tests {
             },
         )?;
         change(&mut f)?;
-        assert_eq!(f.candidate.persistent_party().formation, [3, 2, 4, 1]);
+        assert_eq!(
+            f.candidate.persistent_party().formation,
+            formation_keys(&f.candidate.session, &[3, 2, 4, 1])?
+        );
         let other_player = &f.battle.actors()[1];
         assert_eq!(other_player.control, Control::Manual);
         assert_eq!(other_player.control_slot, ControllerPort::Two);
@@ -267,7 +272,10 @@ mod tests {
         for modes in [[1, 0, 0, 0], [2, 2, 2, 2]] {
             let mut f = fixture(&[1, 2, 3, 4], modes)?;
             assert!(change(&mut f)?.is_empty());
-            assert_eq!(f.candidate.persistent_party().formation, [1, 2, 3, 4]);
+            assert_eq!(
+                f.candidate.persistent_party().formation,
+                formation_keys(&f.candidate.session, &[1, 2, 3, 4])?
+            );
         }
         let mut f = fixture(&[1], [0, 2, 2, 2])?;
         assert!(change(&mut f)?.is_empty());
@@ -282,7 +290,10 @@ mod tests {
         )?
         .1;
         assert!(events.is_empty());
-        assert_eq!(f.candidate.persistent_party().formation, [1, 2, 3, 4]);
+        assert_eq!(
+            f.candidate.persistent_party().formation,
+            formation_keys(&f.candidate.session, &[1, 2, 3, 4])?
+        );
         Ok(())
     }
 }

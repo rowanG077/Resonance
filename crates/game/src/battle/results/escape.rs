@@ -22,9 +22,11 @@ impl Candidate {
             .setup
             .actors
             .iter()
-            .find_map(|&(id, character)| (id == leader).then_some(character))
+            .find_map(|(id, character)| (*id == leader).then_some(character))
             .context("ordinary escape leader is not a prepared party member")?;
-        self.party.battles.record_ordinary_escape(character as u8);
+        self.party
+            .battles
+            .record_ordinary_escape(self.native_role(character)? == Some(Character::Sheena));
         self.recorded_ordinary_escape = true;
         Ok(())
     }
