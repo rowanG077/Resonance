@@ -21,6 +21,7 @@ fn fixture() -> Result<(Effects, BattleFrame)> {
             state: actor,
             activity: crate::Activity::Stunned,
             cast_releasing: false,
+            cast_target: None,
             stun_remaining: 180,
             stun_struggling: false,
         }],

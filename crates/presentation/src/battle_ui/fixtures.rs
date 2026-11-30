@@ -49,6 +49,7 @@ pub(super) fn actor(layers: Layers) -> resonance_battle::ActorFrame {
         state: actor,
         activity: Activity::Idle,
         cast_releasing: false,
+        cast_target: None,
         stun_remaining: 0,
         stun_struggling: false,
     }

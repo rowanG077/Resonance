@@ -355,6 +355,47 @@ fn reserve_label(batch: &mut Batch, font: &BitmapFont, x: f32, phase: f32) -> Re
     Ok(())
 }
 
+fn cast_target_label(
+    batch: &mut Batch,
+    font: &BitmapFont,
+    x: f32,
+    caster: usize,
+    eligible: bool,
+    tick: f32,
+) -> Result<()> {
+    let white = [128, 128, 128, 255];
+    let target_color = if eligible {
+        [64, 64, 128, 255]
+    } else {
+        [128, 64, 64, 255]
+    };
+    let alpha = (160. + 80. * ((tick + caster as f32 * 15.) * 6.).to_radians().sin()) as u8;
+    let mut player_color = CONTROLLER_COLORS[caster];
+    player_color[3] = alpha;
+    for (label, left, colors) in [
+        ("TARGET", x + 28., [target_color, white]),
+        (
+            ["1P", "2P", "3P", "4P"][caster],
+            x,
+            [player_color, [128, 128, 128, alpha]],
+        ),
+    ] {
+        for (offset, colors) in [(2., [[0, 0, 0, colors[0][3] / 2]; 2]), (0., colors)] {
+            text::italic(
+                batch,
+                font,
+                label,
+                [left + offset, TOP + offset],
+                [14., 16.],
+                11.,
+                6.,
+                colors,
+            )?;
+        }
+    }
+    Ok(())
+}
+
 impl Artwork {
     pub(super) fn render_party(
         &mut self,
@@ -384,6 +425,7 @@ impl Artwork {
         let mut digits = Batch::default();
         let mut patterned_digits = Batch::default();
         let mut reserved_commands = Batch::default();
+        let mut cast_targets = Vec::new();
         for (((id, actor), &character), &queued) in actors
             .into_iter()
             .zip(party.characters)
@@ -462,6 +504,9 @@ impl Artwork {
                 }
             }
             let tick = self.numbers.presentation_tick;
+            if let Some(cursor) = actor.cast_target {
+                cast_targets.push((slot, cursor));
+            }
             if queued {
                 reserve_label(
                     &mut reserved_commands,
@@ -515,6 +560,20 @@ impl Artwork {
                     ),
                 )?;
             }
+        }
+        // Players can mark the same portrait. Draw their labels in controller order
+        // above the recipient's control-mode label, including after a party reorder.
+        cast_targets.sort_by_key(|&(slot, _)| slot);
+        for (slot, cursor) in cast_targets {
+            let recipient = &frame.actors[cursor.actor.index()];
+            cast_target_label(
+                &mut reserved_commands,
+                &self.art.font,
+                left(recipient.control_slot.index()),
+                slot,
+                cursor.eligible,
+                (self.numbers.presentation_tick % 60) as f32 + time.visit,
+            )?;
         }
         for (layer, batch) in self.ui.portraits.iter_mut().zip(portraits) {
             layer.upload(batch, commands)?;
@@ -625,7 +684,14 @@ mod tests {
         frame.actors[0].control_slot = resonance_battle::ControllerPort::Two;
         frame.actors[1].control_slot = resonance_battle::ControllerPort::One;
         frame.actors[0].control = resonance_battle::Control::SemiAuto;
-        frame.actors[0].control_label_ticks = 1;
+        frame.actors[1].control = resonance_battle::Control::Manual;
+        for actor in &mut frame.actors {
+            actor.control_label_ticks = 1;
+            actor.cast_target = Some(resonance_battle::CastTarget {
+                actor: ActorId::from_index(1)?,
+                eligible: true,
+            });
+        }
         frame.cues.push(resonance_battle::Cue::Recovered {
             floating: true,
             actor: resonance_battle::ActorId::from_index(0)?,
@@ -670,19 +736,33 @@ mod tests {
             .as_ref()
             .unwrap()
             .0;
-        let marker_left = markers
-            .positions
-            .iter()
-            .map(|p| p[0])
-            .fold(f32::INFINITY, f32::min);
-        assert_eq!(marker_left, left(1) - 4. - 320.);
-        // The control label and RESERVE. both follow Lloyd into slot two.
-        assert_eq!(
-            markers.positions.len(),
-            ("SEMIAUTO".len() + "RESERVE.".len()) * 8
-        );
-        assert_eq!(markers.positions[0][0], left(1) + 28. + 2. + 4. - 320.);
-        assert_eq!(markers.positions[0][1], 240. - (TOP - 1. + 2.));
+        // Both players select Colette. Her mode label is underneath both selectors,
+        // and the player in slot two draws over the player in slot one.
+        let mut start = 0;
+        for (label, x, y) in [
+            ("SEMIAUTO", left(1) + 28., TOP - 1.),
+            ("RESERVE.", left(1) - 4., TOP + 34.),
+            ("MANUAL", left(0) + 28., TOP - 1.),
+            ("TARGET", left(0) + 28., TOP),
+            ("1P", left(0), TOP),
+            ("TARGET", left(0) + 28., TOP),
+            ("2P", left(0), TOP),
+        ] {
+            let end = start + label.len() * 8;
+            let glyphs = &markers.positions[start..end];
+            for (quad, ch) in (start..).step_by(4).zip(label.chars()) {
+                let [u, v, ..] = artwork.art.font.glyphs[&ch].rect;
+                assert_eq!(markers.uv[quad], [u as f32, v as f32], "{label}");
+            }
+            let left = glyphs.iter().map(|p| p[0]).fold(f32::INFINITY, f32::min);
+            let top = glyphs
+                .iter()
+                .map(|p| p[1])
+                .fold(f32::NEG_INFINITY, f32::max);
+            assert_eq!([left, top], [x - 320., 240. - y], "{label}");
+            start = end;
+        }
+        assert_eq!(start, markers.positions.len());
         assert!(artwork.ui.reserved_commands.definition.depth < Depth::Commands.value());
         let mut number_positions = |time| -> Result<_> {
             artwork.render_numbers(&frame, time, &mut Commands::new(&mut queue, &world))?;

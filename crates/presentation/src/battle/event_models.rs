@@ -306,6 +306,7 @@ impl State {
                     state: actor.template.clone(),
                     activity: resonance_battle::Activity::Idle,
                     cast_releasing: false,
+                    cast_target: None,
                     stun_remaining: 0,
                     stun_struggling: false,
                 });

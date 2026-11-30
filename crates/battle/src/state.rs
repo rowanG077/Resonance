@@ -718,6 +718,13 @@ pub fn preferred_party_leader<'a>(actors: impl IntoIterator<Item = &'a Actor>) -
         .map(|(index, _)| ActorId(index as u8))
 }
 
+/// Party portrait selected by a chanting player, even when the spell cannot affect it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CastTarget {
+    pub actor: ActorId,
+    pub eligible: bool,
+}
+
 /// An actor observation, derived when the battle publishes its frame.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ActorFrame {
@@ -727,6 +734,7 @@ pub struct ActorFrame {
     pub activity: crate::Activity,
     /// The paid spell release pose or its recovery, distinct from chanting.
     pub cast_releasing: bool,
+    pub cast_target: Option<CastTarget>,
     /// Remaining controller updates, used by the attached stun birds.
     pub stun_remaining: u32,
     /// A fresh horizontal input is accelerating this stun update.
@@ -2855,6 +2863,14 @@ impl Battle {
                     state: actor.clone(),
                     effect_center,
                     activity: runtime.task.activity(actor),
+                    cast_target: runtime.task.action().and_then(|(_, sequence)| {
+                        match &sequence.execution {
+                            Execution::Casting(crate::casting::CastingRun::Running(cast)) => {
+                                cast.support_target(self, sequence, 0)
+                            }
+                            _ => None,
+                        }
+                    }),
                     cast_releasing: runtime.task.action().is_some_and(|(_, sequence)| {
                         match &sequence.execution {
                             Execution::Casting(crate::casting::CastingRun::Running(cast)) => {

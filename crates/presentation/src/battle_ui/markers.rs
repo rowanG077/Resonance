@@ -1,5 +1,5 @@
 //! Target ornaments anchored to the presented actors.
-use super::{ActorMarkers, Batch, BattleFrame, hud_color};
+use super::{ActorMarkers, Batch, BattleFrame, CONTROLLER_COLORS, hud_color};
 use anyhow::{Context as ContextExt, Result};
 use bevy::{
     math::Affine3A,
@@ -83,12 +83,6 @@ pub(super) struct Markers {
 pub(super) const LABELS: usize = 5;
 pub(super) const PARALYSIS: usize = LABELS + 1;
 pub(super) const COUNT: usize = PARALYSIS + 1;
-const CONTROLLER_COLORS: [[u8; 4]; 4] = [
-    [128, 64, 64, 255],
-    [64, 64, 128, 255],
-    [64, 128, 64, 255],
-    [128, 128, 64, 255],
-];
 
 struct Projection {
     view_from_world: Affine3A,
