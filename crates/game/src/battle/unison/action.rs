@@ -1,9 +1,6 @@
 //! Resolve scene participant tracks through the ordinary attack owner.
 use super::*;
-use resonance_content::{
-    battle_action::{ActionPose, ContactAttachments},
-    battle_normal::Event,
-};
+use resonance_content::{battle_action::ActionPose, battle_normal::Event};
 
 pub(super) fn prepare(
     source: &resonance_content::battle_martial::Attack,
@@ -11,7 +8,6 @@ pub(super) fn prepare(
     bank: &EffectResource,
     resources: &mut Resources<'_>,
 ) -> Result<resonance_battle::PreparedAttack> {
-    let recoil = resources.recoil;
     let mut model = actor.model.clone();
     for weapon in &actor.temporary_weapons {
         model.weapons.retain(|old| old.slot != weapon.slot);
@@ -26,14 +22,7 @@ pub(super) fn prepare(
     };
     let mut events = vec![(0, AttackEvent::Braking(0.55))];
     if let Some(member) = source.effect {
-        let appearance = resources.prepared.effect_member(bank, member)?;
-        events.push((
-            0,
-            AttackEvent::ActionEffect {
-                appearance,
-                origin: resonance_battle::AttackOrigin::ActorRoot,
-            },
-        ));
+        events.push((0, resources.martial_effect(bank, member)?));
     }
     for &(at, ref event) in &source.events {
         let event = match event {
@@ -45,59 +34,28 @@ pub(super) fn prepare(
                 if let Some(trail) = crate::battle::normal::contact_trail(contact)? {
                     events.push((at, trail));
                 }
-                let mut hit = crate::battle::hit::authored(&contact.hit, recoil)?;
-                if let Some(sound) = contact.hit.sound {
-                    hit.sound = (resources.sound)(Sound::Cue(sound))?;
-                }
-                if let Some(member) = contact.hit.effect {
-                    hit.effect = Some(resources.prepared.effect_member(bank, member)?);
-                }
-                let volume = if matches!(contact.attachments, ContactAttachments::BodyCenter {}) {
-                    resonance_battle::MeleeVolume::BodyCenter {
-                        shape: contact.shape,
-                        radius: contact.radius,
-                        half_height: contact.height,
-                    }
-                } else {
-                    resonance_battle::MeleeVolume::Attached {
-                        anchors: model.contact_anchors(&contact.attachments)?,
-                        shape: contact.shape,
-                        radius: contact.radius,
-                        half_height: contact.height,
-                    }
-                };
-                AttackEvent::Contact {
-                    definition: Arc::new(resonance_battle::MeleeDefinition {
-                        hit,
-                        volume,
-                        trail: None,
-                    }),
-                    duration: contact.duration,
-                }
+                let hit = resources.native_hit(&contact.hit, |resources, member| {
+                    resources.prepared.effect_member(bank, member)
+                })?;
+                let volume = crate::battle::hit::volume(contact, |attachments| {
+                    model.contact_anchors(attachments)
+                })?;
+                crate::battle::hit::contact(contact.duration, volume, hit)
             }
-            Event::Sound(sound) => AttackEvent::Sound((resources.sound)(Sound::Cue(*sound))?),
-            Event::Voice(sound) => {
-                let Some(sound) = resources.voices.absolute(
-                    crate::battle::model::ModelSource::Party(actor.character),
-                    *sound,
-                    &mut resources.sound,
-                )?
-                else {
-                    continue;
-                };
-                AttackEvent::Voice {
-                    sound,
-                    priority: resonance_battle::VoicePriority::Action,
-                }
-            }
-            Event::Effect(member) => AttackEvent::ActionEffect {
-                appearance: resources.prepared.effect_member(bank, *member)?,
-                origin: resonance_battle::AttackOrigin::ActorRoot,
-            },
             Event::Throw { .. } | Event::Projectile { .. } => {
                 anyhow::bail!("unsupported combination participant emission")
             }
-            other => crate::battle::normal::movement_event(other)?,
+            other => {
+                let Some(event) = resources.martial_event(other, bank, |_| {
+                    Ok(crate::battle::model::ModelSource::Party(
+                        actor.owner.clone(),
+                    ))
+                })?
+                else {
+                    continue;
+                };
+                event
+            }
         };
         events.push((at, event));
     }
