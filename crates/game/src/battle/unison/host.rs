@@ -1,21 +1,26 @@
-//! Assemble the team-attack owner from the encounter's prepared party resources.
+//! Assemble team attacks from the selected owners and already captured actions.
 use super::*;
 use resonance_battle::{
     ActionKey, CameraPose, Pose, UnisonArte, UnisonArteId, UnisonDefinition, UnisonMember,
     UnisonPrelude, UnisonRecipe, UnisonRecipeId,
 };
-use resonance_content::battle_unison;
+use resonance_content::{action::Execution, arte, battle_unison, sound::Role};
 use std::collections::{BTreeMap, BTreeSet};
+use symphonia_constants::BattleCue;
+use symphonia_constants::CommonEffect;
 
 pub(crate) struct HostMember<'a> {
     pub actor: ActorId,
-    pub character: Character,
+    pub character: &'a characters::Key,
     pub model: &'a ModelDefinition,
     pub null_motions: &'a BTreeSet<u16>,
     pub techniques: &'a BTreeMap<u16, ActionKey>,
-    pub temporary_weapons: &'a BTreeMap<u16, Vec<Arc<WeaponDefinition>>>,
+    pub temporary_weapons: &'a BTreeMap<
+        (resonance_content::battle_scene::document::Key, u16),
+        Vec<Arc<WeaponDefinition>>,
+    >,
     pub short_weapon: bool,
-    pub selected: Option<u16>,
+    pub selected: Option<&'a arte::document::Key>,
 }
 
 pub(crate) fn prepare_host(
@@ -28,72 +33,113 @@ pub(crate) fn prepare_host(
     actions: &mut ActionDefinitions,
 ) -> Result<UnisonDefinition> {
     let host = &catalogue.host;
-    const WINDUP_CLIP: u16 = 29;
-    const WINDUP_EFFECT: u16 = 13;
+    let library = resources
+        .files
+        .library()
+        .context("battle namespace missing")?;
+    let arte_catalogue = library.catalogue::<arte::document::Entry>()?;
+    let arte_id = |key: &arte::document::Key| -> Result<_> {
+        Ok(UnisonArteId(u16::try_from(arte_catalogue.resolve(key)?)?))
+    };
     let common = resources.common.clone();
-    let effect = resources.prepared.effect_member(&common, WINDUP_EFFECT)?;
-    let sound = (resources.sound)(Sound::Cue(77))?.context("missing Unison start sound")?;
+    let effect = resources
+        .prepared
+        .effect_member(&common, CommonEffect::Acquisition.raw())?;
+    let sound = (resources.sound)(Sound::from(BattleCue::Acquisition))?
+        .context("missing Unison start sound")?;
     let mut members = Vec::with_capacity(party.len());
     let mut prelude_voices = Vec::new();
     for actor in party {
-        let index = actor.character.index();
-        let opener = catalogue
-            .openers
-            .get(index)
-            .context("missing Unison opener")?;
-        let mut track = resonance_content::battle_martial::Attack {
-            duration: opener.duration,
-            chain_at: None,
-            recovery: opener.recovery,
-            effect: None,
-            events: opener.events.clone(),
-            flight: None,
-            pose_sequence: None,
-            callback_hits: Default::default(),
-            hammer: None,
-            steal: None,
-            fierce_fang: None,
-            hurricane_hit: None,
-        };
-        action::remove_empty_opening_blend(&mut track, actor.null_motions)?;
-        // The shared opener addresses both weapon groups. A single-weapon
-        // character strikes with the markers present on their equipped model.
-        for (_, event) in &mut track.events {
-            if let resonance_content::battle_normal::Event::Contact(contact) = event
-                && let resonance_content::battle_action::ContactAttachments::Groups(groups) =
-                    &mut contact.attachments
-            {
-                groups.retain(|group| !actor.model.contact_group_anchors(*group).is_empty());
+        let source = crate::battle::model::ModelSource::Party(actor.character.clone());
+        let settings = catalogue
+            .members
+            .get(actor.character)
+            .context("missing Unison member")?;
+        resources.current_source = Some(source.clone());
+        resources.current_arte = None;
+        let selected = resources
+            .actions
+            .get(&settings.opener)
+            .context("uncaptured Unison opener")?;
+        let opener = match selected.definition.execution {
+            Execution::NativeUnisonOpener { original_character } => {
                 anyhow::ensure!(
-                    !groups.is_empty(),
-                    "Unison opener for character {:?} has no contact anchors",
-                    actor.character
+                    resources.voices.original_role(&source)? == Some(original_character),
+                    "native Unison opener differs from character provenance"
                 );
+                let opener = resources
+                    .voices
+                    .party_table()
+                    .native_opener(original_character)?;
+                let mut track = resonance_content::battle_martial::Attack {
+                    duration: opener.duration,
+                    recovery: opener.recovery,
+                    events: opener.events.clone(),
+                    chain_at: None,
+                    effect: None,
+                    flight: None,
+                    pose_sequence: None,
+                    callback_hits: Default::default(),
+                    hammer: None,
+                    steal: None,
+                    fierce_fang: None,
+                    hurricane_hit: None,
+                };
+                action::remove_empty_opening_blend(&mut track, actor.null_motions)?;
+                for (_, event) in &mut track.events {
+                    if let resonance_content::battle_normal::Event::Contact(contact) = event
+                        && let resonance_content::battle_action::ContactAttachments::Groups(groups) =
+                            &mut contact.attachments
+                    {
+                        groups
+                            .retain(|group| !actor.model.contact_group_anchors(*group).is_empty());
+                        anyhow::ensure!(
+                            !groups.is_empty(),
+                            "Unison opener for {} has no contact anchors",
+                            actor.character
+                        );
+                    }
+                }
+                action::prepare(
+                    &track,
+                    &Participant {
+                        actor: actor.actor,
+                        character: original_character,
+                        owner: actor.character,
+                        model: actor.model,
+                        null_motions: actor.null_motions,
+                        temporary_weapons: Vec::new(),
+                    },
+                    &common,
+                    resources,
+                )?
             }
-        }
-        let participant = Participant {
-            actor: actor.actor,
-            character: actor.character,
-            model: actor.model,
-            null_motions: actor.null_motions,
-            temporary_weapons: Vec::new(),
+            Execution::Martial(_) => {
+                let prepared = resources.authored(
+                    &settings.opener,
+                    &selected.definition,
+                    Some(actor.model),
+                    0,
+                )?;
+                let ActionExecution::Attack(attack) = prepared.execution else {
+                    anyhow::bail!("Unison opener must prepare an attack");
+                };
+                attack
+            }
+            _ => anyhow::bail!("Unison opener requires a martial action"),
         };
-        let opener_attack = action::prepare(&track, &participant, &common, resources)
-            .with_context(|| {
-                format!("prepare Unison opener for character {:?}", actor.character)
-            })?;
         let mut artes = Vec::new();
-        for (&catalogue_id, &action) in actor.techniques {
-            let rule = resources.catalogue.definition(usize::from(catalogue_id))?;
+        for (&handle, &action) in actor.techniques {
+            let key = arte_catalogue.key(usize::from(handle))?;
+            let rule = resources.catalogue.definition(key)?;
             if rule.capabilities.target != resonance_content::arte::TechniqueTarget::Enemy {
                 continue;
             }
-            let elemental = resonance_content::arte::elemental::find(catalogue_id);
-            let placement = catalogue
-                .placements
-                .get(&elemental.map_or(catalogue_id, |variant| variant.base))
-                .context("missing Unison arte placement")?;
-            let duration = if elemental.is_some()
+            let Some(placement) = ingredient(catalogue, library, key)? else {
+                continue;
+            };
+            let elemental = arte_catalogue.get(key)?.menu.elemental_base.is_some();
+            let duration = if elemental
                 && let resonance_battle::ActionExecution::Attack(attack) =
                     &actions[action].execution
             {
@@ -103,29 +149,31 @@ pub(crate) fn prepare_host(
             };
             artes.push(UnisonArte {
                 action,
-                native_id: UnisonArteId(placement.native_id),
+                native_id: arte_id(&placement.matches)?,
                 duration,
                 distance: f32::from(placement.distance),
                 altitude: placement.altitude as f32,
             });
         }
-        let speaker = crate::battle::model::ModelSource::Party(actor.character);
-        let windup_voice =
-            resources
+        let profile = resources.voices.profile(source.clone())?;
+        let windup_voice = resources.voices.absolute_keyed(
+            source,
+            profile
                 .voices
-                .select(speaker, |v| v.unison_start, &mut resources.sound)?;
-        if let Some(sound) =
-            resources
-                .voices
-                .absolute(speaker, catalogue.voices[index], &mut resources.sound)?
+                .as_ref()
+                .and_then(|voices| voices.unison_start.as_ref()),
+            &mut resources.sound,
+        )?;
+        if let Some(key) = &settings.voice
+            && let Some(sound) = (resources.sound)(resources.voices.sound(key, Role::ActionVoice)?)?
         {
             prelude_voices.push((actor.actor, sound));
         }
         members.push(UnisonMember {
             actor: actor.actor,
-            opener: opener_attack,
-            opener_contact_ticks: opener.contact_ticks,
-            windup_motion: crate::battle::model::motion(Some(actor.model), WINDUP_CLIP)
+            opener,
+            opener_contact_ticks: settings.contact_ticks,
+            windup_motion: crate::battle::model::motion(Some(actor.model), 29)
                 .context("missing Unison windup motion")?,
             windup_pose: Pose {
                 rate: host.windup_rate,
@@ -133,68 +181,91 @@ pub(crate) fn prepare_host(
             },
             windup_voice,
             artes,
-            selected: actor.selected.map(resonance_battle::TechniqueId),
+            selected: actor
+                .selected
+                .map(|key| -> Result<_> { Ok(resonance_battle::TechniqueId(arte_id(key)?.0)) })
+                .transpose()?,
             short_weapon: actor.short_weapon,
         });
     }
-    let available_artes: BTreeSet<_> = members
+    let available: BTreeSet<_> = members
         .iter()
         .flat_map(|member| member.artes.iter().map(|arte| arte.native_id))
         .collect();
     let mut recipes = Vec::with_capacity(catalogue.combinations.len());
-    for combination in &catalogue.combinations {
-        let participants: Vec<_> = party
+    for (index, combination) in catalogue.combinations.iter().enumerate() {
+        let ingredients = combination
+            .recipes
             .iter()
-            .map(|actor| Participant {
-                actor: actor.actor,
-                character: actor.character,
-                model: actor.model,
-                null_motions: actor.null_motions,
-                temporary_weapons: actor
-                    .temporary_weapons
-                    .get(&combination.native_id)
-                    .cloned()
-                    .unwrap_or_default(),
-            })
-            .collect();
-        let eligible = combination.recipes.iter().any(|recipe| {
-            recipe
-                .iter()
-                .all(|arte| available_artes.contains(&UnisonArteId(*arte)))
-        });
-        let execution = if eligible && family::has_pair(combination.native_id, &participants) {
-            let scene = resonance_content::battle_scene::document::load(
-                resources.files,
-                resonance_content::battle_scene::document::Kind::Technique,
-                combination.native_id,
-            )?;
-            let bank = resources
-                .spell_scenes
-                .get(&combination.native_id)
+            .map(|row| row.iter().map(&arte_id).collect::<Result<Vec<_>>>())
+            .collect::<Result<Vec<_>>>()?;
+        let eligible = ingredients
+            .iter()
+            .any(|row| row.iter().all(|id| available.contains(id)));
+        let execution = if eligible {
+            let scene = resources
+                .unison_scenes
+                .get(&combination.scene)
                 .cloned()
-                .context("missing Unison scene effect bank")?;
-            super::prepare(
-                combination,
-                &scene,
-                &bank,
-                &participants,
-                resources,
-                actions,
-            )
-            .with_context(|| format!("prepare Unison combination {}", combination.native_id))?
+                .context("uncaptured Unison scene")?;
+            if let Some(native) = combination.native {
+                let mut participants = Vec::new();
+                for actor in party {
+                    if let Some(character) = resources.voices.original_role(
+                        &crate::battle::model::ModelSource::Party(actor.character.clone()),
+                    )? {
+                        participants.push(Participant {
+                            actor: actor.actor,
+                            character,
+                            owner: actor.character,
+                            model: actor.model,
+                            null_motions: actor.null_motions,
+                            temporary_weapons: actor
+                                .temporary_weapons
+                                .get(&(combination.scene.clone(), native.scene))
+                                .cloned()
+                                .unwrap_or_default(),
+                        });
+                    }
+                }
+                if family::has_pair(native.scene, &participants) {
+                    family::prepare(
+                        native,
+                        &scene.choreography,
+                        scene
+                            .bank
+                            .as_ref()
+                            .context("native Unison scene has no effects bank")?,
+                        &participants,
+                        resources,
+                        actions,
+                    )?
+                } else {
+                    None
+                }
+            } else {
+                ordinary(
+                    combination,
+                    &scene.choreography,
+                    party,
+                    catalogue,
+                    resources,
+                    actions,
+                )?
+            }
         } else {
             None
         };
         recipes.push(UnisonRecipe {
-            id: UnisonRecipeId(combination.id),
-            native_id: UnisonArteId(combination.native_id),
+            id: UnisonRecipeId(u8::try_from(index + 1)?),
+            native_id: UnisonArteId(u16::try_from(
+                library
+                    .catalogue::<resonance_content::battle_scene::document::Definition>()?
+                    .resolve(&combination.scene)?,
+            )?),
             duration: combination.duration,
             camera_pitch: combination.camera_pitch,
-            ingredients: combination
-                .recipes
-                .iter()
-                .map(|row| row.iter().copied().map(UnisonArteId).collect())
-                .collect(),
+            ingredients,
             execution,
         });
     }
@@ -231,4 +302,97 @@ pub(crate) fn prepare_host(
         }),
         damage_bonus,
     })
+}
+
+fn ordinary(
+    combination: &resonance_content::battle_rules::unison::Combination,
+    scene: &resonance_content::battle_scene::Scene,
+    party: &[HostMember<'_>],
+    catalogue: &battle_unison::Catalogue,
+    resources: &mut Resources<'_>,
+    actions: &mut ActionDefinitions,
+) -> Result<Option<UnisonCombination>> {
+    anyhow::ensure!(
+        combination.participants == 2,
+        "ordinary Unison execution supports two participants: {}",
+        combination.name
+    );
+    let performance = scene
+        .unison
+        .as_ref()
+        .context("missing ordinary Unison choreography")?;
+    let library = resources
+        .files
+        .library()
+        .context("battle namespace missing")?;
+    let entries = library.catalogue::<arte::document::Entry>()?;
+    let mut roles: [Vec<resonance_battle::UnisonRole>; 2] = Default::default();
+    for (group, declarations) in performance.roles.iter().enumerate() {
+        for role in declarations {
+            for actor in party {
+                let eligible = actor
+                    .techniques
+                    .keys()
+                    .map(|handle| entries.key(usize::from(*handle)))
+                    .collect::<Result<Vec<_>>>()?
+                    .into_iter()
+                    .map(|key| ingredient(catalogue, library, key))
+                    .collect::<Result<Vec<_>>>()?
+                    .into_iter()
+                    .flatten()
+                    .any(|placement| {
+                        combination.recipes.iter().any(|row| {
+                            row.get(usize::from(role.participant)) == Some(&placement.matches)
+                        })
+                    });
+                if !eligible {
+                    continue;
+                }
+                resources.current_source = Some(crate::battle::model::ModelSource::Party(
+                    actor.character.clone(),
+                ));
+                resources.current_arte = None;
+                let selected = resources
+                    .actions
+                    .get(&role.action)
+                    .with_context(|| format!("uncaptured action {}", role.action))?;
+                roles[group].push(resonance_battle::UnisonRole {
+                    actor: actor.actor,
+                    action: actions.insert(resources.authored(
+                        &role.action,
+                        &selected.definition,
+                        Some(actor.model),
+                        0,
+                    )?),
+                    placement: role.placement.map(|p| resonance_battle::UnisonPlacement {
+                        direction: p.direction,
+                        distance: p.distance,
+                    }),
+                    visible: role.visible,
+                    temporary_weapons: Vec::new(),
+                });
+            }
+        }
+    }
+    if roles.iter().any(Vec::is_empty) {
+        return Ok(None);
+    }
+    let mut voices = Vec::new();
+    for voice in &performance.voices {
+        let sound = (resources.sound)(resources.voices.sound(&voice.sound, Role::ActionVoice)?)?
+            .context("required Unison voice was suppressed")?;
+        for first in &roles[0] {
+            for second in &roles[1] {
+                if first.actor != second.actor {
+                    let pair = [first.actor, second.actor];
+                    voices.push((pair, pair[usize::from(voice.speaker)], sound));
+                }
+            }
+        }
+    }
+    Ok(Some(UnisonCombination {
+        roles,
+        color: scene.stage_color,
+        voices,
+    }))
 }
