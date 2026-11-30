@@ -4,7 +4,7 @@ use super::{NORMAL_OPENING_MIN_HP_PERCENT, PositionStrategy, ResolvedPolicy};
 use crate::Character::{Colette, Kratos, Lloyd, Sheena, Zelos};
 use crate::NormalAttack::{Finisher, Low, Neutral, Rising, Thrust};
 use crate::action_selection::BufferedAction;
-use crate::conditions::Cure;
+use crate::conditions::{Buff, Cure};
 use crate::control::NormalState::{self, Attack};
 use crate::{ActionRequest, Actor, ActorId, NormalAttack, PreparedTechnique, Random};
 use anyhow::Result;
@@ -307,6 +307,15 @@ impl Selection<'_, '_> {
                         return false;
                     };
                     cast.release.recovery.iter().any(|pulse| {
+                        if let crate::SpellBenefit::Buff(Buff::Quartz(element)) = pulse.benefit
+                            && !battle.actors.iter().any(|foe| {
+                                foe.side != side
+                                    && foe.weakness_known
+                                    && foe.affinity(Some(element)) == crate::Affinity::Weak
+                            })
+                        {
+                            return false;
+                        }
                         let needs = |actor: &crate::Actor| {
                             condition_benefit_needed(actor, side, category, pulse.benefit)
                         };
