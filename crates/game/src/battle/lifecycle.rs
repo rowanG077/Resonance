@@ -305,7 +305,9 @@ impl Lifecycle {
             && (order != self.order || self.order_age >= ORDER_RESELECT_DELAY)
         {
             if order != self.order {
-                self.command_events.push(command::Event::Cue(1));
+                self.command_events.push(command::Event::Cue(
+                    symphonia_constants::EffectId::Navigate.raw(),
+                ));
             }
             self.order_issuer = battle.actor_ids().find(|id| {
                 let actor = &battle.actors()[id.index()];

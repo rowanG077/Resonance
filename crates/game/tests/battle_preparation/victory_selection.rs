@@ -1,8 +1,6 @@
 use super::*;
 use resonance_battle::{ActorAvailability, ActorSet, BattleResult, Cue};
-use resonance_content::{
-    arte, diagnostics::Diagnostics, menu_data::MenuData, session::SessionData,
-};
+use resonance_content::{arte, diagnostics::Diagnostics};
 use resonance_events::{battle::DefeatPolicy, party::Party};
 use resonance_game::battle::{
     encounter::PrepareOptions,
@@ -26,57 +24,39 @@ impl results::Presentation for Display {
 #[test]
 #[ignore = "requires prepared battle and audio assets; no devices"]
 fn fallen_companion_results_place_speak_and_preserve_party_state() -> Result<()> {
-    let root = common::asset_root();
-
-    let retained = resonance_content::preparation::capture(
-        &resonance_content::library::Library::open(&root, &[])?,
-        &[],
-        || false,
-        resonance_content::diagnostics::Diagnostics::new(true),
-    )?;
-    let menus: Arc<MenuData> = Arc::new(resonance_content::menu_data::MenuData::load(&retained)?);
-    let mut data: SessionData = resonance_content::session::SessionData::load(&retained)?;
-    data.rules = Some(menus.clone());
+    let (retained, data, menus) = super::installed_session()?;
     let data = Arc::new(data);
     let catalogue: Arc<arte::Catalogue> = Arc::new(arte::Catalogue::load(&retained)?);
     let mut party = Party::new(&data, Default::default())?;
-    party.formation = vec![Character::Raine as u8, Character::Sheena as u8];
-    party.field_leader = Character::Raine as u8;
+    let raine_key =
+        native_key::<resonance_content::characters::Entry>(&retained, Character::Raine as u32)?;
+    party.formation = vec![
+        raine_key.clone(),
+        native_key::<resonance_content::characters::Entry>(&retained, Character::Sheena as u32)?,
+    ];
+    party.field_leader = Some(raine_key.clone());
     party.settings.battle_controls = [2; 4];
     for member in &mut party.members {
         member.disabled_techniques = member.techniques.clone();
     }
-    let raine = usize::from(Character::Raine as u8 - 1);
+    let raine = party
+        .members
+        .iter()
+        .position(|member| member.character == raine_key)
+        .context("missing Raine")?;
     party.members[raine].hp = 0;
     party.validate(&data)?;
-    let (_assets, prepared) = {
-        let mut snapshot = (&retained)
-            .library()
-            .context("named library is required")?
-            .snapshot();
-        let catalogue = resonance_content::battle_audio::document::Catalogue::capture(
-            &mut snapshot,
-            &(|| false),
-        )?;
-        let inputs = resonance_game::battle::encounter::Assets::capture(
-            &mut snapshot,
-            &menus,
-            &data,
-            &party,
-            opening_setup(1, DefeatPolicy::GameOver),
-            (&retained).diagnostics().clone(),
-            &(|| false),
-        )?;
-        let (assets, prepared, _) = inputs.prepare_named(
-            &menus,
-            PrepareOptions {
-                victory_story_flags: [true, true],
-                ..opening_options(4)
-            },
-            &catalogue,
-        )?;
-        Ok::<_, anyhow::Error>((assets, prepared))
-    }?;
+    let (_assets, prepared) = prepare_encounter(
+        &retained,
+        &menus,
+        &data,
+        &party,
+        opening_setup(&retained, 1, DefeatPolicy::GameOver)?,
+        PrepareOptions {
+            victory_story_flags: [true, true],
+            ..opening_options(&retained, 4)?
+        },
+    )?;
 
     let group = victory_selection::VictoryGroupId(2); // Raine's fallen-companion dialogue.
     let expected = prepared
@@ -89,7 +69,7 @@ fn fallen_companion_results_place_speak_and_preserve_party_state() -> Result<()>
         .results
         .actors
         .iter()
-        .find(|&&(_, character)| character == expected.leader)
+        .find(|(_, character)| *character == expected.leader)
         .unwrap()
         .0;
     let expected_voice = expected.voice;
@@ -99,7 +79,7 @@ fn fallen_companion_results_place_speak_and_preserve_party_state() -> Result<()>
             actor.hp = 0;
         }
     }
-    let live = resonance_battle::PreparedBattle::new(
+    let mut live = resonance_battle::PreparedBattle::new(
         (actors)
             .into_iter()
             .map(|actor| (actor, Default::default()))
@@ -108,6 +88,30 @@ fn fallen_companion_results_place_speak_and_preserve_party_state() -> Result<()>
         1,
     )?
     .finish()?;
+    let diagnostics = Diagnostics::new(true);
+    live.set_diagnostics(diagnostics.clone());
+    assert_eq!(live.recognize_result(), Some(BattleResult::Victory));
+    let mut candidate = results::Candidate::new(
+        prepared.results.clone(),
+        live.actors(),
+        party.clone(),
+        Default::default(),
+        data.clone(),
+        menus.clone(),
+        catalogue.clone(),
+    )?;
+    let context = candidate.victory_context(&live)?;
+    assert!(
+        context
+            .party
+            .iter()
+            .any(|member| member.character == raine_key && member.dead)
+    );
+    let mut draws = [0, 1].into_iter();
+    let selection = victory_selection::select(&context, || draws.next().unwrap());
+    assert_eq!(selection, victory_selection::Selection::Group(group));
+    candidate.select_victory(&live, selection)?;
+    assert_eq!(candidate.selection().unwrap().actor, expected_actor);
     assert_eq!(
         live.actors()[expected_actor.index()].availability,
         ActorAvailability::Dead

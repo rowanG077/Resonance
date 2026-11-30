@@ -48,8 +48,8 @@ impl PreparedMotions {
 pub(crate) fn prepare_motions(
     files: &Files,
     source: &Performances,
-    character: u8,
-    costume: u8,
+    character: &resonance_content::characters::Key,
+    costume: &resonance_content::costumes::Key,
     skeleton: &Skeleton,
     cancelled: &impl Fn() -> bool,
 ) -> Result<PreparedMotions> {
@@ -64,13 +64,12 @@ pub(crate) fn prepare_motions(
     for row in source
         .ordinary
         .iter()
-        .filter(|row| row.character == character && row.costume == Some(costume))
+        .filter(|row| &row.character == character && row.costume.as_ref() == Some(costume))
     {
         ensure!(!cancelled(), "victory warmup cancelled");
-        if let Some(motion) = files.diagnostics().attempt(
-            "victory performance",
-            prepared_motion(files, &row.motion, skeleton),
-        )? {
+        if row.unsupported_reason.is_none() {
+            let motion = prepared_motion(files, &row.motion, skeleton)
+                .with_context(|| format!("selected victory {}", row.motion))?;
             prepared
                 .motions
                 .insert(row.motion.clone(), (files.read(&row.motion)?, motion));
@@ -82,7 +81,7 @@ pub(crate) fn prepare_motions(
 
 #[derive(Debug, Clone)]
 pub struct Performance {
-    pub character: Character,
+    pub character: resonance_content::characters::Key,
     pub selector: u8,
     pub motion: MotionBinding,
     pub timeline: Option<Vec<(u16, Event)>>,
@@ -172,16 +171,17 @@ impl Playing {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct PostureBinding {
-    character: Character,
+    character: resonance_content::characters::Key,
+    native_role: Option<Character>,
     healthy: Option<MotionBinding>,
     weak: Option<MotionBinding>,
 }
 
 pub fn prepare_posture(
     files: &Files,
-    character: Character,
+    character: resonance_content::characters::Key,
     model: Option<&ModelDefinition>,
 ) -> Result<PostureBinding> {
     let motion = |clip| {
@@ -202,6 +202,10 @@ pub fn prepare_posture(
     let healthy = motion(super::model::MotionRole::Idle.id())?;
     let weak = motion(super::model::MotionRole::WeakIdle.id())?.or(healthy);
     Ok(PostureBinding {
+        native_role: files
+            .catalogue::<resonance_content::characters::Entry>()?
+            .get(&character)?
+            .native_role,
         character,
         healthy,
         weak,
@@ -212,13 +216,14 @@ pub fn prepare_posture(
 pub fn construct_result_actors(
     battle: &mut Battle,
     leader: ActorId,
-    roster: &[(ActorId, Character)],
+    roster: &[(ActorId, resonance_content::characters::Key)],
     postures: &[PostureBinding],
     colette_state: ColetteState,
 ) -> Result<Vec<Cue>> {
     let mut cues = Vec::new();
-    for &(id, character) in roster {
-        let binding = postures.iter().find(|row| row.character == character);
+    for (id, character) in roster {
+        let binding = postures.iter().find(|row| &row.character == character);
+        let id = *id;
         let actor = battle
             .actors()
             .get(id.index())
@@ -230,7 +235,8 @@ pub fn construct_result_actors(
         let weak = !petrified
             && (!actor.available()
                 || (id != leader && actor.hp_percent() <= i16::from(WEAK_HP_PERCENT)));
-        let sealed = character == Character::Colette && colette_state == ColetteState::Sealed;
+        let sealed = binding.is_some_and(|b| b.native_role == Some(Character::Colette))
+            && colette_state == ColetteState::Sealed;
         cues.extend(battle.reset_result_actor(id)?);
         if !petrified && !weak {
             battle.end_overlimit(id)?;
@@ -253,10 +259,12 @@ pub fn construct_result_actors(
     if matches!(
         colette_state,
         ColetteState::Alternate | ColetteState::Silent
-    ) && roster
-        .iter()
-        .any(|&(id, character)| id == leader && character == Character::Colette)
-    {
+    ) && roster.iter().any(|(id, character)| {
+        *id == leader
+            && postures.iter().any(|row| {
+                &row.character == character && row.native_role == Some(Character::Colette)
+            })
+    }) {
         battle.hide_result_weapons(leader)?;
     }
     Ok(cues)
@@ -265,8 +273,8 @@ pub fn construct_result_actors(
 pub fn prepare(
     files: &Files,
     source: &Performances,
-    character: Character,
-    costume: u8,
+    character: resonance_content::characters::Key,
+    costume: resonance_content::costumes::Key,
     model: &ModelDefinition,
 ) -> Result<(Arc<ModelDefinition>, Vec<Performance>)> {
     prepare_with_motions(files, source, character, costume, model, None)
@@ -275,18 +283,25 @@ pub fn prepare(
 pub(crate) fn prepare_with_motions(
     files: &Files,
     source: &Performances,
-    character: Character,
-    costume: u8,
+    character: resonance_content::characters::Key,
+    costume: resonance_content::costumes::Key,
     model: &ModelDefinition,
     retained: Option<&PreparedMotions>,
 ) -> Result<(Arc<ModelDefinition>, Vec<Performance>)> {
     let mut candidate = model.clone();
     let mut result = Vec::new();
     let matches = |row: &&resonance_content::battle_victory::Ordinary| {
-        row.character == character as u8 && row.costume == Some(costume)
+        row.character == character && row.costume.as_ref() == Some(&costume)
     };
     for row in source.ordinary.iter().filter(matches) {
-        let prepared = (|| {
+        if let Some(reason) = &row.unsupported_reason {
+            files.diagnostics().report(
+                "native victory capability",
+                anyhow::anyhow!("{} selector {}: {reason}", row.character, row.selector),
+            )?;
+            continue;
+        }
+        let prepared = (|| -> Result<(u16, Arc<Motion>)> {
             ensure!(row.selector < 5, "unknown victory selector");
             ensure!(
                 source
@@ -346,15 +361,15 @@ pub(crate) fn prepare_with_motions(
             );
             Ok((clip, motion))
         })();
-        let Some((clip, motion)) = files
-            .diagnostics()
-            .attempt("victory performance", prepared)?
-        else {
-            continue;
-        };
+        let (clip, motion) = prepared.with_context(|| {
+            format!(
+                "selected victory {} selector {}",
+                row.character, row.selector
+            )
+        })?;
         candidate.motions.insert(clip, motion);
         result.push(Performance {
-            character,
+            character: character.clone(),
             selector: row.selector,
             motion: MotionBinding {
                 model: model.resource,
@@ -369,6 +384,7 @@ pub(crate) fn prepare_with_motions(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::battle::rewards::tests::key;
     use resonance_content::animation::{Channel, Interpolation, NodeTrack, Track, Transform};
 
     #[test]
@@ -415,8 +431,8 @@ mod tests {
             assert_eq!(*cached, *again);
             let performances = Performances {
                 ordinary: vec![resonance_content::battle_victory::Ordinary {
-                    character: 1,
-                    costume: Some(0),
+                    character: key(1),
+                    costume: Some(key(0)),
                     selector: 0,
                     motion: "victory.glb".into(),
                     timeline: None,
@@ -424,7 +440,8 @@ mod tests {
                 }],
                 groups: vec![],
             };
-            let resident = prepare_motions(&files, &performances, 1, 0, &target, &|| false)?;
+            let resident =
+                prepare_motions(&files, &performances, &key(1), &key(0), &target, &|| false)?;
             let cached = resident.get(&files, "victory.glb", &target)?.unwrap();
             assert!(Arc::ptr_eq(
                 &cached,
@@ -476,7 +493,7 @@ mod tests {
             |mut actors, setup| {
                 setup.style.celebrate = true;
                 setup.performances.push(Performance {
-                    character: Character::Lloyd,
+                    character: key(1),
                     selector: 0,
                     motion: MotionBinding {
                         model: resonance_battle::ResourceId(1),
