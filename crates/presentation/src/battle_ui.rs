@@ -5,6 +5,13 @@ use resonance_battle::{Activity, ActorId, BattleFrame, Character, Side};
 use resonance_content::battle_ui::Art;
 use std::collections::BTreeMap;
 
+const CONTROLLER_COLORS: [[u8; 4]; 4] = [
+    [128, 64, 64, 255],
+    [64, 64, 128, 255],
+    [64, 128, 64, 255],
+    [128, 128, 64, 255],
+];
+
 const HOURGLASS_FLASH_STEP: u8 = 16;
 const HOURGLASS_FLASH_RISE: u8 = u8::MAX.div_ceil(HOURGLASS_FLASH_STEP);
 const HOURGLASS_FLASH_PEAK: u8 = 6;

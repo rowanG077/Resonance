@@ -22,7 +22,7 @@ pub(super) fn prepare(
     if catalogue == ACID_RAIN {
         return acid_rain(scene, bank, resources);
     }
-    use RecoveryTargets::{Area, LivingAllies, Target};
+    use RecoveryTargets::{Area, LivingAllies, SceneTarget, Target};
     let stat = |condition, percent| SpellBenefit::Stat {
         condition,
         percent,
@@ -78,7 +78,7 @@ pub(super) fn prepare(
             },
             None,
         ),
-        121 => (225, 91, SpellBenefit::Resurrect(30), Target, None),
+        121 => (225, 91, SpellBenefit::Resurrect(30), SceneTarget, None),
         122 => (235, 81, SpellBenefit::Hp(70), LivingAllies, Some(2)),
         123 => (225, 0, SpellBenefit::Buff(Buff::Revive), Target, None),
         _ => anyhow::bail!("unknown stored recovery spell {catalogue}"),
@@ -155,10 +155,10 @@ pub(super) fn prepare(
         )),
         ..stored_spells::scene_spell(
             scene, // Ground circles and their upper layers must share the same floor origin.
-            if matches!(catalogue, 117 | 118 | 120 | 121) {
-                SpellOrigin::TargetGround
-            } else {
-                SpellOrigin::Target
+            match catalogue {
+                121 => SpellOrigin::SceneGround { toward_caster: 0. },
+                117 | 118 | 120 => SpellOrigin::TargetGround,
+                _ => SpellOrigin::Target,
             },
             active_ticks,
         )?

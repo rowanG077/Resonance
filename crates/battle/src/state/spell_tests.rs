@@ -26,6 +26,7 @@ fn volley(definition: crate::PreparedSpell, battle: &Battle) -> crate::release::
         definition: Arc::new(definition),
         actor: ActorId(0),
         target: ActorId(1),
+        release_target: ActorId(1),
         projectile_target: battle.actors[1].effect_origin(),
         slot: SpellSlot::Primary,
         age: 0,

@@ -12,6 +12,163 @@ fn released(frame: &crate::BattleFrame, actor: ActorId) -> Option<ActionId> {
     })
 }
 
+fn support_cast() -> Result<PreparedBattle> {
+    let mut prepared = delay::controlled_prepared(Control::Manual, 4, CASTER_TP);
+    prepared.resources.actor_setup[0].techniques[0]
+        .capabilities
+        .target = crate::TechniqueTarget::Ally;
+    let release = Arc::make_mut(&mut casting_definition(&mut prepared).release);
+    release.projectiles.clear();
+    release.recovery = vec![crate::SpellRecovery {
+        at: 5,
+        duration: 1,
+        targets: crate::RecoveryTargets::Target,
+        benefit: crate::SpellBenefit::Hp(30),
+        effect: None,
+        effect_placement: Default::default(),
+        flash: None,
+    }];
+    // The first ally, caster and fallen ally occupy consecutive HUD slots, in a
+    // different order from the simulation's actor IDs.
+    prepared.actors[0].control_slot = crate::ControllerPort::Two;
+    prepared.actors[2].control_slot = crate::ControllerPort::Three;
+    prepared.actors[2].hp = 0;
+    let mut actors: Vec<_> = prepared
+        .actors
+        .into_iter()
+        .zip(prepared.resources.actor_setup)
+        .collect();
+    actors.push((crate::tests::actor(Side::Party), actors[2].1.clone()));
+    actors.swap(0, 3);
+    PreparedBattle::new(actors, prepared.resources.actions, 1)
+}
+
+#[test]
+fn support_cursor_rebinds_on_input_and_resolves_the_heal_at_impact() -> Result<()> {
+    let first = ActorId(0);
+    let ally = ActorId(2);
+    let caster = ActorId(3);
+    let mut battle = support_cast()?.finish()?;
+    let mut input = crate::ControlInput::neutral(caster);
+    input.assigned_arte = Some(TechniqueId(66));
+    battle.step(input.into())?;
+    input.assigned_arte = None;
+    input.technique.held = true;
+    let target = |actor, eligible| Some(crate::CastTarget { actor, eligible });
+    for (step, expected, eligible) in [
+        (0, caster, true),
+        (-1, first, true),
+        (-1, ally, false),
+        (-1, caster, true),
+        (1, ally, false),
+    ] {
+        input.cast_target_step = step;
+        let frame = battle.step(input.into())?;
+        assert_eq!(
+            frame.actors[caster.index()].cast_target,
+            target(expected, eligible)
+        );
+    }
+    let check_heal = |mut battle: Battle, recipient: ActorId| -> Result<()> {
+        let hp = battle.actor(recipient)?.hp;
+        crate::tests::step_idle(&mut battle, 10)?;
+        assert_eq!(battle.actor(recipient)?.hp, hp + 30);
+        assert_eq!(battle.snapshot().actors[caster.index()].cast_target, None);
+        assert_eq!(battle.target(caster), Some(ActorId(1)));
+        Ok(())
+    };
+    // Selecting the fallen ally chose the caster. Revival updates the marker,
+    // but only a fresh stick edge changes the spell's recipient.
+    crate::tests::revive(&mut battle, ally, 1, &mut Vec::new())?;
+    assert_eq!(
+        battle.snapshot().actors[caster.index()].cast_target,
+        target(ally, true)
+    );
+    check_heal(battle.clone(), caster)?;
+    battle.set_control_mode(caster, Control::SemiAuto)?;
+    for step in [1, -1] {
+        input.cast_target_step = step;
+        battle.step(input.into())?;
+    }
+    check_heal(battle.clone(), ally)?;
+    // Reordering moves the portraits underneath the cursor. A stationary
+    // cursor preserves the recipient selected on the previous edge.
+    let mut reordered = battle.clone();
+    reordered.reorder_party(&[caster, ally, first])?;
+    assert_eq!(
+        reordered.snapshot().actors[caster.index()].cast_target,
+        target(first, true)
+    );
+    check_heal(reordered.clone(), ally)?;
+    // A heal aimed at an ally who subsequently falls uses the spell's normal
+    // fallback to the first living ally when its recovery pulse executes.
+    for (mut battle, fallback, portrait) in [
+        (battle, first, target(ally, false)),
+        (reordered, caster, target(first, true)),
+    ] {
+        battle.actors[ally.index()].hp = 0;
+        battle.enter_death(ally, &mut Vec::new());
+        assert_eq!(
+            battle.snapshot().actors[caster.index()].cast_target,
+            portrait
+        );
+        check_heal(battle.clone(), fallback)?;
+        // The recipient can recover after dispatch but before the heal lands.
+        assert!(released(&battle.step(BattleInput::default())?, caster).is_some());
+        crate::tests::step_idle(&mut battle, 2)?;
+        crate::tests::revive(&mut battle, ally, 1, &mut Vec::new())?;
+        check_heal(battle, ally)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn resurrection_keeps_the_fallen_ally_chosen_when_its_scene_opens() -> Result<()> {
+    let selected = ActorId(0);
+    let fallen = ActorId(2);
+    let caster = ActorId(3);
+    let mut prepared = support_cast()?;
+    prepared.resources.actor_setup[caster.index()].techniques[0]
+        .capabilities
+        .revives = true;
+    let spell = Arc::make_mut(&mut casting_definition(&mut prepared).release);
+    spell.transition_ticks = 1;
+    spell.origin = crate::SpellOrigin::SceneGround { toward_caster: 0. };
+    spell.recovery[0].targets = crate::RecoveryTargets::SceneTarget;
+    spell.recovery[0].benefit = crate::SpellBenefit::Resurrect(30);
+    let mut battle = prepared.finish()?;
+    battle.enter_petrified(selected, &mut Vec::new());
+    battle.step(
+        ActionRequest {
+            actor: caster,
+            action: CAST,
+            target: fallen,
+        }
+        .into(),
+    )?;
+    let mut input = crate::ControlInput::neutral(caster);
+    input.cast_target_step = 1;
+    let frame = battle.step(input.into())?;
+    assert_eq!(
+        frame.actors[caster.index()].cast_target,
+        Some(crate::CastTarget {
+            actor: selected,
+            eligible: true
+        })
+    );
+    crate::tests::step_idle(&mut battle, 7)?;
+    let volley = battle.volleys.values().next().unwrap();
+    assert_eq!(volley.release_target, selected);
+    assert_eq!(volley.target, fallen);
+    // The selected ally falls after the scene has found a different body.
+    battle.actors[selected.index()].hp = 0;
+    battle.enter_death(selected, &mut Vec::new());
+    crate::tests::step_idle(&mut battle, 5)?;
+    assert_eq!(battle.actor(fallen)?.hp, 30);
+    assert_eq!(battle.actor(selected)?.hp, 0);
+    Ok(())
+}
+
 #[test]
 fn ordinary_and_stored_casts_keep_support_and_opponent_targets_without_repaying() {
     for (stored, support) in [(false, false), (true, false), (false, true), (true, true)] {
@@ -25,10 +182,10 @@ fn ordinary_and_stored_casts_keep_support_and_opponent_targets_without_repaying(
                     member: 1,
                 },
                 apex: 120.,
-                speed: 1.,
+                speed: 40.,
                 benefit: crate::SpellBenefit::Tp(15),
             };
-            release.duration = 300;
+            prepared.actors[2].tp = 0;
             prepared.resources.actor_setup[0].techniques[0]
                 .capabilities
                 .target = crate::TechniqueTarget::Ally;
@@ -44,11 +201,28 @@ fn ordinary_and_stored_casts_keep_support_and_opponent_targets_without_repaying(
             input.actions[0].target = ActorId(2);
             battle.step(input).unwrap();
             if support {
-                assert_eq!(battle.runtime[0].support_target, ActorId(2));
+                let ally = ActorId(2);
+                assert_eq!(battle.runtime[0].support_target, ally);
+                battle.actors[ally.index()].hp = 0;
+                battle.enter_death(ally, &mut Vec::new());
+                let mut input = crate::ControlInput::neutral(ActorId(0));
+                input.technique.held = true;
+                input.cast_target_step = 1;
+                battle.step(input.into()).unwrap();
+                let frame = battle.step(input.into()).unwrap();
+                assert_eq!(
+                    frame.actors[0].cast_target,
+                    Some(crate::CastTarget {
+                        actor: ally,
+                        eligible: true
+                    })
+                );
             }
         }
         battle.runtime[0].target = ActorId(1);
-        battle.runtime[0].support_target = ActorId(2);
+        if stored {
+            battle.runtime[0].support_target = ActorId(2);
+        }
         let mut frame = if stored {
             spell_charge::enter_recovery(&mut battle)
         } else {
@@ -71,11 +245,19 @@ fn ordinary_and_stored_casts_keep_support_and_opponent_targets_without_repaying(
             "stored={stored}, support={support}"
         );
         assert_eq!(battle.actors[0].stored_spell, None);
+        if support && !stored {
+            // Charge is already in flight when its selected ally revives.
+            crate::tests::step_idle(&mut battle, 2).unwrap();
+            crate::tests::revive(&mut battle, ActorId(2), 1, &mut Vec::new()).unwrap();
+        }
         for _ in 0..8 {
             let frame = battle.step(BattleInput::default()).unwrap();
             assert!(released(&frame, ActorId(0)).is_none());
             assert_eq!(battle.actors[0].tp, initial_tp - cost);
             assert_eq!(battle.technique_uses(ActorId(0), TechniqueId(66)), Some(50));
+        }
+        if support {
+            assert_eq!(battle.actors[2].tp, 15);
         }
     }
 }

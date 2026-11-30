@@ -108,6 +108,7 @@ struct LocalControls {
     stick: [i8; 2],
     c_stick: [i8; 2],
     navigation: [DirectionRepeat; 6],
+    consumed_cast_edges: [i8; 2],
 }
 impl LocalControls {
     fn clear(&mut self) {
@@ -118,6 +119,7 @@ impl LocalControls {
         for direction in &mut self.navigation {
             direction.clear();
         }
+        self.consumed_cast_edges = [0; 2];
     }
 
     fn held_directions(&self) -> [i8; 6] {
@@ -178,6 +180,12 @@ impl LocalControls {
             stick: self.stick,
             pressed_direction: [directions[0].pressed, directions[1].pressed],
             step: directions[0].step,
+            cast_target_step: [directions[0].pressed, directions[2].pressed]
+                .into_iter()
+                .zip(self.consumed_cast_edges)
+                .filter_map(|(edge, consumed)| (edge != consumed).then_some(edge))
+                .sum::<i8>()
+                .signum(),
             assist: [1, -1].map(|sign| BattleButton {
                 held: directions[3].held == sign,
                 pressed: directions[3].pressed == sign,
@@ -289,6 +297,7 @@ struct ControllerSample {
     pressed_direction: [i8; 2],
     assist: [BattleButton; 2],
     step: i8,
+    cast_target_step: i8,
 }
 impl ControllerSample {
     fn actor_input(
@@ -317,6 +326,7 @@ impl ControllerSample {
                 target: self.target,
                 assist: self.assist,
                 target_step: self.step,
+                cast_target_step: self.cast_target_step,
             });
         }
         let rhythm = actor.equipment.casting.rhythm
@@ -551,7 +561,44 @@ impl Controls {
                 ));
             }
         }
-        let mut filtered = physical.without(consumed);
+        // Arte chords use the dominant direction of each stick. A diagonal
+        // that triggers an Up shortcut also claims that stick's sideways tilt.
+        use resonance_content::input::AxisDirection::*;
+        let mut cast_consumed = consumed.clone();
+        for axes in [
+            [LeftLeft, LeftRight, LeftDown, LeftUp],
+            [RightLeft, RightRight, RightDown, RightUp],
+        ] {
+            let axes = axes.map(PhysicalInput::Axis);
+            if axes.iter().any(|axis| consumed.contains(axis)) {
+                cast_consumed.extend(axes);
+            }
+        }
+        let mut filtered = physical.without(&cast_consumed);
+        let slot = &mut self.slots[port];
+        if !consumed.is_empty() || slot.consumed_cast_edges != [0; 2] {
+            let horizontal = |state: &crate::input::PhysicalState| {
+                Vec2::new(state.movement(map).x, state.camera(map).x)
+            };
+            let held = horizontal(&physical);
+            let unbound = horizontal(&filtered);
+            // The inputs claimed by the chord still own a latched edge when the
+            // stick relaxes below the navigation threshold before combat steps.
+            let claimed = held - unbound;
+            let held = quantize(held).map(direction);
+            let unbound = quantize(unbound).map(direction);
+            for (stick, axis) in [0, 2].into_iter().enumerate() {
+                let sign = claimed[stick].signum() as i8;
+                if claimed[stick] != 0. && unbound[stick] != sign {
+                    slot.consumed_cast_edges[stick] = sign;
+                } else if held[stick] != 0 && held[stick] != slot.navigation[axis].held {
+                    slot.consumed_cast_edges[stick] = 0;
+                }
+            }
+        }
+        for axis in cast_consumed.difference(consumed) {
+            filtered.restore_input(&physical, axis);
+        }
         for action in [
             StandardAction::MoveLeft,
             StandardAction::MoveRight,
@@ -910,6 +957,25 @@ mod tests {
         accepting: bool,
     ) -> Frame {
         let actor = actor(ControllerPort::One, Control::Manual);
+        gather_routed_sample(
+            controls,
+            physical,
+            map,
+            (0, &actor, bindings),
+            menu_open,
+            accepting,
+        );
+        controls.sample(&Default::default())
+    }
+
+    fn gather_routed_sample(
+        controls: &mut Controls,
+        physical: crate::input::PhysicalState,
+        map: &resonance_content::input::Keymap,
+        (member, actor, bindings): (usize, &Actor, &[resonance_content::input::ArteBinding]),
+        menu_open: bool,
+        accepting: bool,
+    ) {
         physical.track_menu_presses(&mut controls.keyboard_presses, menu_open);
         let resolution = crate::input::resolve_arte_bindings(
             0,
@@ -917,13 +983,17 @@ mod tests {
             controls.menu_inputs(0),
             &controls.held_bindings,
             map,
-            [(ActorId::from_index(0).unwrap(), &actor, 0, bindings)],
+            [(
+                ActorId::from_index(member).unwrap(),
+                actor,
+                member,
+                bindings,
+            )],
         );
         let active = resolution.active.clone();
         let filtered = controls.route_artes(0, physical, map, resolution, accepting);
         controls.slots[0].gather(Sample::physical(&filtered, map));
         controls.held_bindings = active;
-        controls.sample(&Default::default())
     }
     fn binding(keys: &[&str]) -> resonance_content::input::ArteBinding {
         use resonance_content::input::{ArteBinding, InputChord, PhysicalInput};
@@ -1205,6 +1275,74 @@ mod tests {
             "a different Attack binding still works"
         );
     }
+
+    #[test]
+    fn a_bound_stick_orders_an_arte_without_moving_the_cast_cursor() {
+        use GamepadAxis::{LeftStickX, LeftStickY, RightStickX, RightStickY};
+        use resonance_content::input::{ArteBinding, AxisDirection::*, InputChord};
+
+        let map = Default::default();
+        let party = [
+            actor(ControllerPort::One, Control::Manual),
+            actor(ControllerPort::Two, Control::Auto),
+        ];
+        for (axis, vertical, direction, final_tilt, other_tap) in [
+            (LeftStickX, None, LeftRight, 0.75, 0),
+            (RightStickX, None, RightRight, 0.75, 0),
+            (LeftStickX, Some(LeftStickY), LeftUp, 0.75, 0),
+            (RightStickX, Some(RightStickY), RightUp, 0.75, 0),
+            // The bound tilt can relax before the button press. A tap of the other stick still counts.
+            (LeftStickX, None, LeftRight, 0.4, 0),
+            (RightStickX, None, RightRight, 0.4, -1),
+        ] {
+            let bindings = [ArteBinding {
+                technique: 66,
+                chord: InputChord(vec![
+                    PhysicalInput::Button("East".into()),
+                    PhysicalInput::Axis(direction),
+                ]),
+            }];
+            let mut controls = Controls::default();
+            let mut pad = Gamepad::default();
+            if let Some(vertical) = vertical {
+                pad.analog_mut().set(vertical, 1.);
+            }
+            // Order the other party member while continuing the player's own chant.
+            let other = if axis == LeftStickX {
+                RightStickX
+            } else {
+                LeftStickX
+            };
+            for (tilt, tap, button) in [(0.75, other_tap, false), (final_tilt, 0, true)] {
+                pad.analog_mut().set(axis, tilt);
+                pad.analog_mut().set(other, f32::from(tap));
+                if button {
+                    pad.digital_mut().press(GamepadButton::East);
+                }
+                gather_routed_sample(
+                    &mut controls,
+                    crate::input::PhysicalState::gamepad(&pad),
+                    &map,
+                    (1, &party[1], &bindings),
+                    false,
+                    true,
+                );
+            }
+            let frame = controls.sample(&Default::default());
+            let inputs = inputs(&frame, &party);
+            assert_eq!(
+                inputs[1].assigned_arte,
+                Some(resonance_battle::TechniqueId(66))
+            );
+            assert_eq!(
+                inputs[0].cast_target_step, other_tap,
+                "{direction:?} at {final_tilt}"
+            );
+            if axis == LeftStickX {
+                assert!(inputs[0].stick[0] > 0);
+            }
+        }
+    }
     #[test]
     fn contextual_controls_never_execute_arte_bindings_or_consume_their_buttons() {
         let mut controls = Controls::default();
@@ -1430,6 +1568,7 @@ mod tests {
                 };
                 assert_eq!(input.horizontal_pressed, sign);
                 assert_eq!(input.target_step, sign);
+                assert_eq!(input.cast_target_step, sign);
                 assert!(input.attack.held && input.attack.pressed);
             }
         }
@@ -1468,6 +1607,10 @@ mod tests {
             .collect();
         assert!(events.contains(&0));
         assert!(events.contains(&1));
+        analog.c_stick[0] = -(STICK_RANGE as i8);
+        assert_eq!(analog.sample(&settings).cast_target_step, -1);
+        assert_eq!(analog.sample(&settings).cast_target_step, 0);
+        assert_eq!(first.cast_target_step, 0);
         analog.extra[0].held = true;
         assert_eq!(analog.sample(&settings).menu, None);
         analog.stick[0] = 0;
