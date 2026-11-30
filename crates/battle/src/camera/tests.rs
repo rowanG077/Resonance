@@ -342,7 +342,7 @@ fn stored_spell_framing_matches_recorded_casts_and_returns() -> Result<()> {
             while age < sample.age {
                 age += 1;
                 if age <= 60 {
-                    shot.cast(recording.caster, recording.stage_pitch);
+                    shot.focus_on(recording.caster, recording.stage_pitch);
                 } else {
                     shot.return_to(ordinary);
                 }
@@ -405,9 +405,9 @@ fn active_scene_camera_starts_at_initialization_holds_then_restores_tracking() -
     camera.step(&actors, ActorId(1), false, Update::Held)?;
     assert_eq!(camera.frame(), held);
     for _ in 0..60 {
-        camera.step(&actors, ActorId(1), false, Update::Spell(ActorId(1)))?;
+        camera.step(&actors, ActorId(1), false, Update::CloseUp(ActorId(1)))?;
     }
-    camera.step(&actors, ActorId(1), false, Update::CommandMenu)?;
+    camera.step(&actors, ActorId(1), false, Update::PausedTracking)?;
     assert_eq!(camera.scene, Some(framing));
     for _ in 0..60 {
         camera.step(&actors, ActorId(1), false, Update::Tracking)?;
@@ -439,7 +439,7 @@ fn active_scene_camera_starts_at_initialization_holds_then_restores_tracking() -
 }
 
 #[test]
-fn paused_leader_switch_redirects_the_return_from_a_spell_close_up() -> Result<()> {
+fn leader_switch_redirects_the_return_from_a_spell_close_up() -> Result<()> {
     let mut actors = actors();
     actors.truncate(2);
     actors[0].position[0] = 100.;
@@ -447,28 +447,32 @@ fn paused_leader_switch_redirects_the_return_from_a_spell_close_up() -> Result<(
     let mut companion = actors[0].clone();
     companion.position[0] = -1000.;
     actors.push(companion);
-    let mut menu = camera(&actors, true);
-    for _ in 0..60 {
-        menu.step(&actors, ActorId(1), false, Update::Spell(ActorId(0)))?;
-    }
-    let close_up = menu.frame();
-    menu.definition.leader = ActorId(2);
-    menu.step(&actors, ActorId(1), false, Update::CommandMenu)?;
-    // The 900-unit horizontal gap to the new midpoint gives a 96-unit step.
-    let first = sub(menu.frame().focus, close_up.focus);
-    assert!(first[0] < 0. && (distance::length(first) - 96.).abs() < 0.001);
-    for _ in 0..60 {
-        if menu.spell.is_none() {
-            break;
+    for update in [Update::PausedTracking, Update::Tracking] {
+        let mut camera = camera(&actors, true);
+        for _ in 0..60 {
+            camera.step(&actors, ActorId(1), false, Update::CloseUp(ActorId(0)))?;
         }
-        menu.step(&actors, ActorId(1), false, Update::CommandMenu)?;
+        let close_up = camera.frame();
+        camera.definition.leader = ActorId(2);
+        camera.step(&actors, ActorId(1), false, update)?;
+        // The 900-unit horizontal gap to the new midpoint gives a 96-unit step.
+        let first = sub(camera.frame().focus, close_up.focus);
+        assert!(first[0] < 0. && (distance::length(first) - 96.).abs() < 0.001);
+        for _ in 0..60 {
+            if camera.spell.is_none() {
+                break;
+            }
+            camera.step(&actors, ActorId(1), false, update)?;
+        }
+        assert!(camera.spell.is_none());
+        let handoff = camera.frame();
+        camera.step(&actors, ActorId(1), false, update)?;
+        let next = camera.frame();
+        assert!(handoff.focus[0] > -800. && next.focus[0] < handoff.focus[0]);
+        assert!(
+            ((handoff.eye[1] - handoff.focus[1]) - (next.eye[1] - next.focus[1])).abs() < 0.001
+        );
     }
-    assert!(menu.spell.is_none());
-    let handoff = menu.frame();
-    menu.step(&actors, ActorId(1), false, Update::CommandMenu)?;
-    let next = menu.frame();
-    assert!(handoff.focus[0] > -800. && next.focus[0] < handoff.focus[0]);
-    assert!(((handoff.eye[1] - handoff.focus[1]) - (next.eye[1] - next.focus[1])).abs() < 0.001);
     Ok(())
 }
 

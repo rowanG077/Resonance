@@ -84,7 +84,7 @@ impl Protection {
         self.protect_transition(180);
     }
 
-    /// Shared protection for Escape and lethal rescue.
+    /// Enter Escape protection and preserve any longer remaining timer.
     pub(crate) fn protect_transition(&mut self, duration: u32) {
         self.mode = ProtectionMode::Escape;
         self.remaining = self.remaining.max(duration);
