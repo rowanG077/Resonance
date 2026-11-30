@@ -24,7 +24,7 @@ fn fixture(defeated: Option<Side>) -> Result<PreparedFixture> {
             setup.style.play_music = true;
             setup.style.celebrate = true;
             setup.victory_voices.insert(
-                crate::battle::party::Character::Lloyd,
+                setup.actors[0].1.clone(),
                 vec![[Some(resonance_battle::Sound::Stream(29)); 2]; 5],
             );
             setup.enemies[0].reward.gald = 50;
@@ -417,12 +417,16 @@ fn victory_fades_and_confirmation_keep_the_result_opening_readable() -> Result<(
             assert_eq!(pending.party.gald, 50);
             assert_eq!(pending.party.members[0].tp, 19);
             assert_eq!(fixture.battle.actors()[0].tp, 19);
-            assert!(pending.results.notices.contains(
-                &crate::battle::results::ResultNotice::TpRecovery {
-                    character: crate::battle::party::Character::Lloyd,
-                    amount: 10
-                }
-            ));
+            assert!(
+                pending.results.notices.contains(
+                    &crate::battle::results::ResultNotice::TpRecovery {
+                        character: fixture.candidate.persistent_party().members[0]
+                            .character
+                            .clone(),
+                        amount: 10
+                    }
+                )
+            );
             assert_eq!(pending.accepted, visit >= 167);
         }
         if let Some(outcome) = frame.outcome {

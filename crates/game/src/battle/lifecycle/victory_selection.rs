@@ -2,6 +2,7 @@
 use crate::battle::results::PreparedGroup;
 use resonance_battle::{Control, Sound};
 use resonance_content::battle_victory::{Condition, SelectionRule};
+use symphonia_constants::ColetteAngelStage;
 
 use crate::battle::party::Character;
 
@@ -15,11 +16,15 @@ pub enum ColetteState {
 
 impl From<u32> for ColetteState {
     fn from(value: u32) -> Self {
-        match value {
-            0 => Self::Normal,
-            301..=999 => Self::Silent,
-            1000 => Self::Sealed,
-            _ => Self::Alternate,
+        use ColetteAngelStage::{BeforeFirstSeal, FourthSealNightComplete, SoulLost};
+        if value == BeforeFirstSeal.raw() {
+            Self::Normal
+        } else if (FourthSealNightComplete.raw()..SoulLost.raw()).contains(&value) {
+            Self::Silent
+        } else if value == SoulLost.raw() {
+            Self::Sealed
+        } else {
+            Self::Alternate
         }
     }
 }
@@ -32,7 +37,8 @@ impl ColetteState {
 
 #[derive(Debug, Clone)]
 pub struct Participant {
-    pub character: Character,
+    pub character: resonance_content::characters::Key,
+    pub native_role: Option<Character>,
     pub available: bool,
     pub dead: bool,
     pub hp_percent: u8,
@@ -46,8 +52,8 @@ pub struct Participant {
 
 #[derive(Debug, Clone)]
 pub struct Context<'a> {
-    pub leader: Character,
-    pub formation: u16,
+    pub leader: resonance_content::characters::Key,
+    pub formation: resonance_content::battle_rules::FormationKey,
     pub party: Vec<Participant>,
     pub colette: ColetteState,
     pub presea_recovered: bool,
@@ -95,12 +101,8 @@ impl Context<'_> {
     ) -> bool {
         self.party
             .iter()
-            .find(|member| member.character == character)
+            .find(|member| member.native_role == Some(character))
             .is_some_and(predicate)
-    }
-
-    fn available(&self, character: Character) -> bool {
-        self.member_is(character, |member| member.available && !member.dead)
     }
 
     fn close(&self, character: Character) -> bool {
@@ -188,11 +190,11 @@ pub fn select(context: &Context<'_>, mut next: impl FnMut() -> u16) -> Selection
     for group in &groups {
         if let SelectionRule::Encounter { formations, .. } = &group.selection
             && formations.contains(&context.formation)
-            && group.participants.iter().all(|&character| {
+            && group.participants.iter().all(|character| {
                 context
                     .party
                     .iter()
-                    .any(|member| member.character == character)
+                    .any(|member| &member.character == character)
             })
         {
             return Selection::Group(group.id);
@@ -206,15 +208,24 @@ pub fn select(context: &Context<'_>, mut next: impl FnMut() -> u16) -> Selection
             };
             let eligible = group
                 .required_leader
-                .is_none_or(|leader| leader == context.leader)
-                && group.participants.iter().all(|&character| {
-                    fallen_companions(group.condition).contains(&character)
+                .as_ref()
+                .is_none_or(|leader| leader == &context.leader)
+                && group.participants.iter().all(|character| {
+                    context
+                        .party
+                        .iter()
+                        .find(|member| &member.character == character)
+                        .and_then(|member| member.native_role)
+                        .is_some_and(|role| fallen_companions(group.condition).contains(&role))
                         || context.party.iter().any(|member| {
-                            member.character == character && member.available && !member.dead
+                            &member.character == character && member.available && !member.dead
                         })
                 })
                 && (context.colette.can_speak()
-                    || !group.participants.contains(&Character::Colette))
+                    || !context.party.iter().any(|member| {
+                        member.native_role == Some(Character::Colette)
+                            && group.participants.contains(&member.character)
+                    }))
                 && context.eligible(group.condition);
             if !eligible {
                 continue;
@@ -230,17 +241,20 @@ pub fn select(context: &Context<'_>, mut next: impl FnMut() -> u16) -> Selection
 fn ordinary_pose(context: &Context<'_>, sample: u16) -> u8 {
     use Character::*;
     let varied_pose = |draw: u16| if draw.is_multiple_of(10) { 3 } else { 2 };
-    if context.leader == Colette && context.colette == ColetteState::Normal {
+    let leader = context
+        .party
+        .iter()
+        .find(|member| member.character == context.leader);
+    let role = leader.and_then(|member| member.native_role);
+    if role == Some(Colette) && context.colette == ColetteState::Normal {
         return varied_pose(sample);
     }
-    if context.leader == Presea && !context.presea_recovered {
+    if role == Some(Presea) && !context.presea_recovered {
         return 2;
     }
-    if !context.available(context.leader)
-        || context.member_is(context.leader, |member| {
-            member.hp_percent < INJURED_HP_PERCENT
-        })
-    {
+    if leader.is_none_or(|member| {
+        !member.available || member.dead || member.hp_percent < INJURED_HP_PERCENT
+    }) {
         return 1;
     }
     if context
@@ -250,7 +264,7 @@ fn ordinary_pose(context: &Context<'_>, sample: u16) -> u8 {
     {
         return 0;
     }
-    if context.leader == Colette || !context.party_was_hit {
+    if role == Some(Colette) || !context.party_was_hit {
         return 4;
     }
     varied_pose(sample)
@@ -258,14 +272,14 @@ fn ordinary_pose(context: &Context<'_>, sample: u16) -> u8 {
 
 /// Solo lines belong to the chosen celebration; only its paired variation is random.
 pub fn ordinary_voice(
-    character: Character,
+    character: impl Into<Option<Character>>,
     pose: u8,
     sample: u16,
     choices: &[[Option<Sound>; 2]],
 ) -> Option<Sound> {
-    let (pose, variation) = match (character, pose) {
-        (Character::Colette, 2) => (3, 0),
-        (Character::Colette, 3) => (3, 1),
+    let (pose, variation) = match (character.into(), pose) {
+        (Some(Character::Colette), 2) => (3, 0),
+        (Some(Character::Colette), 3) => (3, 1),
         (_, pose) => (usize::from(pose), usize::from(sample & 1)),
     };
     choices.get(pose)?[variation]
