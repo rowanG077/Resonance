@@ -121,6 +121,10 @@ pub enum ModelRequest {
         actor: ActorId,
         layers: [u8; 4],
     },
+    KnockoutExpression {
+        actor: ActorId,
+        layers: [u8; 4],
+    },
     ActiveExpression {
         actor: ActorId,
     },
@@ -199,6 +203,7 @@ impl ModelRequest {
             | Self::Hurt { actor, .. }
             | Self::Common { actor, .. }
             | Self::Expression { actor, .. }
+            | Self::KnockoutExpression { actor, .. }
             | Self::ActiveExpression { actor }
             | Self::Tint { actor, .. }
             | Self::Weapon { actor, .. }
@@ -950,7 +955,7 @@ impl Models {
                 let clip = match pose {
                     CommonPose::Idle => {
                         let owner = &actors[actor.index()];
-                        model.shown.texture_layers = model.definition.idle_expression;
+                        model.set_expression(model.definition.idle_expression);
                         model.idle_clip(owner)
                     }
                     CommonPose::Jump => motions.jump,
@@ -1023,10 +1028,10 @@ impl Models {
                     }
                 }
             }
-            Expression { layers, .. } => model.shown.texture_layers = layers,
-            ActiveExpression { .. } => {
-                model.shown.texture_layers = model.definition.active_expression;
-            }
+            Expression { layers, .. } => model.set_expression(layers),
+            // The knockout replaces even story-selected eyes until another expression is set.
+            KnockoutExpression { layers, .. } => model.shown.texture_layers = layers,
+            ActiveExpression { .. } => model.set_expression(model.definition.active_expression),
             Tint { color, .. } => model.tint_flash = Some(color),
             Weapon { slot, visible, .. } => model.weapon_visible(slot, visible)?,
             MoveWeapon {
