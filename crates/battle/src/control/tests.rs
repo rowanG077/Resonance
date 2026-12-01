@@ -1447,6 +1447,77 @@ fn physical_target_holds_continue_during_pause_but_selection_waits_for_gameplay(
 }
 
 #[test]
+fn inspecting_a_distant_opponent_respects_the_zoom_setting() -> Result<()> {
+    let owner = ActorId(0);
+    for (auto_zoom, focus_x, radius) in [(true, 300., 5600.), (false, 1650., 2400.)] {
+        let mut candidate = prepared(Control::Manual);
+        candidate.actors[0].position = [-300., 0., 0.];
+        candidate.actors[1].position = [1650., 0., 0.];
+        candidate.actors[1].wide_camera = true;
+        let mut battle = candidate
+            .with_camera(crate::CameraDefinition {
+                leader: owner,
+                stage_pitch: 0.,
+                auto_zoom,
+                yaw_limits: None,
+            })?
+            .finish()?;
+        battle.set_decision_target(owner, ActorId(1))?;
+        let mut held = ControlInput::neutral(owner);
+        held.target.held = true;
+        for _ in 0..120 {
+            battle.step(held.into())?;
+        }
+        let frame = battle.snapshot();
+        assert_eq!(frame.target_selector, Some(owner));
+        let before = frame.camera.unwrap();
+        assert_eq!(before.focus, [focus_x, 120., 0.]);
+        assert_eq!((before.radius, before.pitch), (radius, 15.5));
+
+        // Inspect during the last update of Omega Tempest's 3750-unit camera request.
+        battle.camera.as_mut().unwrap().request_distance(3750., 1);
+        assert_eq!(battle.step(held.into())?.camera, Some(before));
+        held.target_step = 1;
+        let switched = battle.step(held.into())?;
+        assert_eq!(switched.targets[owner.index()], Some(ActorId(2)));
+        let after = switched.camera.unwrap();
+        assert_eq!(after.yaw, before.yaw);
+        let (pan, switched_radius) = if auto_zoom {
+            // The nearer opponent brings the martial minimum into effect.
+            (15., 5307.5)
+        } else {
+            (22.5, 2400.)
+        };
+        assert_eq!(
+            (after.focus[0], after.radius),
+            (focus_x - pan, switched_radius)
+        );
+        // On the switch the eye pans along X. The change in zoom reaches it one visit later.
+        assert!(after.eye[0] < before.eye[0]);
+        assert_eq!(after.eye[1..], before.eye[1..]);
+        if auto_zoom {
+            held.target_step = 0;
+            let next = battle.step(held.into())?.camera.unwrap();
+            assert!(next.eye[2] < after.eye[2]);
+
+            battle.step(ControlInput::neutral(owner).into())?;
+            battle.step(Default::default())?; // Let the martial camera request expire.
+            battle.actors[0].position[0] = 450.;
+            battle.actors[2].hp = 0;
+            battle.defeat_actor(ActorId(2), &mut Vec::new());
+            for _ in 0..90 {
+                battle.step(held.into())?;
+            }
+            // Close to the surviving dragon, automatic zoom stops at its wide-view minimum.
+            let frame = battle.snapshot();
+            assert_eq!(frame.targets[owner.index()], Some(ActorId(1)));
+            assert_eq!(frame.camera.unwrap().radius, 2800.);
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn target_selector_pauses_all_actors_and_actions_until_release() -> Result<()> {
     let mut candidate = prepared(Control::Manual);
     crate::tests::assign_action(&mut candidate, 1, crate::ActionKey(0));
