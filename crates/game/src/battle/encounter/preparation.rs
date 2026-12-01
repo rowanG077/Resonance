@@ -2295,6 +2295,7 @@ impl Assets {
                 .with_hosted_participants(hosted_participants)?
                 .with_entry_choices(entry_choices)?
                 .with_arena_boundary()
+                .with_stun_sound(sound(Sound::Cue(battle::audio::STUN_CHIRP))?)
                 .with_hover_bobbing(hover_bobbing)?
                 .with_unison_gauge(party.unison_gauge, enabled & 0x02 != 0, initial_unison_full)?
                 .with_grade_rank(difficulty)
