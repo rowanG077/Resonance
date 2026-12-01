@@ -29,7 +29,7 @@ fn cooked_elemental_contact_knowledge_survives_save_and_next_encounter() -> Resu
                 hunting_symbol: None,
                 event_flags: Default::default(),
                 random_seed: 0x2345,
-                map: 332,
+                field: Some(native_key(&session, 332)?),
                 world_music: 0,
                 story: 2500,
                 colette_state: 0,
@@ -53,8 +53,8 @@ fn cooked_elemental_contact_knowledge_survives_save_and_next_encounter() -> Resu
                 Ok(())
             },
         )?;
-        let monster = prepared.results.enemies[0].reward.monster;
-        monster_for_scan = Some(monster);
+        let monster = prepared.results.enemies[0].reward.monster.clone();
+        monster_for_scan = Some(monster.clone());
         let target = prepared.results.enemies[0].actor;
         let mut battle = prepared.core;
         let mut candidate = Candidate::new(
@@ -73,7 +73,9 @@ fn cooked_elemental_contact_knowledge_survives_save_and_next_encounter() -> Resu
         let action = battle
             .prepared_techniques(caster)
             .iter()
-            .find(|row| row.catalogue.0 == 66)
+            .find(|row| {
+                row.catalogue.0 == native_handle::<ArteEntry>(&candidate.session, 66).unwrap()
+            })
             .context("missing Fire Ball")?
             .action;
         battle.step(BattleInput {
@@ -119,7 +121,7 @@ fn cooked_elemental_contact_knowledge_survives_save_and_next_encounter() -> Resu
     }
     let monster = monster_for_scan.unwrap();
     let scanned = prepared_fixture_with_party(&[1, 3], 0, &[], |party, _, _| {
-        party.monsters.entry(monster).or_default().scanned = true;
+        party.monsters.entry(monster.clone()).or_default().scanned = true;
         Ok(())
     })?;
     let enemy = scanned

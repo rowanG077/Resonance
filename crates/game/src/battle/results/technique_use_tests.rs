@@ -9,30 +9,41 @@ use resonance_battle::ControllerPort;
 use resonance_battle::TechniqueId;
 use resonance_battle::{ActionRequest, Activity, BattleFrame, BattleInput};
 
+fn arte(data: &SessionData, original: u32) -> Result<ArteKey> {
+    super::test_support::native_key(data, original)
+}
+fn technique(data: &SessionData, original: u32) -> Result<TechniqueId> {
+    Ok(TechniqueId(
+        super::test_support::native_handle::<ArteEntry>(data, original)?,
+    ))
+}
+
 fn fixture(formation: &[u8], initial: u16, previous: Option<&Party>) -> Result<PreparedFixture> {
-    prepared_fixture_with_party(formation, 2, &[(1, 1), (3, 66)], |party, _, _| {
+    prepared_fixture_with_party(formation, 2, &[(1, 1), (3, 66)], |party, data, _| {
         if let Some(previous) = previous {
             *party = previous.clone();
         }
-        party.formation = formation.to_vec();
-        party.field_leader = formation[0];
+        party.formation = super::test_support::formation_keys(data, formation)?;
+        party.field_leader = party.formation.first().cloned();
         party.settings.battle_controls = [0; 4];
         // Keep durable battle stats while limiting level-based learning.
         party.members[0].level = 1;
         party.members[2].level = 2;
-        party.members[0].techniques = [1].into();
-        party.members[2].techniques = [66].into();
+        party.members[0].techniques = [arte(data, 1)?].into();
+        party.members[2].techniques = [arte(data, 66)?].into();
 
         if previous.is_none() {
-            party.members[0].technique_uses.insert(1, 17);
-            party.members[2].technique_uses.insert(66, initial);
-            party.members[2].technique_uses.insert(67, 432); // Forgotten history, never bound.
+            party.members[0].technique_uses.insert(arte(data, 1)?, 17);
+            party.members[2]
+                .technique_uses
+                .insert(arte(data, 66)?, initial);
+            party.members[2].technique_uses.insert(arte(data, 67)?, 432); // Forgotten history, never bound.
         } else {
             // The next preparation must read the committed serialized totals;
             // do not repair persistence using this fixture's expectation.
-            assert_eq!(party.members[0].technique_uses[&1], 17);
-            assert_eq!(party.members[2].technique_uses[&66], initial);
-            assert_eq!(party.members[2].technique_uses[&67], 432);
+            assert_eq!(party.members[0].technique_uses[&arte(data, 1)?], 17);
+            assert_eq!(party.members[2].technique_uses[&arte(data, 66)?], initial);
+            assert_eq!(party.members[2].technique_uses[&arte(data, 67)?], 432);
         }
         Ok(())
     })
@@ -43,7 +54,11 @@ fn genis(f: &PreparedFixture) -> ActorId {
         .setup
         .actors
         .iter()
-        .find(|(_, character)| *character == Character::Genis)
+        .find(|(_, character)| {
+            *character
+                == super::test_support::native_key::<CharacterEntry>(&f.candidate.session, 3)
+                    .unwrap()
+        })
         .unwrap()
         .0
 }
@@ -92,7 +107,7 @@ fn release_fire_ball(f: &mut PreparedFixture, initial: u16) -> Result<()> {
         target: f.battle.target(actor).context("missing Fire Ball target")?,
         action: f
             .battle
-            .prepared_technique(actor, TechniqueId(66))
+            .prepared_technique(actor, technique(&f.candidate.session, 66)?)
             .unwrap()
             .action,
     };
@@ -107,14 +122,23 @@ fn release_fire_ball(f: &mut PreparedFixture, initial: u16) -> Result<()> {
             },
         )?;
         // Live usage is immediately observable without publishing a Party snapshot.
-        let total = f.battle.technique_uses(actor, TechniqueId(66)).unwrap();
-        assert_eq!(f.candidate.party.members[2].technique_uses[&66], initial);
+        let total = f
+            .battle
+            .technique_uses(actor, technique(&f.candidate.session, 66)?)
+            .unwrap();
+        assert_eq!(
+            f.candidate.party.members[2].technique_uses[&arte(&f.candidate.session, 66)?],
+            initial
+        );
         assert!(
             !f.candidate.party.members[2]
                 .technique_uses
-                .contains_key(&204)
+                .contains_key(&arte(&f.candidate.session, 204)?)
         );
-        assert_eq!(f.candidate.party.members[2].technique_uses[&67], 432);
+        assert_eq!(
+            f.candidate.party.members[2].technique_uses[&arte(&f.candidate.session, 67)?],
+            432
+        );
         assert!(!f.battle.is_diagnostic());
         chanted |= matches!(f.battle.activity(actor), Activity::Casting { .. });
         if total > initial {
@@ -138,10 +162,10 @@ fn release_fire_ball(f: &mut PreparedFixture, initial: u16) -> Result<()> {
 #[test]
 #[ignore = "requires cooked technique/profile assets; CPU only"]
 fn tech_command_selector_owns_target_lifetime_and_live_confirmation() -> Result<()> {
-    let mut fixture = prepared_fixture_with_party(&[1, 3], 2, &[(1, 1)], |party, _, _| {
+    let mut fixture = prepared_fixture_with_party(&[1, 3], 2, &[(1, 1)], |party, data, _| {
         // The command channel also owns targeting for an automatic actor.
         party.settings.battle_controls = [2, 0, 0, 0];
-        party.members[0].shortcuts[0] = 1;
+        party.members[0].shortcuts[0] = Some(arte(data, 1)?);
         Ok(())
     })?;
     enter_battle(&mut fixture.candidate, &mut fixture.battle)?;
@@ -150,7 +174,11 @@ fn tech_command_selector_owns_target_lifetime_and_live_confirmation() -> Result<
         .setup
         .actors
         .iter()
-        .find(|(_, character)| *character == Character::Lloyd)
+        .find(|(_, character)| {
+            *character
+                == super::test_support::native_key::<CharacterEntry>(&fixture.candidate.session, 1)
+                    .unwrap()
+        })
         .map(|&(actor, _)| actor)
         .context("Tech fixture lost the Auto caster")?;
     command_visit(
@@ -220,7 +248,9 @@ fn tech_command_selector_owns_target_lifetime_and_live_confirmation() -> Result<
     )?;
     assert_eq!(neutral.target_selector, Some(actor));
     assert_eq!(fixture.battle.target(actor), Some(ordinary_target));
-    assert!(!neutral_events.contains(&command::Event::Cue(crate::battle::audio::TARGET_CHANGED)));
+    assert!(!neutral_events.contains(&command::Event::Cue(
+        symphonia_constants::BattleCue::TargetChanged.raw()
+    )));
 
     // Direction and A share one command visit.  Direction is applied before
     // confirmation, including for an Auto owner whose BattleInput omits it.
@@ -236,7 +266,9 @@ fn tech_command_selector_owns_target_lifetime_and_live_confirmation() -> Result<
         selected_tech_target(&fixture).context("Tech page lost its cycled target")?;
     assert!(cycled.target_selector == Some(actor));
     assert_ne!(cycled_target, first_tech_target);
-    assert!(cycled_events.contains(&command::Event::Cue(crate::battle::audio::TARGET_CHANGED)));
+    assert!(cycled_events.contains(&command::Event::Cue(
+        symphonia_constants::BattleCue::TargetChanged.raw()
+    )));
     assert_eq!(fixture.battle.target(actor), Some(ordinary_target));
 
     let expected = fixture
@@ -338,7 +370,7 @@ fn tech_command_selector_owns_target_lifetime_and_live_confirmation() -> Result<
     assert_eq!(fixture.battle.target(actor), Some(ordinary_target));
     let action = fixture
         .battle
-        .prepared_technique(actor, TechniqueId(1))
+        .prepared_technique(actor, technique(&fixture.candidate.session, 1)?)
         .unwrap()
         .action;
     assert!(!fixture.battle.queue_technique(actor, action)?);
@@ -355,27 +387,27 @@ fn learned_technique_appears_on_menu_entry_and_preserves_later_user_edits() -> R
     use crate::menu::techniques::Edit;
     let mut f = prepared_fixture_with_party(&[8, 1], 2, &[], |_, _, _| Ok(()))?;
     enter_battle(&mut f.candidate, &mut f.battle)?;
+    let learned = arte(&f.candidate.session, 201)?;
+    let learned_core = technique(&f.candidate.session, 201)?;
+    let learned_ui = f.candidate.menus.arte_ui_handle(&learned)?;
     let actor = f.candidate.setup.actors[0].0;
-    let action = f
-        .battle
-        .record_technique_acquisition(actor, TechniqueId(201))?;
+    let action = f.battle.record_technique_acquisition(actor, learned_core)?;
     f.battle.forget_technique(actor, action)?;
     f.candidate.begin_tech(&mut f.battle, 0, [false; 4])?;
-    assert!(!f.candidate.party.members[7].techniques.contains(&201));
-    assert_eq!(f.candidate.party.members[7].shortcuts, [0; 4]);
-    f.battle
-        .record_technique_acquisition(actor, TechniqueId(201))?;
+    assert!(!f.candidate.party.members[7].techniques.contains(&learned));
+    assert_eq!(
+        f.candidate.party.members[7].shortcuts,
+        std::array::from_fn(|_| None)
+    );
+    f.battle.record_technique_acquisition(actor, learned_core)?;
     f.candidate
         .world_update(&mut f.battle, BattleInput::default())?;
     assert_eq!(
-        f.battle.technique_is_current(actor, TechniqueId(201)),
+        f.battle.technique_is_current(actor, learned_core),
         Some(true)
     );
-    assert_eq!(
-        f.battle.shortcuts(actor).unwrap()[0],
-        Some(TechniqueId(201))
-    );
-    assert!(!f.candidate.party.members[7].techniques.contains(&201));
+    assert_eq!(f.battle.shortcuts(actor).unwrap()[0], Some(learned_core));
+    assert!(!f.candidate.party.members[7].techniques.contains(&learned));
 
     let page = f.candidate.begin_tech(&mut f.battle, 0, [false; 4])?;
     let view = f
@@ -383,13 +415,13 @@ fn learned_technique_appears_on_menu_entry_and_preserves_later_user_edits() -> R
         .battle_tech_view(&page.state, &page.connected, &f.battle);
     // The page opens on the arte list, so the learned arte is checked as a
     // listed row and through the menu party's automatic first shortcut.
-    assert!(view.technique_list().contains(&201));
-    assert!(view.party.members[7].techniques.contains(&201));
+    assert!(view.technique_list().contains(&learned_ui));
+    assert!(view.party.members[7].techniques.contains(&learned));
     assert_eq!(
         crate::menu::techniques::shortcut_selection(view.party, 7, 0).map(|s| s.technique),
-        Some(201)
+        Some(learned.clone())
     );
-    assert!(view.available(7, 201));
+    assert!(view.available(7, learned_ui));
     for edit in [
         Edit::Shortcut {
             member: 7,
@@ -398,12 +430,13 @@ fn learned_technique_appears_on_menu_entry_and_preserves_later_user_edits() -> R
         },
         Edit::Enabled {
             member: 7,
-            technique: 201,
+            technique: learned.clone(),
             enabled: false,
         },
     ] {
         Candidate::apply_tech_edit(
             &f.candidate.setup,
+            &f.candidate.session,
             &mut f.battle,
             &mut f.candidate.party,
             edit,
@@ -411,36 +444,37 @@ fn learned_technique_appears_on_menu_entry_and_preserves_later_user_edits() -> R
     }
     f.candidate.begin_tech(&mut f.battle, 0, [false; 4])?;
     assert_eq!(f.battle.shortcuts(actor).unwrap()[0], None);
-    assert_eq!(f.candidate.party.members[7].shortcuts[0], 0);
+    assert_eq!(f.candidate.party.members[7].shortcuts[0], None);
     assert!(
         f.candidate.party.members[7]
             .disabled_techniques
-            .contains(&201)
+            .contains(&learned)
     );
     let outcome = escape(&mut f.candidate, &mut f.battle)?;
     let completed = f.candidate.finish(&f.battle, &outcome)?;
     let saved: Party = serde_json::from_slice(&serde_json::to_vec(&completed.party)?)?;
-    assert!(saved.members[7].techniques.contains(&201));
-    assert!(saved.members[7].disabled_techniques.contains(&201));
-    assert_eq!(saved.members[7].shortcuts[0], 0);
-    assert_eq!(saved.members[7].technique_uses[&201], 0);
+    assert!(saved.members[7].techniques.contains(&learned));
+    assert!(saved.members[7].disabled_techniques.contains(&learned));
+    assert_eq!(saved.members[7].shortcuts[0], None);
+    assert_eq!(saved.members[7].technique_uses[&learned], 0);
     let next = prepared_fixture_with_party(&[8, 1], 2, &[], |party, _, _| {
         *party = saved;
         Ok(())
     })?;
+    let learned_core = technique(&next.candidate.session, 201)?;
     let actor = next.candidate.setup.actors[0].0;
     let action = next
         .battle
-        .prepared_technique(actor, TechniqueId(201))
+        .prepared_technique(actor, learned_core)
         .unwrap()
         .action;
     assert_eq!(
-        next.battle.technique_is_current(actor, TechniqueId(201)),
+        next.battle.technique_is_current(actor, learned_core),
         Some(true)
     );
     assert_eq!(next.battle.shortcuts(actor), Some(&[None; 4]));
     assert!(!next.battle.technique_enabled(actor, action));
-    assert_eq!(next.battle.technique_uses(actor, TechniqueId(201)), Some(0));
+    assert_eq!(next.battle.technique_uses(actor, learned_core), Some(0));
     Ok(())
 }
 
@@ -448,9 +482,11 @@ fn learned_technique_appears_on_menu_entry_and_preserves_later_user_edits() -> R
 #[ignore = "requires cooked technique/profile assets; CPU only"]
 fn usage_projects_at_menu_and_finish_boundaries_across_two_battles() -> Result<()> {
     let mut saved = None;
+    let mut fire_ball = None;
     for (battle_index, formation) in [[1, 3], [3, 1]].into_iter().enumerate() {
         let initial = 49 + battle_index as u16;
         let mut f = fixture(&formation, initial, saved.as_ref())?;
+        fire_ball = Some(arte(&f.candidate.session, 66)?);
         let actor = genis(&f);
         assert_eq!(actor.index(), 1 - battle_index);
         release_fire_ball(&mut f, initial)?;
@@ -458,16 +494,32 @@ fn usage_projects_at_menu_and_finish_boundaries_across_two_battles() -> Result<(
         let ledger = f.battle.ledger().clone();
         for _ in 0..3 {
             f.candidate.begin_strategy(&f.battle)?;
-            assert_eq!(f.candidate.party.members[2].technique_uses[&66], total);
+            assert_eq!(
+                f.candidate.party.members[2].technique_uses[&arte(&f.candidate.session, 66)?],
+                total
+            );
         }
         assert_eq!(f.battle.ledger(), &ledger);
-        assert_eq!(f.field.members[2].technique_uses[&66], initial);
+        assert_eq!(
+            f.field.members[2].technique_uses[&arte(&f.candidate.session, 66)?],
+            initial
+        );
+        let forgotten = arte(&f.candidate.session, 67)?;
+        let library = f
+            .candidate
+            .session
+            .namespace
+            .clone()
+            .context("fixture namespace is missing")?;
         let outcome = escape(&mut f.candidate, &mut f.battle)?;
         let completed = f.candidate.finish(&f.battle, &outcome)?;
-        assert_eq!(completed.party.members[2].technique_uses[&66], total);
-        assert_eq!(completed.party.members[2].technique_uses[&67], 432);
+        assert_eq!(
+            completed.party.members[2].technique_uses[fire_ball.as_ref().unwrap()],
+            total
+        );
+        assert_eq!(completed.party.members[2].technique_uses[&forgotten], 432);
         if battle_index == 0 {
-            let mut field = super::strategy_tests::field_call(f.field)?;
+            let mut field = super::strategy_tests::field_call(f.field, library)?;
             let request = field
                 .world
                 .battle_request
@@ -490,7 +542,10 @@ fn usage_projects_at_menu_and_finish_boundaries_across_two_battles() -> Result<(
             saved = Some(completed.party);
         }
     }
-    assert_eq!(saved.unwrap().members[2].technique_uses[&66], 51);
+    assert_eq!(
+        saved.unwrap().members[2].technique_uses[fire_ball.as_ref().unwrap()],
+        51
+    );
     Ok(())
 }
 
@@ -500,8 +555,12 @@ fn failed_vital_snapshot_does_not_publish_technique_counts() -> Result<()> {
     let mut f = fixture(&[3, 1], 49, None)?;
     // Deliberately stale projection rows expose accidental partial writes; no
     // source event is fabricated and the immutable core totals remain 49/17.
-    f.candidate.party.members[2].technique_uses.insert(66, 1);
-    f.candidate.party.members[0].technique_uses.insert(1, 2);
+    f.candidate.party.members[2]
+        .technique_uses
+        .insert(arte(&f.candidate.session, 66)?, 1);
+    f.candidate.party.members[0]
+        .technique_uses
+        .insert(arte(&f.candidate.session, 1)?, 2);
     let before = serde_json::to_value(&f.candidate.party)?;
     let late_id = f.candidate.setup.actors[1].0;
     let late = f.battle.actors()[late_id.index()].clone();
@@ -517,8 +576,17 @@ fn failed_vital_snapshot_does_not_publish_technique_counts() -> Result<()> {
         late.equipment.max_tp,
     )?;
     f.candidate.sync_party(&f.battle)?;
-    assert_eq!(f.candidate.party.members[2].technique_uses[&66], 49);
-    assert_eq!(f.candidate.party.members[0].technique_uses[&1], 17);
-    assert_eq!(f.candidate.party.members[2].technique_uses[&67], 432);
+    assert_eq!(
+        f.candidate.party.members[2].technique_uses[&arte(&f.candidate.session, 66)?],
+        49
+    );
+    assert_eq!(
+        f.candidate.party.members[0].technique_uses[&arte(&f.candidate.session, 1)?],
+        17
+    );
+    assert_eq!(
+        f.candidate.party.members[2].technique_uses[&arte(&f.candidate.session, 67)?],
+        432
+    );
     Ok(())
 }
