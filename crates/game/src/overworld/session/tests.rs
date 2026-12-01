@@ -794,10 +794,21 @@ fn rheaird_portals_require_progress_and_latch_until_leaving_the_gate() -> Result
 }
 
 #[test]
-fn entry_prompt_cancel_and_preparation_keep_the_source_and_return_location() -> Result<()> {
+fn landing_at_a_field_can_be_cancelled_and_only_grounds_the_return_pose() -> Result<()> {
     let mut session = start(definitions(), vec![])?;
-    let original = session.travel.state().clone();
-    session.step(Input::default())?;
+    let on_foot = session.travel.state().clone();
+    let mut flight = on_foot.clone();
+    flight.mount = Mount::Rheairds;
+    flight.altitude = 1500.;
+    session.travel = Travel::new(flight.clone(), session.assets.movement.clone())?;
+    let landing = Input {
+        travel: travel::Input {
+            vehicle: true,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    session.step(landing)?;
     assert!(matches!(
         session.prompt(),
         Some(Prompt::Enter { location: 1, .. })
@@ -809,7 +820,7 @@ fn entry_prompt_cancel_and_preparation_keep_the_source_and_return_location() -> 
     })?;
     assert!(session.prompt().is_none());
     assert!(session.events.world.field_transition.is_none());
-    session.step(Input::default())?;
+    session.step(landing)?;
     session.step(Input {
         confirm: true,
         ..Default::default()
@@ -829,11 +840,11 @@ fn entry_prompt_cancel_and_preparation_keep_the_source_and_return_location() -> 
         let entry = session.field_entry()?;
         assert_eq!(
             entry.persistent.party.unwrap().travel.overworld,
-            Some(original.clone())
+            Some(on_foot.clone())
         );
         assert!(request.operation.is_pending());
     }
-    assert_eq!(session.travel.state(), &original);
+    assert_eq!(session.travel.state(), &flight);
     assert!(!session.player_has_control());
     Ok(())
 }
