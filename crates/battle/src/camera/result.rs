@@ -1,6 +1,7 @@
 //! Camera framing at party defeat and in the victory results scene.
 use super::{
-    Camera, CameraPose, MAXIMUM_FOCUS_SPEED, ZOOM_RESPONSE, add, approach_position, scale, sub,
+    Camera, CameraPose, MAXIMUM_FOCUS_SPEED, Update, ZOOM_RESPONSE, ZOOM_SPEED, add,
+    approach_position, scale, sub,
 };
 use crate::{Actor, ActorId, Battle, BattlePhase, Control, Side, project_screen_x};
 use anyhow::{Result, ensure};
@@ -103,17 +104,18 @@ impl Camera {
         if self.spell.take().is_some() {
             self.pose.eye = add(self.pose.eye, sub(self.pose.focus, focus));
         } else {
-            self.approach_pitch(pitch);
+            self.approach_pitch(pitch, Update::Defeat);
             if actors[self.definition.leader.index()].control == Control::Auto {
                 self.pose.yaw += AUTO_ORBIT_STEP;
                 self.constrain_yaw();
             }
-            self.advance_zoom(if self.tracking_leader {
+            let response = if self.tracking_leader {
                 ZOOM_RESPONSE
             } else {
                 GROUP_ZOOM_RESPONSE
-            });
-            self.approach_eye(self.tracking_eye());
+            };
+            self.advance_zoom(ZOOM_SPEED, response);
+            self.approach_eye(self.tracking_eye(self.pose.radius));
         }
     }
 

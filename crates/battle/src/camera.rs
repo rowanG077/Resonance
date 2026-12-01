@@ -31,6 +31,9 @@ pub(crate) enum Update {
     PausedTracking,
     Defeat,
     Held,
+    /// Holding the target button frames the camera leader's combat line.
+    Inspecting,
+    /// A command menu explicitly requests a shot of one recipient.
     Selecting(ActorId),
     CloseUp(ActorId),
 }
@@ -61,6 +64,11 @@ const TARGET_SETTLE_RESPONSE: f32 = 0.01;
 const MAXIMUM_FOCUS_SPEED: f32 = 25.;
 const SELECTION_RADIUS: f32 = 1900.;
 const SELECTION_PITCH: f32 = 7.5;
+const INSPECTION_PITCH_SPEED: f32 = 0.75;
+const INSPECTION_SPEED: f32 = 15.;
+const INSPECTION_ZOOM_RESPONSE: f32 = 0.15;
+const FRAMING_LIMIT: f32 = 900.;
+const OUTER_ZOOM_LIMIT: f32 = 6000.;
 const DISTANCE_SCALE: f32 = 3.5;
 const MINIMUM_SEPARATION: f32 = 300.;
 const ZOOM_SPEED: f32 = 4.;
@@ -68,6 +76,7 @@ const ZOOM_RESPONSE: f32 = 0.075;
 const FIXED_ZOOM_RADIUS: f32 = 2400.;
 const SINGLE_ENEMY_RADIUS: f32 = 1000.;
 const MULTIPLE_ENEMY_RADIUS: f32 = 1400.;
+const WIDE_TARGET_RADIUS: f32 = 2800.;
 const FIXED_ZOOM_LOOK_AHEAD: f32 = 150.;
 const ENTRY_RADIUS: f32 = 4200.;
 const ENTRY_FOCUS_X: f32 = 700.;
@@ -76,7 +85,6 @@ const ENTRY_FOCUS_X: f32 = 700.;
 pub(crate) struct Camera {
     pub definition: CameraDefinition,
     pub pose: CameraPose,
-    base_radius: f32,
     pending_radius: f32,
     /// The last ordinary view used the leader's horizontal zoom and elevated eye.
     tracking_leader: bool,
@@ -225,23 +233,31 @@ impl Camera {
         approach_position(&mut self.pose.eye, eye, speed);
     }
 
-    fn advance_zoom(&mut self, response: f32) {
+    fn advance_zoom(&mut self, base_speed: f32, response: f32) {
         let delta = self.pending_radius - self.pose.radius;
-        let speed = ZOOM_SPEED + response * delta.abs();
+        let speed = base_speed + response * delta.abs();
         self.pose.radius += delta.clamp(-speed, speed);
     }
 
-    fn approach_pitch(&mut self, pitch: f32) {
-        self.pose.pitch += (pitch - self.pose.pitch).clamp(-SCENE_PITCH_SPEED, SCENE_PITCH_SPEED);
+    fn approach_pitch(&mut self, pitch: f32, update: Update) {
+        let speed = if matches!(update, Update::Inspecting) {
+            INSPECTION_PITCH_SPEED
+        } else {
+            SCENE_PITCH_SPEED
+        };
+        self.pose.pitch += (pitch - self.pose.pitch).clamp(-speed, speed);
     }
 
-    fn tracking_eye(&self) -> [f32; 3] {
+    fn tracking_eye(&self, radius: f32) -> [f32; 3] {
+        let mut pose = CameraPose {
+            radius,
+            ..self.pose
+        };
         if self.tracking_leader {
-            controlled_eye(self.pose)
+            controlled_eye(pose)
         } else {
-            let mut desired = self.pose;
-            desired.place_eye();
-            desired.eye
+            pose.place_eye();
+            pose.eye
         }
     }
 
@@ -267,37 +283,20 @@ impl Camera {
             }),
             "invalid battle camera yaw limits"
         );
-        let direction = sub(
-            actors[target.index()].position,
-            actors[definition.leader.index()].position,
-        );
-        let base_radius = if actors
-            .iter()
-            .filter(|a| a.side == crate::Side::Enemy)
-            .count()
-            > 1
-        {
-            MULTIPLE_ENEMY_RADIUS
-        } else {
-            SINGLE_ENEMY_RADIUS
-        };
-        let radius = if definition.auto_zoom {
-            base_radius + DISTANCE_SCALE * direction[0].hypot(direction[2]).max(MINIMUM_SEPARATION)
-        } else {
-            FIXED_ZOOM_RADIUS
-        };
         let leader = &actors[definition.leader.index()];
+        let opponent = &actors[target.index()];
+        let framing = ControlledFraming::new(actors, &definition, target, 0.);
+        let radius = framing.radius;
         let tracking_leader = leader.control != Control::Auto && leader.available();
         let mut camera = Self {
             pose: CameraPose {
                 eye: [0.; 3],
-                focus: [0.; 3],
+                focus: framing.focus,
                 pitch: (BASE_PITCH + definition.stage_pitch).clamp(-80., 80.),
-                yaw: direction[2].atan2(direction[0]).to_degrees() + VIEW_ANGLE,
+                yaw: framing.direction.to_angle().to_degrees() + VIEW_ANGLE,
                 radius,
             },
             definition,
-            base_radius,
             pending_radius: radius,
             tracking_leader,
             result_tick: 0,
@@ -306,9 +305,8 @@ impl Camera {
             distance_override: None,
             summon_focus: None,
         };
-        camera.pose.focus =
-            controlled_focus(leader, &actors[target.index()], camera.definition.auto_zoom);
         if !tracking_leader {
+            let direction = sub(opponent.position, leader.position);
             let subjects: Vec<_> = actors
                 .iter()
                 .filter(|actor| actor.available())
@@ -390,9 +388,13 @@ impl Camera {
             shot.focus_on(actors[actor.index()].position, self.definition.stage_pitch);
             return self.validate_frame();
         }
-        if matches!(update, Update::Selecting(_))
-            && let Some(shot) = self.spell.take()
-        {
+        let selected = match update {
+            Update::Selecting(actor) => Some(actor),
+            _ => None,
+        };
+        let inspecting = matches!(update, Update::Inspecting);
+        let selecting = inspecting || selected.is_some();
+        if selecting && let Some(shot) = self.spell.take() {
             self.pose = shot.frame();
             self.pending_radius = self.pose.radius;
         }
@@ -401,33 +403,30 @@ impl Camera {
             .filter(|scene| scene.duration != 0)
             .map(|scene| scene.bounds);
         let minimum_distance = bounds.map_or(0., |bounds| bounds.minimum_distance);
-        let selected = match update {
-            Update::Selecting(actor) => Some(actor),
-            _ => None,
-        };
-        let distance_override = self
-            .distance_override
-            .filter(|_| selected.is_none())
-            .map(|request| request.distance);
+        let martial_distance = self.distance_override.map(|request| request.distance);
+        // While inspecting, a martial shot can widen a variable zoom. Fixed zoom stays put.
+        let inspection_minimum = martial_distance.filter(|_| inspecting).unwrap_or(0.);
+        let distance_override = martial_distance.filter(|_| !selecting);
         let summon_focus = self.summon_focus.filter(|_| selected.is_none());
         let base_pitch = BASE_PITCH + self.definition.stage_pitch;
-        let scene_pitch = bounds.map_or(base_pitch, |bounds| {
-            base_pitch.max(bounds.minimum_elevation)
-        });
+        let pitch = base_pitch + if selecting { SELECTION_PITCH } else { 0. };
+        let scene_pitch = bounds.map_or(pitch, |bounds| pitch.max(bounds.minimum_elevation));
         if matches!(update, Update::Defeat) {
             self.frame_defeat(actors, scene_pitch);
             return self.validate_frame();
         }
         let leader = &actors[self.definition.leader.index()];
         let controlled = leader.control != Control::Auto && leader.available();
+        // Inspection moves the focus immediately and renders the new zoom on the next visit.
+        let inspection_eye_radius = (controlled && inspecting).then_some(self.pose.radius);
         let (focus, radius) = if controlled {
-            let direction = sub(actors[target.index()].position, leader.position);
-            let separation = direction[0].hypot(direction[2]);
-            let bearing = direction[2].atan2(direction[0]);
-            if matches!(update, Update::Tracking) && separation > 0.1 {
+            let opponent = &actors[target.index()];
+            let framing =
+                ControlledFraming::new(actors, &self.definition, target, inspection_minimum);
+            if matches!(update, Update::Tracking) && framing.direction.length() > 0.1 {
                 // Either end of the combat line can face screen-right. Keep the
                 // nearer view when actors cross instead of orbiting behind them.
-                let desired_yaw = bearing.to_degrees() + VIEW_ANGLE;
+                let desired_yaw = framing.direction.to_angle().to_degrees() + VIEW_ANGLE;
                 let yaw_delta = (desired_yaw - self.pose.yaw + 90.).rem_euclid(180.) - 90.;
                 let error = yaw_delta.abs();
                 let speed = if error < FINE_TURN_ANGLE {
@@ -439,53 +438,50 @@ impl Camera {
                 };
                 self.pose.yaw += yaw_delta.clamp(-speed, speed);
             }
-            let scene_pitch = if selected.is_some() {
-                scene_pitch.max(base_pitch + SELECTION_PITCH)
-            } else {
-                scene_pitch
-            };
-            self.approach_pitch(scene_pitch);
+            self.approach_pitch(scene_pitch, update);
             let focus = if let Some(selected) = selected {
                 let position = actors[selected.index()].position;
                 [position[0], FOCUS_HEIGHT, position[2]]
             } else if let Some(focus) = summon_focus {
                 focus.target
+            } else if inspecting && !self.definition.auto_zoom {
+                [opponent.position[0], FOCUS_HEIGHT, opponent.position[2]]
             } else {
-                controlled_focus(leader, &actors[target.index()], self.definition.auto_zoom)
+                framing.focus
             };
-            let delta = sub(focus, self.pose.focus);
-            let focus_distance = delta[0].hypot(delta[2]);
-            // A newly selected opponent gets a gentler pan while its actor-owned
-            // settling interval remains active. Selection holds that interval.
-            let response = if target_settling && selected.is_none() {
-                TARGET_SETTLE_RESPONSE
+            let focus_speed = if inspecting {
+                INSPECTION_SPEED * if self.definition.auto_zoom { 1. } else { 1.5 }
             } else {
-                FOCUS_RESPONSE
+                // Tracking pans more gently just after the combat target changes.
+                let response = if target_settling && selected.is_none() {
+                    TARGET_SETTLE_RESPONSE
+                } else {
+                    FOCUS_RESPONSE
+                };
+                let delta = sub(focus, self.pose.focus);
+                (FOCUS_SPEED + response * delta[0].hypot(delta[2])).min(MAXIMUM_FOCUS_SPEED)
             };
-            let focus_speed = (FOCUS_SPEED + response * focus_distance).min(MAXIMUM_FOCUS_SPEED);
             approach_position(&mut self.pose.focus, focus, focus_speed);
             let desired_radius = distance_override
-                .unwrap_or_else(|| {
-                    if selected.is_some() && self.definition.auto_zoom {
-                        SELECTION_RADIUS
-                    } else if self.definition.auto_zoom {
-                        self.base_radius + DISTANCE_SCALE * separation.max(MINIMUM_SEPARATION)
-                    } else {
-                        FIXED_ZOOM_RADIUS
-                    }
+                .unwrap_or(if selected.is_some() && self.definition.auto_zoom {
+                    SELECTION_RADIUS
+                } else {
+                    framing.radius
                 })
                 .max(minimum_distance);
             let desired_radius = summon_focus.map_or(desired_radius, |focus| focus.distance);
-            if selected.is_some() {
-                // Do not spend the selector's first update zooming toward the
-                // previous combat target before adopting the selected target.
+            // Selection samples the current actors. Tracking uses the preceding sample.
+            if selecting {
                 self.pending_radius = desired_radius;
             } else if !self.tracking_leader {
                 // A returning leader starts the zoom from the displayed group radius.
                 self.pending_radius = self.pose.radius;
             }
-            self.advance_zoom(ZOOM_RESPONSE);
-            // Combat distance framing follows the preceding position sample.
+            if inspecting {
+                self.advance_zoom(INSPECTION_SPEED, INSPECTION_ZOOM_RESPONSE);
+            } else {
+                self.advance_zoom(ZOOM_SPEED, ZOOM_RESPONSE);
+            }
             self.pending_radius = desired_radius;
             (focus, desired_radius)
         } else {
@@ -516,15 +512,7 @@ impl Camera {
             let focus_step = (distance::length(sub(focus, self.pose.focus)) * RESPONSE)
                 .clamp(1., MAXIMUM_FOCUS_SPEED);
             approach_position(&mut self.pose.focus, focus, focus_step);
-            let pitch = (base_pitch
-                + if matches!(update, Update::Selecting(_)) {
-                    SELECTION_PITCH
-                } else {
-                    0.
-                })
-            .max(scene_pitch)
-            .clamp(-80., 80.);
-            let pitch_delta = pitch - self.pose.pitch;
+            let pitch_delta = scene_pitch.clamp(-80., 80.) - self.pose.pitch;
             self.pose.pitch += if self.scene.is_some() {
                 pitch_delta.clamp(-SCENE_PITCH_SPEED, SCENE_PITCH_SPEED)
             } else {
@@ -535,6 +523,7 @@ impl Camera {
                     distance_override
                         .unwrap_or_else(|| self.fitted_radius(&subjects, focus).max(MINIMUM_RADIUS))
                         .max(minimum_distance)
+                        .max(inspection_minimum)
                 },
                 |focus| focus.distance,
             );
@@ -551,7 +540,7 @@ impl Camera {
         }
         self.constrain_yaw();
         self.tracking_leader = controlled;
-        let eye = self.tracking_eye();
+        let eye = self.tracking_eye(inspection_eye_radius.unwrap_or(self.pose.radius));
         if returning {
             self.pose.eye = eye;
         } else {
@@ -705,19 +694,63 @@ fn controlled_eye(pose: CameraPose) -> [f32; 3] {
     ]
 }
 
-fn controlled_focus(leader: &Actor, target: &Actor, auto_zoom: bool) -> [f32; 3] {
-    let direction = sub(target.position, leader.position);
-    let separation = direction[0].hypot(direction[2]);
-    let fraction = if auto_zoom || separation <= 2. * FIXED_ZOOM_LOOK_AHEAD {
-        0.5
-    } else {
-        FIXED_ZOOM_LOOK_AHEAD / separation
-    };
-    [
-        leader.position[0] + direction[0] * fraction,
-        FOCUS_HEIGHT,
-        leader.position[2] + direction[2] * fraction,
-    ]
+/// The camera samples the combat line inside the arena, including when a large
+/// opponent is stationed beyond its edge.
+struct ControlledFraming {
+    direction: glam::Vec2,
+    focus: [f32; 3],
+    radius: f32,
+}
+
+impl ControlledFraming {
+    fn new(
+        actors: &[Actor],
+        definition: &CameraDefinition,
+        target: ActorId,
+        minimum_radius: f32,
+    ) -> Self {
+        let ground = |actor: &Actor| glam::Vec2::new(actor.position[0], actor.position[2]);
+        let leader = ground(&actors[definition.leader.index()]);
+        let opponent = &actors[target.index()];
+        let target = ground(opponent);
+        let start = leader.clamp_length_max(FRAMING_LIMIT);
+        let end = target.clamp_length_max(FRAMING_LIMIT);
+        let direction = end - start;
+        let separation = direction.length();
+        let (focus, radius) = if definition.auto_zoom {
+            let enemies = actors
+                .iter()
+                .filter(|actor| actor.side == crate::Side::Enemy && actor.available())
+                .count();
+            let base_radius = if enemies > 1 {
+                MULTIPLE_ENEMY_RADIUS
+            } else {
+                SINGLE_ENEMY_RADIUS
+            };
+            let focus = (start + end) * 0.5;
+            let radius = base_radius + DISTANCE_SCALE * separation.max(MINIMUM_SEPARATION);
+            let minimum = if opponent.wide_camera {
+                WIDE_TARGET_RADIUS
+            } else {
+                0.
+            };
+            (
+                focus,
+                radius
+                    .max(minimum_radius)
+                    .clamp(minimum, OUTER_ZOOM_LIMIT - focus.length()),
+            )
+        } else {
+            let ahead = (separation * 0.5).min(FIXED_ZOOM_LOOK_AHEAD);
+            let facing = (target - leader).normalize_or_zero();
+            (leader + facing * ahead, FIXED_ZOOM_RADIUS)
+        };
+        Self {
+            direction,
+            focus: [focus.x, FOCUS_HEIGHT, focus.y],
+            radius,
+        }
+    }
 }
 
 fn sub(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
