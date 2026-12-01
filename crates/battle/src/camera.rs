@@ -29,6 +29,7 @@ pub(crate) enum Update {
     Tracking,
     /// Continue framing while holding yaw and scene timers.
     PausedTracking,
+    Defeat,
     Held,
     Selecting(ActorId),
     CloseUp(ActorId),
@@ -77,6 +78,8 @@ pub(crate) struct Camera {
     pub pose: CameraPose,
     base_radius: f32,
     pending_radius: f32,
+    /// The last ordinary view used the leader's horizontal zoom and elevated eye.
+    tracking_leader: bool,
     result_tick: u32,
     spell: Option<spell::Shot>,
     scene: Option<SpellCamera>,
@@ -207,6 +210,7 @@ impl Camera {
         self.constrain_yaw();
         self.pose.radius = ENTRY_RADIUS;
         self.pending_radius = ENTRY_RADIUS;
+        self.tracking_leader = true;
         let eye = controlled_eye(self.pose);
         if update == 0 {
             self.pose.eye = eye;
@@ -219,6 +223,26 @@ impl Camera {
     fn approach_eye(&mut self, eye: [f32; 3]) {
         let speed = EYE_SPEED + EYE_RESPONSE * distance::length(sub(eye, self.pose.eye));
         approach_position(&mut self.pose.eye, eye, speed);
+    }
+
+    fn advance_zoom(&mut self, response: f32) {
+        let delta = self.pending_radius - self.pose.radius;
+        let speed = ZOOM_SPEED + response * delta.abs();
+        self.pose.radius += delta.clamp(-speed, speed);
+    }
+
+    fn approach_pitch(&mut self, pitch: f32) {
+        self.pose.pitch += (pitch - self.pose.pitch).clamp(-SCENE_PITCH_SPEED, SCENE_PITCH_SPEED);
+    }
+
+    fn tracking_eye(&self) -> [f32; 3] {
+        if self.tracking_leader {
+            controlled_eye(self.pose)
+        } else {
+            let mut desired = self.pose;
+            desired.place_eye();
+            desired.eye
+        }
     }
 
     pub fn new(definition: CameraDefinition, actors: &[Actor], target: ActorId) -> Result<Self> {
@@ -262,6 +286,8 @@ impl Camera {
         } else {
             FIXED_ZOOM_RADIUS
         };
+        let leader = &actors[definition.leader.index()];
+        let tracking_leader = leader.control != Control::Auto && leader.available();
         let mut camera = Self {
             pose: CameraPose {
                 eye: [0.; 3],
@@ -273,17 +299,16 @@ impl Camera {
             definition,
             base_radius,
             pending_radius: radius,
+            tracking_leader,
             result_tick: 0,
             spell: None,
             scene: None,
             distance_override: None,
             summon_focus: None,
         };
-        let leader = &actors[camera.definition.leader.index()];
         camera.pose.focus =
             controlled_focus(leader, &actors[target.index()], camera.definition.auto_zoom);
-        let automatic = leader.control == Control::Auto || !leader.available();
-        if automatic {
+        if !tracking_leader {
             let subjects: Vec<_> = actors
                 .iter()
                 .filter(|actor| actor.available())
@@ -389,6 +414,10 @@ impl Camera {
         let scene_pitch = bounds.map_or(base_pitch, |bounds| {
             base_pitch.max(bounds.minimum_elevation)
         });
+        if matches!(update, Update::Defeat) {
+            self.frame_defeat(actors, scene_pitch);
+            return self.validate_frame();
+        }
         let leader = &actors[self.definition.leader.index()];
         let controlled = leader.control != Control::Auto && leader.available();
         let (focus, radius) = if controlled {
@@ -415,8 +444,7 @@ impl Camera {
             } else {
                 scene_pitch
             };
-            self.pose.pitch +=
-                (scene_pitch - self.pose.pitch).clamp(-SCENE_PITCH_SPEED, SCENE_PITCH_SPEED);
+            self.approach_pitch(scene_pitch);
             let focus = if let Some(selected) = selected {
                 let position = actors[selected.index()].position;
                 [position[0], FOCUS_HEIGHT, position[2]]
@@ -452,10 +480,11 @@ impl Camera {
                 // Do not spend the selector's first update zooming toward the
                 // previous combat target before adopting the selected target.
                 self.pending_radius = desired_radius;
+            } else if !self.tracking_leader {
+                // A returning leader starts the zoom from the displayed group radius.
+                self.pending_radius = self.pose.radius;
             }
-            let delta = self.pending_radius - self.pose.radius;
-            let speed = ZOOM_SPEED + ZOOM_RESPONSE * delta.abs();
-            self.pose.radius += delta.clamp(-speed, speed);
+            self.advance_zoom(ZOOM_RESPONSE);
             // Combat distance framing follows the preceding position sample.
             self.pending_radius = desired_radius;
             (focus, desired_radius)
@@ -510,7 +539,7 @@ impl Camera {
                 |focus| focus.distance,
             );
             self.pose.radius += (radius - self.pose.radius) * RESPONSE;
-            self.pending_radius = self.pose.radius;
+            self.pending_radius = radius;
             (focus, radius)
         };
         // The returning shot supplies its own easing toward the new framing.
@@ -521,13 +550,8 @@ impl Camera {
             self.pending_radius = radius;
         }
         self.constrain_yaw();
-        let eye = if controlled {
-            controlled_eye(self.pose)
-        } else {
-            let mut desired = self.pose;
-            desired.place_eye();
-            desired.eye
-        };
+        self.tracking_leader = controlled;
+        let eye = self.tracking_eye();
         if returning {
             self.pose.eye = eye;
         } else {
