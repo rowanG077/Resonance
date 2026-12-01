@@ -13,12 +13,12 @@ use resonance_battle::{
 
 use resonance_events::party::Poison;
 
-fn poisoned(candidate: &Candidate, battle: &Battle, character: Character) -> Result<bool> {
+fn poisoned(candidate: &Candidate, battle: &Battle, character: &CharacterKey) -> Result<bool> {
     Ok(candidate
         .victory_context(battle)?
         .party
         .iter()
-        .find(|member| member.character == character)
+        .find(|member| &member.character == character)
         .context("missing poison participant")?
         .poisoned)
 }
@@ -53,7 +53,11 @@ fn saved_poison_roundtrips_through_completion_and_fresh_entry() -> Result<()> {
     assert_eq!(actor.conditions.base().intersection(POISON), POISON);
     assert_eq!(actor.conditions.periodic_effects().len(), 2);
     assert_eq!(actor.availability, ActorAvailability::Active);
-    assert!(poisoned(&next.candidate, &next.battle, Character::Raine)?);
+    assert!(poisoned(
+        &next.candidate,
+        &next.battle,
+        &super::test_support::native_key(&next.candidate.session, 4)?
+    )?);
     assert!(!next.battle.actors()[1].conditions.base().intersects(POISON));
     Ok(())
 }
@@ -62,20 +66,32 @@ fn saved_poison_roundtrips_through_completion_and_fresh_entry() -> Result<()> {
 #[ignore = "requires composed Poison/Petrify/Items/profile/script publications; CPU only"]
 fn real_panacea_and_miracle_clear_saved_poison_through_candidate_item_and_finish() -> Result<()> {
     // Both inventory policies reach the shared cure and persistent handoff.
-    for item in [10, 12] {
+    for selector in [10, 12] {
         let (user_slot, target_slot) = (0, 1);
         let mut f = prepared_fixture_with_party(&[4, 1], 2, &[], |party, _, _| {
             party.members[0].ailments.poison = Poison::Both;
             Ok(())
         })?;
         enter_battle(&mut f.candidate, &mut f.battle)?;
-        let (user, user_character) = f.candidate.setup.actors[user_slot];
-        let (target, character) = f.candidate.setup.actors[target_slot];
+        let (user, user_character) = f.candidate.setup.actors[user_slot].clone();
+        let (target, character) = f.candidate.setup.actors[target_slot].clone();
+        let key = super::test_support::native_key::<resonance_content::items::Entry>(
+            &f.candidate.session,
+            selector,
+        )?;
+        let item = f.candidate.menus.item_ui_handle(&key)?;
         f.candidate
             .party
-            .change_item(&f.candidate.session, item, 1)
+            .change_item(&f.candidate.session, &key, 1)
             .map_err(anyhow::Error::msg)?;
-        let uses = f.candidate.party.battles.items[user_character.index()];
+        let uses = f
+            .candidate
+            .party
+            .battles
+            .items
+            .get(&user_character)
+            .copied()
+            .unwrap_or(0);
         let target_before = f.battle.actors()[target.index()].clone();
         assert!(f.battle.item_target_eligible(item, target)?);
         release(
@@ -93,28 +109,55 @@ fn real_panacea_and_miracle_clear_saved_poison_through_candidate_item_and_finish
         assert_eq!(f.battle.actors()[target.index()].tp, target_before.tp);
         assert!(f.battle.actors()[target.index()].hp <= target_before.hp);
         assert!(!f.battle.item_target_eligible(item, target)?);
-        assert!(!poisoned(&f.candidate, &f.battle, character)?);
-        assert!(!f.candidate.party.items.contains_key(&item));
+        assert!(!poisoned(&f.candidate, &f.battle, &character)?);
+        assert!(!f.candidate.party.items.contains_key(&key));
         assert_eq!(f.battle.ledger().items[user.index()], 1);
         assert_eq!(
-            f.candidate.party.battles.items[user_character.index()],
+            f.candidate
+                .party
+                .battles
+                .items
+                .get(&user_character)
+                .copied()
+                .unwrap_or(0),
             uses
         );
         f.candidate.sync_party(&f.battle)?;
         assert_eq!(
-            f.candidate.party.members[character.index()].ailments.poison,
+            f.candidate
+                .party
+                .member(&character)
+                .context("result member is missing")?
+                .ailments
+                .poison,
             Poison::None
         );
         let outcome = escape(&mut f.candidate, &mut f.battle)?;
         let completed = f.candidate.finish(&f.battle, &outcome)?;
         let saved: Party = serde_json::from_slice(&serde_json::to_vec(&completed.party)?)?;
-        assert_eq!(saved.battles.items[user_character.index()], uses + 1);
         assert_eq!(
-            saved.members[character.index()].ailments.poison,
+            saved
+                .battles
+                .items
+                .get(&user_character)
+                .copied()
+                .unwrap_or(0),
+            uses + 1
+        );
+        assert_eq!(
+            saved
+                .member(&character)
+                .context("saved member is missing")?
+                .ailments
+                .poison,
             Poison::None
         );
         assert_eq!(
-            f.field.members[character.index()].ailments.poison,
+            f.field
+                .member(&character)
+                .context("field member is missing")?
+                .ailments
+                .poison,
             Poison::Both
         );
     }
@@ -168,7 +211,7 @@ fn results_query_and_reward_grade_read_effective_poison_but_export_reads_base() 
                 native_battle(actors)
             },
         )?;
-        let (id, character) = f.candidate.setup.actors[0];
+        let (id, character) = f.candidate.setup.actors[0].clone();
         let battle = &mut f.battle;
         assert_eq!(battle.recognize_result(), Some(BattleResult::Victory));
         battle.retire_combat()?;
@@ -183,7 +226,7 @@ fn results_query_and_reward_grade_read_effective_poison_but_export_reads_base() 
             actor.is_petrified(),
             Conditions::new(layers),
         )?;
-        assert_eq!(poisoned(&f.candidate, battle, character)?, query);
+        assert_eq!(poisoned(&f.candidate, battle, &character)?, query);
         Arc::get_mut(&mut f.candidate.setup)
             .unwrap()
             .level_difference = 0;
@@ -192,7 +235,7 @@ fn results_query_and_reward_grade_read_effective_poison_but_export_reads_base() 
         }
         f.candidate.selection = Some(Selection {
             actor: id,
-            character,
+            character: character.clone(),
             pose: Some(0),
             group: None,
             voice: None,
@@ -200,7 +243,12 @@ fn results_query_and_reward_grade_read_effective_poison_but_export_reads_base() 
         f.candidate.construct_rewards(battle)?;
         assert_eq!(f.candidate.results.as_ref().unwrap().grade, grade);
         assert_eq!(
-            f.candidate.party.members[character.index()].ailments.poison,
+            f.candidate
+                .party
+                .member(&character)
+                .context("result member is missing")?
+                .ailments
+                .poison,
             saved
         );
         assert_eq!(battle.actors()[id.index()].conditions.layers(), layers);
