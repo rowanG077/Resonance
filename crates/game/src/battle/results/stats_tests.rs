@@ -7,20 +7,35 @@ use resonance_battle::{
     PreparedAttack, PreparedBattle, PreparedTechnique,
 };
 
+fn item(id: u32) -> ItemKey {
+    super::test_support::native_key(super::test_support::native_session(), id).unwrap()
+}
 #[test]
 fn current_stats_stay_live_after_a_kill_and_preview_matches_equipment_commit() -> Result<()> {
     let mut f = native_fixture(
         &[9, 7, 1],
         |party, _, menus| {
-            menus.items[1].properties.kills_damage = true;
-            let guilt = resonance_content::menu_data::ex_effect::GUILT;
+            menus
+                .items
+                .get_mut(&item(1))
+                .unwrap()
+                .properties
+                .kills_damage = true;
+            let guilt = crate::battle::party::projection_tests::skill(1);
             menus
                 .ex_skills
                 .skills
-                .insert(guilt, menus.ex_skills.skills[&1].clone());
-            party.members[8].ex_skills = [guilt, 0, 0, 0];
-            party.members[8].equipment[0] = 1;
-            party.battles.kills[8] = 100;
+                .get_mut(&guilt)
+                .unwrap()
+                .effects
+                .insert(resonance_content::menu_data::ex_effect::GUILT);
+            party.members[8].ex_gems = [5; 4];
+            party.members[8].ex_skills = [Some(guilt), None, None, None];
+            party.members[8].equipment[0] = Some(item(1));
+            party
+                .battles
+                .kills
+                .insert(party.members[8].character.clone(), 100);
             Ok(())
         },
         |mut actors, setup| {
@@ -68,6 +83,10 @@ fn current_stats_stay_live_after_a_kill_and_preview_matches_equipment_commit() -
                 tp_cost: 0,
                 execution: ActionExecution::Attack(attack),
             }];
+            let technique = TechniqueId(super::test_support::native_handle::<ArteEntry>(
+                super::test_support::native_session(),
+                1,
+            )?);
             PreparedBattle::new(
                 actors
                     .into_iter()
@@ -77,7 +96,7 @@ fn current_stats_stay_live_after_a_kill_and_preview_matches_equipment_commit() -
                         if index == 0 {
                             setup.techniques.push(PreparedTechnique {
                                 action: ActionKey(0),
-                                catalogue: TechniqueId(1),
+                                catalogue: technique,
                                 player_range: [0., 1000.],
                                 ai_range: [0., 1000.],
                                 capabilities: Default::default(),
@@ -116,13 +135,16 @@ fn current_stats_stay_live_after_a_kill_and_preview_matches_equipment_commit() -
     assert_eq!(f.battle.ledger().kills[actor.index()], 1);
     assert_eq!(f.battle.actors()[actor.index()].equipment.stats, before);
     f.candidate.begin_menu(&f.battle)?;
-    assert_eq!(f.candidate.menu_party().formation, [9, 1]);
+    assert_eq!(
+        f.candidate.menu_party().formation,
+        super::test_support::formation_keys(&f.candidate.session, &[9, 1])?
+    );
     // Guilt must still count Presea in the saved formation, despite her absence.
     let saved = serde_json::to_value(f.candidate.persistent_party())?;
     let state = crate::menu::equipment::Equipment::default();
     let page = f.candidate.equipment_page(&f.battle, &state, 0);
     let current = page.current_stats()?;
-    let preview = page.preview_stats(0, 1)?;
+    let preview = page.preview_stats(0, f.candidate.menus.item_ui_handle(&item(1))?)?;
     assert_eq!(i32::from(current.slash), before.slash);
     assert_eq!(i32::from(current.thrust), before.thrust);
     assert_eq!(preview.slash, current.slash + 1);
@@ -146,7 +168,7 @@ fn current_stats_stay_live_after_a_kill_and_preview_matches_equipment_commit() -
     assert_eq!(
         f.candidate
             .equipment_page(&f.battle, &state, 0)
-            .preview_stats(0, 1)?,
+            .preview_stats(0, f.candidate.menus.item_ui_handle(&item(1))?)?,
         preview
     );
     Ok(())
@@ -160,12 +182,20 @@ fn accepted_draft_changes_do_not_change_current_equipment_or_stats_until_commit(
     let mut f = native_fixture(
         &[9, 1],
         |party, _, menus| {
-            party.members[8].equipment[0] = 1;
-            party.battles.kills[8] = 123;
-            party.items = [(2, 1), (3, 1)].into();
-            menus.items[1].equipment_stats = [10, 20, 0, 0, 0, 0, 0];
-            menus.items[2].equipment_stats[6] = 30;
-            menus.items[2].properties.stat_bonuses = vec![
+            party.members[8].equipment[0] = Some(item(1));
+            party
+                .battles
+                .kills
+                .insert(party.members[8].character.clone(), 123);
+            party.items = [(item(2), 1), (item(3), 1)].into();
+            menus.items.get_mut(&item(1)).unwrap().equipment_stats = [10, 20, 0, 0, 0, 0, 0];
+            menus.items.get_mut(&item(2)).unwrap().equipment_stats[6] = 30;
+            menus
+                .items
+                .get_mut(&item(2))
+                .unwrap()
+                .properties
+                .stat_bonuses = vec![
                 ExStatBonus {
                     stat: ExStat::Strength,
                     percent: 50,
@@ -175,8 +205,13 @@ fn accepted_draft_changes_do_not_change_current_equipment_or_stats_until_commit(
                     percent: 20,
                 },
             ];
-            menus.items[3].properties.kills_damage = true;
-            menus.items[3].equipment_stats[6] = -5;
+            menus
+                .items
+                .get_mut(&item(3))
+                .unwrap()
+                .properties
+                .kills_damage = true;
+            menus.items.get_mut(&item(3)).unwrap().equipment_stats[6] = -5;
             Ok(())
         },
         |actors, setup| {
@@ -186,9 +221,12 @@ fn accepted_draft_changes_do_not_change_current_equipment_or_stats_until_commit(
     )?;
     // Give the in-memory items the same slot rules as a weapon and an accessory.
     let session = Arc::make_mut(&mut f.candidate.session);
-    session.items[1].equipment_kind = Some(0);
-    session.items[2].equipment_kind = Some(4);
-    session.items[3].equipment_kind = Some(0);
+    session.items.get_mut(&item(1)).unwrap().equipment_kind =
+        Some(symphonia_constants::EquipmentClass::Weapon);
+    session.items.get_mut(&item(2)).unwrap().equipment_kind =
+        Some(symphonia_constants::EquipmentClass::Accessory);
+    session.items.get_mut(&item(3)).unwrap().equipment_kind =
+        Some(symphonia_constants::EquipmentClass::Weapon);
 
     let (mut state, mut character) = f.candidate.begin_equipment(&mut f.battle, 0)?;
     for _ in 0..12 {
@@ -212,9 +250,12 @@ fn accepted_draft_changes_do_not_change_current_equipment_or_stats_until_commit(
             .step_equipment(&mut f.battle, &mut state, &mut character, Some(action))?;
     }
     assert_eq!(state.focus, Focus::Slots);
-    assert_eq!(f.candidate.menu_party().members[8].equipment[3], 2);
+    assert_eq!(
+        f.candidate.menu_party().members[8].equipment[3],
+        Some(item(2))
+    );
     let page = f.candidate.equipment_page(&f.battle, &state, character);
-    assert_eq!(page.current_member()?.equipment[3], 0);
+    assert_eq!(page.current_member()?.equipment[3], None);
     assert_eq!(page.current_stats()?, baseline);
 
     // Reopen the weapon list after the accepted accessory edit. The preview
@@ -225,13 +266,13 @@ fn accepted_draft_changes_do_not_change_current_equipment_or_stats_until_commit(
     }
     assert_eq!(state.focus, Focus::List);
     let page = f.candidate.equipment_page(&f.battle, &state, character);
-    assert_eq!(page.items(), [3]);
-    let planned = page.preview_stats(0, 3)?;
+    assert_eq!(page.items(), [f.candidate.menus.item_ui_handle(&item(3))?]);
+    let planned = page.preview_stats(0, f.candidate.menus.item_ui_handle(&item(3))?)?;
     assert_eq!(planned.luck, 35);
     assert!(planned.strength > baseline.strength);
     assert!(planned.hp > baseline.hp);
     assert_eq!(planned.slash, planned.strength + 123);
-    assert_eq!(page.current_member()?.equipment[0], 1);
+    assert_eq!(page.current_member()?.equipment[0], Some(item(1)));
     assert_eq!(page.current_stats()?, baseline);
 
     f.candidate.step_equipment(
@@ -241,8 +282,8 @@ fn accepted_draft_changes_do_not_change_current_equipment_or_stats_until_commit(
         Some(MenuAction::Confirm),
     )?;
     let page = f.candidate.equipment_page(&f.battle, &state, character);
-    assert_eq!(page.party.members[8].equipment[0], 3);
-    assert_eq!(page.current_member()?.equipment[0], 1);
+    assert_eq!(page.party.members[8].equipment[0], Some(item(3)));
+    assert_eq!(page.current_member()?.equipment[0], Some(item(1)));
     assert_eq!(page.current_stats()?, baseline);
     assert_eq!(
         serde_json::to_value(f.candidate.persistent_party())?,
@@ -257,8 +298,8 @@ fn accepted_draft_changes_do_not_change_current_equipment_or_stats_until_commit(
         &mut character,
     )?;
     let page = f.candidate.equipment_page(&f.battle, &state, character);
-    assert_eq!(page.current_member()?.equipment[0], 3);
-    assert_eq!(page.current_member()?.equipment[3], 2);
+    assert_eq!(page.current_member()?.equipment[0], Some(item(3)));
+    assert_eq!(page.current_member()?.equipment[3], Some(item(2)));
     assert_eq!(page.current_stats()?, planned);
     assert_eq!(f.battle.actors()[0].equipment.luck, 35);
     Ok(())
@@ -269,12 +310,23 @@ fn battle_menu_stats_merge_uncommitted_kills_by_character() -> Result<()> {
     let mut f = native_fixture(
         &[9, 1],
         |party, _, menus| {
-            menus.items[1].properties.kills_damage = true;
+            menus
+                .items
+                .get_mut(&item(1))
+                .unwrap()
+                .properties
+                .kills_damage = true;
             for character in [0, 8] {
-                party.members[character].equipment[0] = 1;
+                party.members[character].equipment[0] = Some(item(1));
             }
-            party.battles.kills[0] = 100;
-            party.battles.kills[8] = 4999;
+            party
+                .battles
+                .kills
+                .insert(party.members[0].character.clone(), 100);
+            party
+                .battles
+                .kills
+                .insert(party.members[8].character.clone(), 4999);
             Ok(())
         },
         |actors, setup| {
@@ -289,11 +341,11 @@ fn battle_menu_stats_merge_uncommitted_kills_by_character() -> Result<()> {
     ledger.kills[1] = 7;
     for unlocked in [false, true] {
         Arc::make_mut(&mut f.candidate.setup).devils_arms_unlocked = unlocked;
-        let stats = f.candidate.menu_stats(&ledger);
+        let stats = f.candidate.menu_stats(&f.candidate.party, &ledger);
         for (character, total) in [(0, 107), (8, 5000)] {
             let member = &f.candidate.party.members[character];
-            let base = member.stats_for(&f.candidate.menus, character);
-            let display = stats.member(&f.candidate.menus, member, character);
+            let base = member.stats(&f.candidate.menus);
+            let display = stats.member(&f.candidate.menus, member);
             assert_eq!(display.slash, base.slash + if unlocked { total } else { 0 });
         }
     }
