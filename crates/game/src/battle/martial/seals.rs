@@ -1,141 +1,117 @@
-//! Seal follow-ups retain the character's authored pose and contact sequence.
-use super::{PreparedAttack, Technique};
+//! Party and enemy seals share the selected martial track and its follow-ups.
 use crate::battle::encounter::resources::Resources;
-use anyhow::{Context, Result, bail};
-use resonance_battle::{AttackEvent, RecoveryKind, SealDefinition, conditions::Condition};
+use anyhow::{Context, Result};
+use resonance_battle::{AttackEvent, AttackOrigin, SealDefinition};
+use resonance_content::battle_martial::{Attack, Seal, SealProjectile};
 use std::sync::Arc;
-use symphonia_constants::ResidentProjectile;
-use symphonia_constants::TechniqueEffect;
-use symphonia_constants::TechniqueId;
-
-// The prepared timeline includes the opening pose's four blend updates.
-const FOLLOW_UP_TICK: u16 = 19;
-const PINION_RELEASE_TICK: u16 = 44;
-const STAT_REDUCTION_DURATION: u16 = 900;
 
 impl Resources<'_> {
-    pub(crate) fn seal(&mut self, catalogue: TechniqueId) -> Result<SealDefinition> {
-        let (condition, effect) = match catalogue {
-            TechniqueId::PowerSeal
-            | TechniqueId::PowerSealPinion
-            | TechniqueId::PowerSealAbsolute => {
-                (Condition::DefenseDown, TechniqueEffect::DefenseDown)
-            }
-            TechniqueId::SerpentSeal
-            | TechniqueId::SerpentSealPinion
-            | TechniqueId::SSealAbsolute => (Condition::EvasionDown, TechniqueEffect::EvasionDown),
-            TechniqueId::MirageSeal
-            | TechniqueId::MirageSealPinion
-            | TechniqueId::MSealAbsolute => {
-                (Condition::AccuracyDown, TechniqueEffect::AccuracyDown)
-            }
-            _ => bail!("unsupported stat-reduction seal"),
-        };
-        self.seal_rule(
-            condition,
-            effect,
-            matches!(
-                catalogue,
-                TechniqueId::PowerSealAbsolute
-                    | TechniqueId::SSealAbsolute
-                    | TechniqueId::MSealAbsolute
-            ),
-        )
-    }
-    fn seal_rule(
+    pub(in crate::battle) fn seal_events(
         &mut self,
-        condition: Condition,
-        effect: TechniqueEffect,
-        guaranteed: bool,
-    ) -> Result<SealDefinition> {
-        let [red, green, blue, _] = self
-            .tints
-            .context("missing seal feedback colors")?
-            .actors
-            .debuff;
-        Ok(SealDefinition {
-            condition,
-            duration: STAT_REDUCTION_DURATION,
-            effect: self.technique_effect(effect)?,
-            tint: [red, green, blue],
-            guaranteed,
-        })
-    }
-}
-
-impl Technique {
-    pub(super) fn prepare_seal(
-        self,
-        resources: &mut Resources<'_>,
-        model: Option<&resonance_battle::ModelDefinition>,
-    ) -> Result<PreparedAttack> {
-        let timeline = self.authored_timeline(resources.voices.party_table())?;
-        let mut definition = self.prepare_authored_attack(resources, model, timeline.clone())?;
-        match self.catalogue {
-            TechniqueId::PyreSeal => {}
-            TechniqueId::PowerSeal
-            | TechniqueId::PowerSealPinion
-            | TechniqueId::PowerSealAbsolute
-            | TechniqueId::SerpentSeal
-            | TechniqueId::SerpentSealPinion
-            | TechniqueId::SSealAbsolute
-            | TechniqueId::MirageSeal
-            | TechniqueId::MirageSealPinion
-            | TechniqueId::MSealAbsolute => {
-                let seal = resources.seal(self.catalogue)?;
-                definition
-                    .events
-                    .push((FOLLOW_UP_TICK, AttackEvent::Seal(seal)));
-                if matches!(
-                    self.catalogue,
-                    TechniqueId::PowerSealPinion
-                        | TechniqueId::SerpentSealPinion
-                        | TechniqueId::MirageSealPinion
-                ) {
-                    let hit = timeline
-                        .callback_hits
-                        .get(&1)
-                        .context("missing Pinion Seal projectile hit")?;
-                    let recoil = resources.recoil;
-                    let row = resources.projectiles.resident(ResidentProjectile::Pinion)?;
-                    let mut projectile = resources.prepared.projectile(
-                        resources.files,
-                        row,
-                        crate::battle::hit::authored(hit, recoil)?,
-                        &[(1, &resources.techniques)],
-                    )?;
-                    let prepared = Arc::make_mut(&mut projectile);
-                    prepared.effects.seal = Some(seal);
-                    prepared
-                        .contact
-                        .as_mut()
-                        .context("Pinion Seal projectile has no contact")?
-                        .cooldown = hit.cooldown;
-                    definition
-                        .events
-                        .push((PINION_RELEASE_TICK, AttackEvent::Projectile(projectile)));
+        attack: &Attack,
+        seal: Seal,
+        clock: impl Fn(u16) -> u16,
+        events: &mut Vec<(u16, AttackEvent)>,
+    ) -> Result<()> {
+        let release = |index: usize| -> Result<u16> {
+            let launch = attack.launches.get(index).context("missing seal release")?;
+            Ok(clock(launch.at))
+        };
+        let projectile = |resources: &mut Resources<'_>, shot: SealProjectile| {
+            let row = resources.projectiles.member(shot.member)?;
+            let hit = attack
+                .callback_hits
+                .get(&shot.hit)
+                .context("missing seal hit")?;
+            super::projectile::prepare(resources, row, hit, None, resources.recoil)
+        };
+        let tint = || -> Result<[u8; 3]> {
+            let [r, g, b, _] = self
+                .tints
+                .context("missing seal feedback colors")?
+                .actors
+                .debuff;
+            Ok([r, g, b])
+        };
+        match seal {
+            Seal::Stat {
+                condition,
+                percent,
+                duration,
+                effect,
+                chance,
+                pinion,
+            } => {
+                let definition = SealDefinition {
+                    condition,
+                    percent,
+                    duration,
+                    chance,
+                    effect: self.prepared.effect_member(&self.techniques, effect)?,
+                    tint: tint()?,
+                };
+                events.push((release(0)?, AttackEvent::Seal(definition)));
+                if let Some(shot) = pinion {
+                    let mut projectile = projectile(self, shot)?;
+                    Arc::make_mut(&mut projectile).effects.seal = Some(definition);
+                    events.push((release(1)?, AttackEvent::Projectile(projectile)));
                 }
             }
-            TechniqueId::LifeSeal | TechniqueId::SpiritSeal => {
-                definition.events.push((
-                    FOLLOW_UP_TICK,
+            Seal::Drain {
+                vital,
+                percent,
+                ex_bonus,
+            } => {
+                events.push((
+                    release(0)?,
                     AttackEvent::Drain {
-                        kind: if self.catalogue == TechniqueId::LifeSeal {
-                            RecoveryKind::Hp
-                        } else {
-                            RecoveryKind::Tp
-                        },
-                        percent: if self.catalogue == TechniqueId::LifeSeal {
-                            10
-                        } else {
-                            3
-                        },
+                        kind: vital,
+                        percent,
+                        ex_bonus,
                     },
                 ));
             }
-            _ => bail!("unsupported seal follow-up"),
+            Seal::RecoveryDown { duration, effects } => {
+                for (member, origin) in effects
+                    .into_iter()
+                    .zip([AttackOrigin::ActorRoot, AttackOrigin::TargetRoot])
+                {
+                    events.push((
+                        0,
+                        AttackEvent::InitializedEffect {
+                            appearance: self.prepared.effect_member(&self.techniques, member)?,
+                            origin,
+                        },
+                    ));
+                }
+                events.push((
+                    release(0)?,
+                    AttackEvent::RecoveryDown {
+                        color: tint()?,
+                        duration,
+                    },
+                ));
+            }
+            Seal::Cyclone {
+                marker,
+                capture,
+                projectiles,
+                effects,
+            } => {
+                let marker = self.prepared.effect_member(&self.techniques, marker)?;
+                events.push((0, AttackEvent::MarkCycloneTarget(marker)));
+                for (index, (shot, member)) in projectiles.into_iter().zip(effects).enumerate() {
+                    events.push((
+                        release(index)?,
+                        AttackEvent::CycloneContact {
+                            definition: projectile(self, shot)?,
+                            appearance: self.prepared.effect_member(&self.techniques, member)?,
+                            capture: (index == 0).then_some(capture),
+                        },
+                    ));
+                }
+            }
         }
-        definition.events.sort_by_key(|(at, _)| *at);
-        Ok(definition)
+        Ok(())
     }
 }

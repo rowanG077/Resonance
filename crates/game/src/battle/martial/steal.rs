@@ -1,13 +1,11 @@
 //! Stealing keeps authored contacts and exchanges its tail on acquisition.
 use super::{PreparedAttack, Sound, Technique};
 use crate::battle::encounter::resources::Resources;
-use anyhow::{Context, Result, ensure};
+use anyhow::Result;
 use resonance_battle::{AttackEvent, StealDefinition};
+use resonance_content::battle_martial::{Attack, Steal};
 use std::sync::Arc;
 use symphonia_constants::BattleStream;
-use symphonia_constants::ResidentProjectile;
-use symphonia_constants::TechniqueEffect;
-use symphonia_constants::TechniqueId;
 
 impl Technique {
     pub(super) fn prepare_steal(
@@ -15,13 +13,9 @@ impl Technique {
         resources: &mut Resources<'_>,
         model: Option<&resonance_battle::ModelDefinition>,
         tp_cost: u16,
+        timeline: Attack,
+        recipe: Steal,
     ) -> Result<PreparedAttack> {
-        let mut timeline = self.authored_timeline(resources.voices.party_table())?;
-        let recipe = timeline.steal.take().context("missing Item Thief recipe")?;
-        ensure!(
-            timeline.flight.is_none() && timeline.hammer.is_none(),
-            "invalid Item Thief action variant"
-        );
         let mut success = timeline.clone();
         success.duration = recipe.success_duration;
         success.chain_at = None;
@@ -29,26 +23,13 @@ impl Technique {
         let mut success = self.prepare_authored_attack(resources, model, success)?;
         success.events.retain(|(at, _)| *at >= recipe.attempt_at);
         let recoil = resources.recoil;
-        let mut row = resources
-            .projectiles
-            .resident(ResidentProjectile::Hammer)?
-            .clone();
-        row.bindings.birth_effect.member = u8::try_from(TechniqueEffect::Hammer.raw())?;
+        let mut row = resources.projectiles.member(recipe.bonus_member)?.clone();
+        row.bindings.birth_effect.member = recipe.bonus_effect;
         row.bindings.spawn_offset = recipe.bonus_offset;
         row.velocity[2] = recipe.bonus_forward_speed;
         row.motion.velocity_jitter = recipe.bonus_velocity_jitter;
-        // Projectile preparation registers both the birth and ground programs.
-        let mut projectile = resources.prepared.projectile(
-            resources.files,
-            &row,
-            crate::battle::hit::authored(&recipe.bonus_hit, recoil)?,
-            &[(1, &resources.techniques)],
-        )?;
-        Arc::make_mut(&mut projectile)
-            .contact
-            .as_mut()
-            .context("Item Thief bonus has no contact")?
-            .cooldown = recipe.bonus_hit.cooldown;
+        let projectile =
+            super::projectile::prepare(resources, &row, &recipe.bonus_hit, None, recoil)?;
         let source = resources.source()?;
         let success_voice = resources.voices.absolute(
             source.clone(),
@@ -69,7 +50,7 @@ impl Technique {
                     success: Arc::new(super::attack_definition(success, tp_cost)),
                     success_voice,
                     failure_voice,
-                    gald: self.catalogue == TechniqueId::ItemRover,
+                    gald: recipe.gald,
                 })),
             ),
         ]);
