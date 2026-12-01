@@ -630,11 +630,15 @@ impl Session {
         let mut persistent = self.events.persistent_state()?;
         if self.cinematic.is_none() {
             // The rider is on foot when the blackout interrupts the dismount animation.
-            let return_state = if self.noishe_departure.is_some() {
+            let mut return_state = if self.noishe_departure.is_some() {
                 self.travel.state().clone()
             } else {
                 self.travel.checkpoint()?
             };
+            if return_state.mount.airborne() {
+                return_state.mount = Mount::Foot;
+                return_state.altitude = return_state.position.map()[2];
+            }
             persistent
                 .party
                 .as_mut()
