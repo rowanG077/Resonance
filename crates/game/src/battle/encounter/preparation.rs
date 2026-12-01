@@ -334,6 +334,12 @@ impl ActorRow<'_> {
                 knockdown: sound(Sound::Cue(72))?,
             }
         } else {
+            setup.enemy_victory_voice = voices.select(*source, |v| v.enemy_victory, &mut sound)?;
+            if !profile.traits.suppress_victory_motion && !profile.traits.body_motion_disabled {
+                setup.enemy_victory_motion =
+                    model::common_motion(artwork.as_deref(), MotionRole::EnemyVictory)
+                        .or_else(|| model::common_motion(artwork.as_deref(), MotionRole::Taunt));
+            }
             Default::default()
         };
         ensure!(

@@ -22,6 +22,9 @@ pub struct Voices {
     pub defeat: Option<Sound>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub alternate_defeat: Option<Sound>,
+    /// An enemy's line when the party loses the battle.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enemy_victory: Option<Sound>,
     pub critical: Option<Sound>,
     pub guard: Option<Sound>,
     pub ally_defeated: [Option<Sound>; 2],
@@ -55,6 +58,7 @@ impl Voices {
             hurt,
             defeat,
             alternate_defeat,
+            enemy_victory,
             critical,
             guard,
             ally_defeated,
@@ -80,6 +84,7 @@ impl Voices {
         [
             *defeat,
             *alternate_defeat,
+            *enemy_victory,
             *critical,
             *guard,
             *unison_start,
