@@ -43,6 +43,7 @@ pub(super) enum MotionRole {
     Stop = 18,
     Run = 19,
     Item = 20,
+    EnemyVictory = 23,
     Entry = 24,
     WeakIdle = 26,
     Taunt = 27,
