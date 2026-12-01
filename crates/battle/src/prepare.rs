@@ -96,6 +96,7 @@ pub struct ActorSetup {
     pub wait_for_defeat_animation: bool,
     /// Disappearing bodies keep their position throughout the fade.
     pub stationary_defeat: bool,
+    pub knockout_expression: Option<[u8; 4]>,
     pub companion: Option<crate::CompanionDefinition>,
     pub enemy_decision: Option<crate::EnemyDecisionDefinition>,
     pub contact_recovery: bool,
