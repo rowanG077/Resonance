@@ -197,10 +197,13 @@ mod tests {
         let tower = resolve(&locations, &p, None, 280, 0)?;
         assert_eq!(tower.world, World::TetheAlla);
         assert_eq!(tower.position.map(), [36930., 23915., 0.]);
-        let exire = resolve(&locations, &p, None, 266, 0)?;
-        assert_eq!(exire.mount, Mount::Rheairds);
-        assert_eq!(exire.position.map()[2], 500.);
-        assert_eq!(exire.altitude, 300.);
+        let on_foot = state(Mount::Foot);
+        for (location, height) in [(266, 500.), (304, 0.)] {
+            let flight = resolve(&locations, &p, Some(&on_foot), location, 0)?;
+            assert_eq!(flight.mount, Mount::Rheairds);
+            assert_eq!(flight.position.map()[2], height);
+            assert_eq!(flight.altitude, 300.);
+        }
         let bridge = resolve(&locations, &p, None, 264, 0)?;
         assert_eq!(bridge.mount, Mount::Ship);
         Ok(())
