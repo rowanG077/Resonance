@@ -2,8 +2,8 @@
 
 This leaf crate owns known numeric game identities. One `ids!` declaration supplies
 an explicit `#[repr(...)]` enum, iteration, checked numeric conversion, symbolic
-parsing/printing and optional initial resource names. It depends only on optional
-Serde support, not the importer, runtime or script compiler.
+parsing/printing and optional initial resource names. The leaf crate uses the schema macros, thiserror and optional Serde.
+The importer, runtime and script compiler consume its public types.
 
 ```rust
 use symphonia_constants::{FieldId, ItemId};
@@ -23,6 +23,14 @@ ordinary comments beside the corresponding `.sym` declarations. Describe when
 a value changes, what it affects and where a bit has multiple meanings. Use
 event triggers and IDs to identify dialogue and puzzle choices without quoting
 game text. Keep addresses and research notes out of the published definitions.
+
+Story identities are shared with the modding guide. Edit [story.md](story.md)
+for progress, global IDs and flags, or [scene-flags.md](scene-flags.md) for
+aliases used by specific rooms. Each table row defines one member. The
+`Fields` and `Indexed fields` lists control enum order and notes. List all
+rooms that share a member in its Field cell. Use `<br>` for a new line in a
+published comment. The build checks these tables and generates ordinary
+`ids!` declarations, including their Rust documentation, before compilation.
 
 Technique, recipe, EX skill, packed title, skit, portrait and shared model/motion
 catalogs also supply the importer's publication names. `FieldModelId` and
@@ -221,7 +229,7 @@ The `WorldResetSceneBank*` bases describe the overworld entry script's three
 50-bit reset loops. Scene-specific meanings of the reused bits remain separate
 research work. Names for flags with no known literal setter describe their
 observed reader role, without asserting a quest-completion condition.
-Reviewed scene aliases live in `scene_flags.rs` and publish as
+Reviewed scene aliases live in [scene-flags.md](scene-flags.md) and publish as
 `story::FieldNNNNFlag` enums. The decompiler normally selects them by field
 resource. Two overworld writes to bit 199 use the destination field's alias
 through verified operand profiles. Event 8 enables Hima's inn reminder in
