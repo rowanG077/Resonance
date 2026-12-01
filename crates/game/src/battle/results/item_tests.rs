@@ -14,6 +14,17 @@ use resonance_events::party::MonsterKnowledge;
 
 pub(crate) use super::test_support::*;
 
+pub(crate) fn native_item(session: &SessionData, original: u16) -> Result<ItemKey> {
+    native_key::<resonance_content::items::Entry>(session, u32::from(original))
+}
+pub(crate) fn native_item_id(session: &SessionData, original: u16) -> Result<u16> {
+    session
+        .rules
+        .as_ref()
+        .context("missing menu rules")?
+        .item_ui_handle(&native_item(session, original)?)
+}
+
 pub(super) fn close_equipment(
     candidate: &mut Candidate,
     battle: &mut Battle,
@@ -58,52 +69,63 @@ pub(crate) fn release(
 fn grade_shop_large_stacks_allow_item_use_and_magic_lens() -> Result<()> {
     let mut fixture = native_fixture(
         &[1],
-        |party, _, menus| {
+        |party, session, menus| {
             party
                 .new_game_plus
                 .benefits
                 .insert(resonance_content::grade::Benefit::ThirtyItems);
-            party.items = [(1, 30), (37, 30)].into();
-            menus.items.resize(38, menus.items[0].clone());
+            party.items = [
+                (native_item(session, 1)?, 30),
+                (native_item(session, 37)?, 30),
+            ]
+            .into();
             for item in [1, 37] {
-                menus.items[item].battle_usable = true;
+                menus
+                    .items
+                    .get_mut(&native_item(session, item as u16)?)
+                    .unwrap()
+                    .battle_usable = true;
             }
             Ok(())
         },
         |actors, _| native_battle(actors),
     )?;
     let candidate = &mut fixture.candidate;
+    let gel = native_item(&candidate.session, 1)?;
+    let gel_id = native_item_id(&candidate.session, 1)?;
+    let lens = native_item(&candidate.session, 37)?;
+    let lens_id = native_item_id(&candidate.session, 37)?;
     let user = candidate.setup.actors[0].0;
     let enemy = candidate.setup.enemies[0].actor;
     for count in [30, 21, 20] {
-        candidate.party.items.insert(1, count);
-        candidate.party.items.insert(37, count);
+        candidate.party.items.insert(gel.clone(), count);
+        candidate.party.items.insert(lens.clone(), count);
         candidate
             .acquire_item(Release {
                 user,
                 target: user,
-                item: 1,
+                item: gel_id,
             })?
             .consume();
         let mut loan = candidate.acquire_scan(Release {
             user,
             target: enemy,
-            item: 37,
+            item: lens_id,
         })?;
         loan.scan();
         loan.consume();
-        assert_eq!(candidate.party.items[&1], count - 1);
-        assert_eq!(candidate.party.items[&37], count - 1);
+        assert_eq!(candidate.party.items[&gel], count - 1);
+        assert_eq!(candidate.party.items[&lens], count - 1);
     }
     candidate.party.new_game_plus.benefits.clear();
-    candidate.party.items.insert(1, 21);
-    candidate.party.items.insert(37, 21);
+    candidate.party.items.insert(gel.clone(), 21);
+    candidate.party.items.insert(lens.clone(), 21);
     assert!(
         candidate
             .acquire_item(Release {
                 user,
                 target: user,
-                item: 1
+                item: gel_id
             })
             .is_err()
     );
@@ -112,7 +134,7 @@ fn grade_shop_large_stacks_allow_item_use_and_magic_lens() -> Result<()> {
             .acquire_scan(Release {
                 user,
                 target: enemy,
-                item: 37
+                item: lens_id
             })
             .is_err()
     );
@@ -127,38 +149,50 @@ fn candidate_item_loans_preserve_authoritative_storage() -> Result<()> {
         ..
     } = native_fixture(
         &[4, 1],
-        |party, _, menus| {
-            party.items = [(1, 2), (37, 4)].into();
-            menus.items.resize(38, menus.items[0].clone());
+        |party, session, menus| {
+            party.items = [
+                (native_item(session, 1)?, 2),
+                (native_item(session, 37)?, 4),
+            ]
+            .into();
             for item in [1, 37] {
-                menus.items[item].battle_usable = true;
+                menus
+                    .items
+                    .get_mut(&native_item(session, item as u16)?)
+                    .unwrap()
+                    .battle_usable = true;
             }
             Ok(())
         },
         |actors, _| native_battle(actors),
     )?;
+    let gel = native_item(&candidate.session, 1)?;
+    let gel_id = native_item_id(&candidate.session, 1)?;
+    let lens = native_item(&candidate.session, 37)?;
+    let lens_id = native_item_id(&candidate.session, 37)?;
+    let raine_key = native_key::<CharacterEntry>(&candidate.session, 4)?;
     let roster = candidate.setup.actors.clone();
     for &(actor, _) in &roster {
         let request = Release {
             user: actor,
             target: actor,
-            item: 1,
+            item: gel_id,
         };
         let loan = candidate.acquire_item(request)?;
         drop(loan);
-        assert_eq!(candidate.items().counts[&1], 2);
+        assert_eq!(candidate.party.items[&gel], 2);
     }
     let user = roster[0].0;
     let item = Release {
         user,
         target: user,
-        item: 1,
+        item: gel_id,
     };
     for remaining in [Some(1), None] {
         let mut loan = candidate.acquire_item(item)?;
         loan.record_gel_use();
         loan.consume();
-        assert_eq!(candidate.items().counts.get(&1).copied(), remaining);
+        assert_eq!(candidate.party.items.get(&gel).copied(), remaining);
         assert!(candidate.party.battles.battle_gel_used);
     }
     assert_eq!(candidate.party.found_items, field.found_items);
@@ -169,16 +203,16 @@ fn candidate_item_loans_preserve_authoritative_storage() -> Result<()> {
     assert_eq!(serde_json::to_value(&candidate.party)?, before);
 
     let prepared_enemy = candidate.setup.enemies.first().unwrap();
-    let (enemy, monster) = (prepared_enemy.actor, prepared_enemy.reward.monster);
+    let (enemy, monster) = (prepared_enemy.actor, prepared_enemy.reward.monster.clone());
     let ordinary = roster
         .iter()
-        .find(|&&(_, character)| character != Character::Raine)
+        .find(|(_, character)| character != &raine_key)
         .unwrap()
         .0;
     let scan = Release {
         user: ordinary,
         target: enemy,
-        item: 37,
+        item: lens_id,
     };
     // Neither invalid mapping nor missing quantity may create a knowledge row.
     for request in [
@@ -195,13 +229,13 @@ fn candidate_item_loans_preserve_authoritative_storage() -> Result<()> {
         assert!(candidate.acquire_scan(request).is_err());
         assert_eq!(serde_json::to_value(&candidate.party)?, before);
     }
-    candidate.party.items.remove(&37);
+    candidate.party.items.remove(&lens);
     let before = serde_json::to_value(&candidate.party)?;
     assert!(candidate.acquire_scan(scan).is_err());
     assert_eq!(serde_json::to_value(&candidate.party)?, before);
-    candidate.party.items.insert(37, 4);
+    candidate.party.items.insert(lens.clone(), 4);
     candidate.party.monsters.insert(
-        monster,
+        monster.clone(),
         MonsterKnowledge {
             drops: [true, false],
             steal: true,
@@ -214,15 +248,12 @@ fn candidate_item_loans_preserve_authoritative_storage() -> Result<()> {
     loan.consume();
     assert!(candidate.party.monsters[&monster].scanned);
     assert!(!candidate.party.monsters[&monster].location);
-    if let Some(&(raine, _)) = roster
-        .iter()
-        .find(|&&(_, character)| character == Character::Raine)
-    {
+    if let Some((raine, _)) = roster.iter().find(|(_, character)| character == &raine_key) {
         for learned in [true, false] {
             let mut loan = candidate.acquire_scan(Release {
-                user: raine,
+                user: *raine,
                 target: enemy,
-                item: 37,
+                item: lens_id,
             })?;
             assert_eq!(loan.scan(), learned);
             loan.consume();
@@ -241,10 +272,13 @@ fn candidate_item_loans_preserve_authoritative_storage() -> Result<()> {
 fn controlled_candidate_actor_identities_share_one_species_knowledge_row() -> Result<()> {
     let PreparedFixture { mut candidate, .. } = native_fixture(
         &[4, 1],
-        |party, _, menus| {
-            party.items = [(37, 4)].into();
-            menus.items.resize(38, menus.items[0].clone());
-            menus.items[37].battle_usable = true;
+        |party, session, menus| {
+            party.items = [(native_item(session, 37)?, 4)].into();
+            menus
+                .items
+                .get_mut(&native_item(session, 37)?)
+                .unwrap()
+                .battle_usable = true;
             Ok(())
         },
         |mut actors, setup| {
@@ -253,7 +287,7 @@ fn controlled_candidate_actor_identities_share_one_species_knowledge_row() -> Re
                 actor: ActorId::from_index(actors.len())?,
                 level: enemy.level,
                 grade: enemy.grade,
-                steal: enemy.steal,
+                steal: enemy.steal.clone(),
                 steal_chance: enemy.steal_chance,
                 reward: enemy.reward.clone(),
             });
@@ -261,9 +295,11 @@ fn controlled_candidate_actor_identities_share_one_species_knowledge_row() -> Re
             native_battle(actors)
         },
     )?;
+    let lens = native_item(&candidate.session, 37)?;
+    let lens_id = native_item_id(&candidate.session, 37)?;
     let first = candidate.setup.enemies[0].actor;
     let second = candidate.setup.enemies[1].actor;
-    let monster = candidate.setup.enemies[0].reward.monster;
+    let monster = candidate.setup.enemies[0].reward.monster.clone();
     assert_ne!(first, second);
     let raine = candidate.setup.actors[0].0;
     let lloyd = candidate.setup.actors[1].0;
@@ -278,7 +314,7 @@ fn controlled_candidate_actor_identities_share_one_species_knowledge_row() -> Re
         let mut loan = candidate.acquire_scan(Release {
             user,
             target,
-            item: 37,
+            item: lens_id,
         })?;
         assert_eq!(loan.scan(), learned);
         loan.consume();
@@ -286,7 +322,7 @@ fn controlled_candidate_actor_identities_share_one_species_knowledge_row() -> Re
     }
     assert!(candidate.party.monsters[&monster].scanned);
     assert!(candidate.party.monsters[&monster].location);
-    assert!(!candidate.party.items.contains_key(&37));
+    assert!(!candidate.party.items.contains_key(&lens));
     Ok(())
 }
 
@@ -294,8 +330,15 @@ fn controlled_candidate_actor_identities_share_one_species_knowledge_row() -> Re
 #[ignore = "requires current Items/profile/script publications; CPU only"]
 fn synchronous_item_release_spends_once_and_finish_maps_usage_to_character() -> Result<()> {
     let (mut candidate, mut battle, field) = fixture(&[4, 1], 2)?;
+    let gel = native_item(&candidate.session, 1)?;
+    let gel_id = native_item_id(&candidate.session, 1)?;
     let user = candidate.setup.actors[0].0;
-    assert_eq!(candidate.setup.actors[0].1, Character::Raine);
+    assert_eq!(
+        candidate.setup.actors[0].1,
+        native_key::<CharacterEntry>(&candidate.session, 4)?
+    );
+    let raine = native_key::<CharacterEntry>(&candidate.session, 4)?;
+    let lloyd = native_key::<CharacterEntry>(&candidate.session, 1)?;
     let hp = battle.actors()[user.index()].hp;
     let grade = battle.ledger().grade();
     release(
@@ -304,22 +347,30 @@ fn synchronous_item_release_spends_once_and_finish_maps_usage_to_character() -> 
         Release {
             user,
             target: user,
-            item: 1,
+            item: gel_id,
         },
     )?;
     assert_eq!(battle.actors()[user.index()].hp, hp); // Full-vitals gel still spends.
-    assert_eq!(candidate.items().counts[&1], 1);
+    assert_eq!(candidate.party.items[&gel], 1);
     assert_eq!(candidate.party.battles.items, field.battles.items);
     assert_eq!(battle.ledger().items[user.index()], 1);
     assert_eq!(battle.ledger().grade(), grade - 5);
     assert!(!battle.is_diagnostic());
     let outcome = escape(&mut candidate, &mut battle)?;
     let completed = candidate.finish(&battle, &outcome)?;
-    assert_eq!(completed.party.items[&1], 1);
+    assert_eq!(completed.party.items[&gel], 1);
     assert!(completed.party.battles.battle_gel_used);
-    assert_eq!(completed.party.battles.items[3], field.battles.items[3] + 1);
-    assert_eq!(completed.party.battles.items[0], field.battles.items[0]);
-    assert_eq!(field.items[&1], 2);
+    assert_eq!(
+        completed.party.battles.items[&raine],
+        field.battles.items.get(&raine).copied().unwrap_or(0) + 1
+    );
+    assert_eq!(
+        completed.party.battles.items.get(&lloyd),
+        field.battles.items.get(&lloyd)
+    );
+    assert_eq!(completed.party.battles.kills, field.battles.kills);
+    assert_eq!(completed.party.battles.deaths, field.battles.deaths);
+    assert_eq!(field.items[&gel], 2);
     Ok(())
 }
 
@@ -347,10 +398,12 @@ fn all_divide_and_hourglass_inventory_return_queues_selected_user_and_spends_at_
         } = prepared_fixture_with_party(&[4, 1], 2, &[], |party, session, _| {
             party.items.clear();
             party
-                .change_item(session, item, 2)
+                .change_item(session, &native_item(session, item)?, 2)
                 .map_err(anyhow::Error::msg)?;
             Ok(())
         })?;
+        let item_key = native_item(&candidate.session, item)?;
+        let ui_item = candidate.menus.item_ui_handle(&item_key)?;
         enter_battle(&mut candidate, &mut battle)?;
         let user = candidate.setup.actors[0].0;
         let menu_actor = candidate.setup.actors[1].0;
@@ -435,7 +488,7 @@ fn all_divide_and_hourglass_inventory_return_queues_selected_user_and_spends_at_
                 panic!("item{item} lost inventory during opening");
             };
             assert_eq!(list.rows.len(), 1);
-            assert_eq!(list.rows[0].id, item);
+            assert_eq!(list.rows[0].id, ui_item);
             assert_eq!(battle.pending_item(), None);
             if list.fade == 0 {
                 ready = true;
@@ -480,7 +533,7 @@ fn all_divide_and_hourglass_inventory_return_queues_selected_user_and_spends_at_
         let request = Release {
             user,
             target: user,
-            item,
+            item: ui_item,
         };
         assert_eq!(battle.pending_item(), Some(request));
         assert_eq!(battle.random_state(), random);
@@ -505,8 +558,8 @@ fn all_divide_and_hourglass_inventory_return_queues_selected_user_and_spends_at_
             }
         }
         assert_eq!(battle.pending_item(), None);
-        assert_eq!(candidate.party.items[&item], 1);
-        assert_eq!(field.items[&item], 2);
+        assert_eq!(candidate.party.items[&item_key], 1);
+        assert_eq!(field.items[&item_key], 2);
         assert_eq!(candidate.party.battles.items, field.battles.items);
         assert_eq!(battle.ledger().items[user.index()], 1);
         assert_eq!(battle.ledger().items[menu_actor.index()], 0);
@@ -517,7 +570,7 @@ fn all_divide_and_hourglass_inventory_return_queues_selected_user_and_spends_at_
         for _ in 0..10 {
             step(&mut candidate, &mut battle)?;
         }
-        assert_eq!(candidate.party.items[&item], 1);
+        assert_eq!(candidate.party.items[&item_key], 1);
         assert_eq!(battle.ledger().items[user.index()], 1);
     }
     Ok(())
@@ -527,14 +580,17 @@ fn all_divide_and_hourglass_inventory_return_queues_selected_user_and_spends_at_
 #[ignore = "requires current Items/profile/script publications; CPU only"]
 fn diagnostic_after_successful_item_cannot_produce_a_committable_candidate() -> Result<()> {
     let (mut candidate, mut battle, field) = fixture(&[4, 1], 2)?;
+    let gel = native_item(&candidate.session, 1)?;
+    let gel_id = native_item_id(&candidate.session, 1)?;
+    let raine = native_key::<CharacterEntry>(&candidate.session, 4)?;
     let user = candidate.setup.actors[0].0;
     let request = Release {
         user,
         target: user,
-        item: 1,
+        item: gel_id,
     };
     release(&mut candidate, &mut battle, request)?;
-    assert_eq!(candidate.items().counts[&1], 1);
+    assert_eq!(candidate.party.items[&gel], 1);
     assert_eq!(battle.ledger().items[user.index()], 1);
     // A second use is queued against a stale quantity. The live core must
     // cancel at preflight, mark the skipped simulation diagnostic and continue.
@@ -544,7 +600,7 @@ fn diagnostic_after_successful_item_cannot_produce_a_committable_candidate() -> 
         }
         step(&mut candidate, &mut battle)?;
     }
-    candidate.party.items.remove(&1);
+    candidate.party.items.remove(&gel);
     let diagnostics = Diagnostics::new(false);
     battle.set_diagnostics(diagnostics.clone());
     release(&mut candidate, &mut battle, request)?;
@@ -560,8 +616,8 @@ fn diagnostic_after_successful_item_cannot_produce_a_committable_candidate() -> 
             .to_string(),
         "diagnostic battle cannot commit its candidate"
     );
-    assert_eq!(field.items[&1], 2);
-    assert_eq!(field.battles.items[3], 0);
+    assert_eq!(field.items[&gel], 2);
+    assert_eq!(field.battles.items.get(&raine).copied().unwrap_or(0), 0);
     Ok(())
 }
 
@@ -577,10 +633,12 @@ fn live_item_conditions_export_base_only() -> Result<()> {
     };
     let (mut candidate, mut battle, _) = fixture(&[4, 1], 2)?;
     let user = candidate.setup.actors[0].0;
-    for item in [14, 18, 44] {
+    for original in [14, 18, 44] {
+        let item = native_item_id(&candidate.session, original)?;
+        let item_key = native_item(&candidate.session, original)?;
         candidate
             .party
-            .change_item(&candidate.session, item, 1)
+            .change_item(&candidate.session, &item_key, 1)
             .map_err(anyhow::Error::msg)?;
         for _ in 0..300 {
             if battle.can_queue_item(user)? {
@@ -599,6 +657,7 @@ fn live_item_conditions_export_base_only() -> Result<()> {
         )?;
     }
     let actor = &battle.actors()[user.index()];
+    assert_eq!(battle.ledger().achievements[user.index()].potions, 2);
     let effects = ConditionSet::of(&[Flare, PhysicalProtection, Quartz, Enchanted]);
     assert_eq!(actor.conditions.base().intersection(effects), effects);
     assert_eq!(actor.elements.enchantment, Some(Element::Water));
@@ -606,9 +665,13 @@ fn live_item_conditions_export_base_only() -> Result<()> {
         candidate.conditions(&battle)[0],
         actor.conditions.effective()
     );
-    candidate.party.members[3].ailments.paralysis = true; // Controlled stale saved data.
+    let raine = candidate
+        .party
+        .member_index(&native_key::<CharacterEntry>(&candidate.session, 4)?)
+        .map_err(anyhow::Error::msg)?;
+    candidate.party.members[raine].ailments.paralysis = true; // Controlled stale saved data.
     candidate.sync_party(&battle)?;
-    assert_eq!(candidate.party.members[3].ailments, Default::default());
+    assert_eq!(candidate.party.members[raine].ailments, Default::default());
 
     Ok(())
 }
@@ -616,66 +679,77 @@ fn live_item_conditions_export_base_only() -> Result<()> {
 #[test]
 #[ignore = "requires current party/profile/script publications; CPU only"]
 fn colette_critical_up_activation_and_finish_preserve_discovery_once() -> Result<()> {
+    use resonance_content::ex_skills::Key;
+
+    let recipe = Key::new("ex-skills/critical-up")?;
+    let equipped = [
+        Some(Key::new("ex-skills/strong")?),
+        Some(Key::new("ex-skills/tough")?),
+        None,
+        None,
+    ];
     for (remembered, recent) in [(false, false), (true, false), (true, true)] {
         let PreparedFixture {
             mut candidate,
             mut battle,
             field,
             ..
-        } = prepared_fixture_with_party(&[2, 1], 2, &[], |party, _, menus| {
-            let recipe = menus.ex_skills.characters[1]
-                .compounds
-                .iter()
-                .position(|row| row.skill == 69)
-                .unwrap() as u8;
-            let member = &mut party.members[1];
+        } = prepared_fixture_with_party(&[2, 1], 2, &[], |party, session, _| {
+            let owner = native_key::<CharacterEntry>(session, 2)?;
+            let member = party
+                .members
+                .iter_mut()
+                .find(|member| member.character == owner)
+                .unwrap();
             member.ex_gems = [1, 1, 0, 0];
-            member.ex_skills = [1, 2, 0, 0];
+            member.ex_skills = equipped.clone();
             if remembered {
-                member.compound_ex_skills.insert(recipe);
+                member.compound_ex_skills.insert(recipe.clone());
             }
             if recent {
-                member.recent_compound_ex_skills.insert(recipe);
+                member.recent_compound_ex_skills.insert(recipe.clone());
             }
             Ok(())
         })?;
-        let recipe = candidate.menus.ex_skills.characters[1]
-            .compounds
-            .iter()
-            .position(|row| row.skill == 69)
-            .unwrap() as u8;
+        let owner = native_key::<CharacterEntry>(&candidate.session, 2)?;
+        let member_index = candidate
+            .party
+            .member_index(&owner)
+            .map_err(anyhow::Error::msg)?;
         let field_before = serde_json::to_value(&field)?;
         assert_eq!(
             candidate.new_ex_skills,
             if remembered {
                 BTreeSet::new()
             } else {
-                [Character::Colette].into()
+                [owner.clone()].into()
             }
         );
         assert!(
-            candidate.party.members[1]
+            candidate.party.members[member_index]
                 .compound_ex_skills
                 .contains(&recipe)
         );
         assert_eq!(
-            candidate.party.members[1]
+            candidate.party.members[member_index]
                 .recent_compound_ex_skills
                 .contains(&recipe),
             !remembered || recent
         );
         assert_eq!(
-            field.members[1].compound_ex_skills.contains(&recipe),
+            field.members[member_index]
+                .compound_ex_skills
+                .contains(&recipe),
             remembered
         );
         let colette = candidate
             .setup
             .actors
             .iter()
-            .find(|&&(_, character)| character == Character::Colette)
+            .find(|(_, character)| character == &owner)
             .unwrap()
             .0;
-        let equipment = field.members[1]
+        let equipment = field.members[member_index]
             .equipment_traits(&candidate.menus)
             .critical_chance_bonus;
         assert_eq!(
@@ -697,14 +771,18 @@ fn colette_critical_up_activation_and_finish_preserve_discovery_once() -> Result
         let outcome = escape(&mut candidate, &mut battle)?;
         let completed = candidate.finish(&battle, &outcome)?;
         let restored: Party = serde_json::from_value(serde_json::to_value(&completed.party)?)?;
-        assert!(restored.members[1].compound_ex_skills.contains(&recipe));
+        assert!(
+            restored.members[member_index]
+                .compound_ex_skills
+                .contains(&recipe)
+        );
         assert_eq!(
-            restored.members[1]
+            restored.members[member_index]
                 .recent_compound_ex_skills
                 .contains(&recipe),
             !remembered || recent
         );
-        assert_eq!(restored.members[1].ex_skills, [1, 2, 0, 0]);
+        assert_eq!(restored.members[member_index].ex_skills, equipped);
         assert_eq!(serde_json::to_value(&field)?, field_before);
     }
     Ok(())
@@ -715,22 +793,23 @@ fn stealing_consumes_each_enemy_once_even_when_inventory_is_full() -> Result<()>
     use resonance_battle::item::StealRequest;
     let PreparedFixture { mut candidate, .. } = native_fixture(
         &[2],
-        |party, _, menus| {
+        |party, session, menus| {
             party.items.clear();
             party.found_items.clear();
             party.recent_items.clear();
-            menus.items.resize(11, menus.items[0].clone());
-            menus.items[10].category = 0;
+            let item = native_item(session, 10)?;
+            menus.items.get_mut(&item).unwrap().category =
+                symphonia_constants::ItemCategory::Unclassified;
             menus.presentation.items = Some(resonance_content::menu_data::ItemCaptions {
-                items: (0..11)
-                    .map(|_| {
-                        Some(resonance_content::menu_data::ItemText {
-                            name: "Panacea Bottle".into(),
-                            description: String::new(),
-                            details: String::new(),
-                        })
-                    })
-                    .collect(),
+                items: [(
+                    item,
+                    Some(resonance_content::menu_data::ItemText {
+                        name: "Panacea Bottle".into(),
+                        description: String::new(),
+                        details: String::new(),
+                    }),
+                )]
+                .into(),
                 item_categories: vec![],
                 inventory_categories: vec![],
                 item_group_prompt: None,
@@ -739,14 +818,14 @@ fn stealing_consumes_each_enemy_once_even_when_inventory_is_full() -> Result<()>
             Ok(())
         },
         |mut actors, setup| {
-            setup.enemies[0].steal = Some(10);
+            setup.enemies[0].steal = Some(native_item(native_session(), 10)?);
             setup.enemies[0].steal_chance = 21;
             let enemy = &setup.enemies[0];
             setup.enemies.push(PreparedEnemy {
                 actor: ActorId::from_index(actors.len())?,
                 level: enemy.level,
                 grade: enemy.grade,
-                steal: enemy.steal,
+                steal: enemy.steal.clone(),
                 steal_chance: enemy.steal_chance,
                 reward: enemy.reward.clone(),
             });
@@ -754,10 +833,11 @@ fn stealing_consumes_each_enemy_once_even_when_inventory_is_full() -> Result<()>
             native_battle(actors)
         },
     )?;
+    let item = native_item(&candidate.session, 10)?;
     let first = candidate.setup.enemies[0].actor;
     let second = candidate.setup.enemies[1].actor;
-    let monster = candidate.setup.enemies[0].reward.monster;
-    let drops = candidate.setup.enemies[0].reward.drops;
+    let monster = candidate.setup.enemies[0].reward.monster.clone();
+    let drops = candidate.setup.enemies[0].reward.drops.clone();
     let request = StealRequest {
         user: ActorId::from_index(0)?,
         target: first,
@@ -775,9 +855,9 @@ fn stealing_consumes_each_enemy_once_even_when_inventory_is_full() -> Result<()>
             })?
             .is_some()
     );
-    assert_eq!(candidate.party.items[&10], 1);
-    assert!(candidate.party.found_items.contains(&10));
-    assert_eq!(candidate.party.recent_items[0], 10);
+    assert_eq!(candidate.party.items[&item], 1);
+    assert!(candidate.party.found_items.contains(&item));
+    assert_eq!(candidate.party.recent_items[0], item);
     assert!(candidate.party.monsters[&monster].steal);
     assert!(
         candidate
@@ -788,7 +868,7 @@ fn stealing_consumes_each_enemy_once_even_when_inventory_is_full() -> Result<()>
             })?
             .is_none()
     );
-    candidate.party.items.insert(10, 20);
+    candidate.party.items.insert(item.clone(), 20);
     candidate.party.found_items.clear();
     candidate.party.recent_items.clear();
     assert!(
@@ -800,9 +880,9 @@ fn stealing_consumes_each_enemy_once_even_when_inventory_is_full() -> Result<()>
             })?
             .is_some()
     );
-    assert_eq!(candidate.party.items[&10], 20);
+    assert_eq!(candidate.party.items[&item], 20);
     assert!(candidate.party.found_items.is_empty() && candidate.party.recent_items.is_empty());
-    candidate.party.items.remove(&10);
+    candidate.party.items.remove(&item);
     assert!(
         candidate
             .steal(StealRequest {
@@ -844,7 +924,7 @@ fn stealing_consumes_each_enemy_once_even_when_inventory_is_full() -> Result<()>
         .reward
         .gald = 127;
     candidate.party.gald = 500;
-    candidate.party.items.insert(10, 20);
+    candidate.party.items.insert(item.clone(), 20);
     assert_eq!(
         candidate
             .steal(StealRequest {
@@ -855,6 +935,6 @@ fn stealing_consumes_each_enemy_once_even_when_inventory_is_full() -> Result<()>
         Some("Panacea Bottle + 12 Gald")
     );
     assert_eq!(candidate.party.gald, 512);
-    assert_eq!(candidate.party.items[&10], 20);
+    assert_eq!(candidate.party.items[&item], 20);
     Ok(())
 }
