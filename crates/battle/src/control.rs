@@ -556,7 +556,16 @@ impl Battle {
     pub fn set_control_mode(&mut self, actor: ActorId, mode: crate::Control) -> Result<()> {
         self.validate_control_mode(actor, mode)?;
         self.actors[actor.index()].control = mode;
+        self.refresh_camera_leader();
         Ok(())
+    }
+
+    fn refresh_camera_leader(&mut self) {
+        if let Some(camera) = &mut self.camera
+            && let Some(leader) = crate::preferred_party_leader(&self.actors)
+        {
+            camera.definition.leader = leader;
+        }
     }
 
     fn validate_control_mode(&self, actor: ActorId, mode: crate::Control) -> Result<()> {
@@ -639,9 +648,7 @@ impl Battle {
             actor.movement.steering.home_offset = offset;
         }
         self.remember_idle_home(order[0].index());
-        if let Some(camera) = &mut self.camera {
-            camera.definition.leader = order[0];
-        }
+        self.refresh_camera_leader();
         self.unison.reorder_party(order);
         Ok(())
     }
@@ -1684,7 +1691,7 @@ impl Battle {
             self.runtime[actor.index()].target_settle_remaining =
                 crate::state::TARGET_SETTLE_UPDATES;
         }
-        self.step_camera(crate::camera::Update::Selecting(target))?;
+        self.step_camera(crate::camera::Update::Inspecting)?;
         if !input.target.held {
             self.target_selector = None;
             self.refresh_selector_facing(actor, target);

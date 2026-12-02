@@ -234,6 +234,7 @@ fn party_reorder_reframes_the_paused_camera_without_interrupting_combat() -> Res
 
 #[test]
 fn party_reorder_keeps_multiplayer_leadership_and_escape_in_slot_order() -> Result<()> {
+    let camera_leader = |battle: &Battle| battle.camera.as_ref().unwrap().definition.leader;
     for automatic in [false, true] {
         let mut battle = party_fixture(&[Control::SemiAuto, Control::Manual, Control::Auto], 1)?;
         battle.reorder_party(&[ActorId(2), ActorId(1), ActorId(0)])?;
@@ -241,11 +242,15 @@ fn party_reorder_keeps_multiplayer_leadership_and_escape_in_slot_order() -> Resu
         assert_eq!(battle.actors[1].control, Control::Manual);
         assert!(battle.suppress_recoil(ActorId(1), ActorId(3), 1000.));
         if automatic {
-            battle.set_control_mode(ActorId(1), Control::Auto)?;
             battle.set_control_mode(ActorId(2), Control::Auto)?;
+            assert_eq!(camera_leader(&battle), ActorId(1));
+            battle.reorder_party(&[ActorId(2), ActorId(0), ActorId(1)])?;
+            assert_eq!(camera_leader(&battle), ActorId(0));
+            battle.set_control_mode(ActorId(0), Control::Auto)?;
             assert!(!battle.suppress_recoil(ActorId(1), ActorId(3), 1000.));
         }
         assert_eq!(battle.preferred_party_leader(), Some(ActorId(2)));
+        assert_eq!(camera_leader(&battle), ActorId(2));
         battle.recognize_escape(false)?;
         battle.enter_escape();
         assert_eq!(battle.ledger().ordinary_escape, Some(ActorId(2)));
