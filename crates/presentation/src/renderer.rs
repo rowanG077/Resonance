@@ -179,6 +179,8 @@ pub(super) fn configure(app: &mut App) {
             schedule.set_executor(SingleThreadedExecutor::new());
         });
     }
+    let ready = crate::RenderReady::default();
+    app.insert_resource(ready.clone());
     let render = app.sub_app_mut(RenderApp);
     render.configure_sets(
         Render,

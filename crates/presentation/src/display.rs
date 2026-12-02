@@ -1,8 +1,11 @@
 //! Physical render sizes and a centered, authored UI coordinate system.
 use anyhow::{Result, ensure};
 use bevy::{
-    camera::{RenderTarget, ScalingMode},
+    camera::{RenderTarget, ScalingMode, visibility::RenderLayers},
+    core_pipeline::tonemapping::Tonemapping,
+    image::ImageSampler,
     prelude::*,
+    render::render_resource::{TextureFormat, TextureUsages},
     window::{
         EnabledButtons, Monitor, MonitorSelection, OnMonitor, PresentMode, PrimaryWindow,
         RawHandleWrapper, VideoModeSelection, WindowMode, WindowResizeConstraints,
@@ -499,6 +502,120 @@ pub(super) struct Targets {
     pub source: Handle<Image>,
     pub output: Option<Handle<Image>>,
 }
+impl Targets {
+    /// Scene art is combined in encoded color space, then converted once for display.
+    pub(super) fn new(images: &mut Assets<Image>, size: Resolution, offscreen: bool) -> Self {
+        let output = offscreen.then(|| {
+            let mut image = Image::new_target_texture(
+                size.width,
+                size.height,
+                TextureFormat::Bgra8UnormSrgb,
+                None,
+            );
+            image.texture_descriptor.usage |= TextureUsages::COPY_SRC;
+            images.add(image)
+        });
+        let mut scene = Image::new_target_texture(
+            size.width,
+            size.scene_height(),
+            TextureFormat::Bgra8Unorm,
+            None,
+        );
+        scene.sampler = ImageSampler::linear();
+        scene.texture_descriptor.usage |= TextureUsages::COPY_SRC;
+        Self {
+            source: images.add(scene),
+            output,
+        }
+    }
+
+    fn projection() -> Projection {
+        Projection::Orthographic(OrthographicProjection {
+            scaling_mode: ScalingMode::Fixed {
+                width: WIDTH as f32,
+                height: HEIGHT as f32,
+            },
+            ..OrthographicProjection::default_2d()
+        })
+    }
+
+    pub(super) fn spawn_overlay(&self, commands: &mut Commands, order: isize) {
+        commands.spawn((
+            Camera2d,
+            Tonemapping::Linear,
+            Msaa::Off,
+            Camera {
+                order,
+                clear_color: ClearColorConfig::None,
+                ..default()
+            },
+            crate::FieldOverlayCamera,
+            crate::camera::overlay_alignment(),
+            RenderTarget::Image(self.source.clone().into()),
+            Self::projection(),
+        ));
+    }
+
+    pub(super) fn spawn_output(
+        &self,
+        commands: &mut Commands,
+        meshes: &mut Assets<Mesh>,
+        outputs: &mut Assets<crate::materials::TitleOutput>,
+        camera: Camera,
+    ) -> (Entity, Entity) {
+        let target = self
+            .output
+            .as_ref()
+            .map_or_else(RenderTarget::default, |image| {
+                RenderTarget::Image(image.clone().into())
+            });
+        commands.insert_resource(crate::Framebuffer(target.clone()));
+        let quad = commands
+            .spawn((
+                Mesh2d(meshes.add(Rectangle::new(WIDTH as f32, HEIGHT as f32))),
+                crate::MeshMaterial2d(outputs.add(crate::materials::TitleOutput {
+                    overlay: None,
+                    source: self.source.clone(),
+                    brightness: Vec4::new(1., 0., 0., 0.),
+                })),
+                RenderLayers::layer(2),
+            ))
+            .id();
+        let camera = commands
+            .spawn((
+                Camera2d,
+                Tonemapping::Linear,
+                Msaa::Off,
+                RenderLayers::layer(2),
+                camera,
+                target,
+                Self::projection(),
+            ))
+            .id();
+        (quad, camera)
+    }
+
+    pub(super) fn capture(
+        commands: &mut Commands,
+        images: &mut Assets<Image>,
+        meshes: &mut Assets<Mesh>,
+        outputs: &mut Assets<crate::materials::TitleOutput>,
+        size: Resolution,
+    ) -> (Handle<Image>, Entity) {
+        let targets = Self::new(images, size, true);
+        targets.spawn_overlay(commands, 0);
+        let (quad, _) = targets.spawn_output(
+            commands,
+            meshes,
+            outputs,
+            Camera {
+                order: 1,
+                ..default()
+            },
+        );
+        (targets.source, quad)
+    }
+}
 #[derive(Component)]
 pub(super) struct OutputQuad;
 #[derive(Component)]
@@ -727,41 +844,8 @@ mod tests {
     }
 
     fn customize_menu(settings: resonance_content::menu_data::CustomizeSettings) -> Menu {
-        use resonance_content::{menu_data::*, options};
-        let defaults = CustomizeSettings::default();
-        let data = CustomizeData {
-            options: options::OPTIONS
-                .iter()
-                .map(|name| CustomizeOption {
-                    name: (*name).into(),
-                    description: String::new(),
-                })
-                .collect(),
-            difficulties: options::DIFFICULTIES.map(String::from),
-            actions: options::ACTIONS.map(String::from),
-            color_groups: options::COLOR_GROUPS.map(String::from),
-            volume_channels: options::VOLUME_CHANNELS.map(String::from),
-            themes: std::array::from_fn(|_| defaults.colors.clone()),
-            defaults,
-            control_buttons: options::control_buttons(),
-            labels: [
-                "cancel",
-                "default",
-                "cancel_help",
-                "default_help",
-                "on",
-                "off",
-                "stereo",
-                "mono",
-                "color",
-                "volume",
-            ]
-            .map(|key| (key.into(), key.into()))
-            .into(),
-            confirmations: options::CONFIRMATIONS
-                .map(|key| (key.into(), key.into()))
-                .into(),
-        };
+        let data =
+            resonance_content::test_support::options(resonance_content::options::DIFFICULTIES);
         let mut menu = Menu::title_customize(settings, data).unwrap();
         menu.customize.transition = default();
         menu

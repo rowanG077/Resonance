@@ -1,7 +1,7 @@
 //! Native billboards for the title event's feather and reflection trails.
 use super::{Events, FieldCamera, field_effects::Quad, title_field::Scene};
 use crate::native::MeshMaterial3d;
-use bevy::{camera::visibility::NoFrustumCulling, image::ImageLoaderSettings, prelude::*};
+use bevy::{camera::visibility::NoFrustumCulling, prelude::*};
 
 pub(super) fn install(app: &mut App) {
     crate::native::init_material::<GlowMaterial>(app);
@@ -21,10 +21,7 @@ pub(super) fn setup(
     server: Res<AssetServer>,
     mut materials: ResMut<Assets<GlowMaterial>>,
 ) {
-    let texture = server
-        .load_builder()
-        .with_settings(|s: &mut ImageLoaderSettings| s.is_srgb = false)
-        .load(scene.glow.texture.clone());
+    let texture = server.load(scene.glow.texture.clone());
     commands.spawn((
         GlowMesh(scene.glow.uv),
         // Draw scene effects after models and lights.

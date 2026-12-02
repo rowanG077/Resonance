@@ -59,7 +59,7 @@ impl FieldAssets {
                     .world
                     .actors
                     .iter()
-                    .find(|(_, actor)| actor.resource == model.resource)
+                    .find(|(_, actor)| actor.model_resource() == Some(model.resource))
                     .map_or(i32::MAX, |(&id, _)| id);
                 model
                     .parts

@@ -310,8 +310,12 @@ mod tests {
             std::env::var_os("RESONANCE_TEST_ASSETS")
                 .ok_or_else(|| anyhow::anyhow!("set RESONANCE_TEST_ASSETS"))?,
         );
-        let package =
-            new_game::FieldPackage::prepare(&root, 332, &mut Default::default(), || false)?;
+        let package = new_game::FieldPackage::prepare(
+            &root,
+            &resonance_content::library::Library::open(&root, &[])?.native_key(332)?,
+            &mut Default::default(),
+            || false,
+        )?;
         let checkpoint = crate::test_support::field_checkpoint(&package.files)?;
         let session = new_game::Session::load_prepared(Arc::new(package), Some(checkpoint), None)?;
         let mut world = World::new();
@@ -415,7 +419,17 @@ mod tests {
             )?),
             ..Default::default()
         };
-        persistent.party.as_mut().unwrap().formation = vec![1, 2, 3, 4];
+        persistent.party.as_mut().unwrap().formation = (1..=4)
+            .map(|id| {
+                package
+                    .world
+                    .resources
+                    .library
+                    .as_ref()
+                    .unwrap()
+                    .native_key(id)
+            })
+            .collect::<anyhow::Result<_>>()?;
         persistent
             .memory
             .write(0x40, symphonia_script::Width::S32, 14_000_000)?;
@@ -435,7 +449,12 @@ mod tests {
             persistent,
             Default::default(),
         )?;
-        let owner = new_game::Session::load_world_prepared(package, session.checkpoint()?)?;
+        let owner = new_game::Session::load_world_prepared(
+            package,
+            session.checkpoint()?,
+            &mut Default::default(),
+            || false,
+        )?;
         let mut world = World::new();
         world.insert_resource(owner);
         world.init_resource::<ButtonInput<KeyCode>>();

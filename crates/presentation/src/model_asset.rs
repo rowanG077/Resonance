@@ -3,13 +3,12 @@
 use crate::materials::TitleSurface;
 use anyhow::{Context as ContextExt, Result, ensure};
 use bevy::{
-    asset::LoadContext,
+    asset::{AssetPath, LoadContext, io::AssetSourceId},
     gltf::{
         GltfAssetLabel, GltfLoaderSettings,
         extensions::{ErasedGltfExtensionHandler, GltfExtensionHandler, GltfExtensionHandlers},
         gltf,
     },
-    image::ImageLoaderSettings,
     mesh::skinning::{SkinnedMesh, SkinnedMeshInverseBindposes},
     prelude::*,
 };
@@ -328,17 +327,26 @@ impl Part {
         server: &AssetServer,
         loads: &super::loading::LoadTasks,
     ) -> Self {
+        Self::load_in(spec, server, loads, AssetSourceId::Default)
+    }
+
+    pub(super) fn load_in(
+        spec: ScenePart,
+        server: &AssetServer,
+        loads: &super::loading::LoadTasks,
+        source: AssetSourceId<'static>,
+    ) -> Self {
+        let path = |path: &str| AssetPath::from(path.to_owned()).with_source(source.clone());
         let gltf = server
             .load_builder()
             .with_guard(loads.ticket())
-            .load(spec.mesh.clone());
+            .load(path(&spec.mesh));
         let load = |b: &TextureBinding| {
             (
                 server
                     .load_builder()
                     .with_guard(loads.ticket())
-                    .with_settings(|s: &mut ImageLoaderSettings| s.is_srgb = false)
-                    .load(spec.textures[b.texture].clone()),
+                    .load(path(&spec.textures[b.texture])),
                 b.clone(),
             )
         };
@@ -374,7 +382,7 @@ impl Part {
                     server
                         .load_builder()
                         .with_guard(loads.ticket())
-                        .load(clip.motion.clone())
+                        .load(path(&clip.motion))
                 })
                 .collect(),
             motions: prepared.unwrap_or_default(),
@@ -447,7 +455,7 @@ impl Part {
         Ok(true)
     }
 
-    pub(super) fn load_error(&self, server: &AssetServer) -> Option<String> {
+    fn load_error(&self, server: &AssetServer) -> Option<String> {
         std::iter::once(self.gltf.id().untyped())
             .chain(self.clips.iter().map(|c| c.id().untyped()))
             .chain(self.materials.iter().flat_map(|m| {
