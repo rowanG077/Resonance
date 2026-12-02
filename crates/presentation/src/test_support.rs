@@ -59,45 +59,11 @@ impl PredictionMeasurements {
     }
 }
 
-/// Independent editable copies of a complete current library. Fixtures use the
-/// same content reader as production and never translate an old cooked tree.
-fn named_fixture() -> anyhow::Result<tempfile::TempDir> {
-    use anyhow::{Context as ContextExt, ensure};
-    let source = std::env::var_os("RESONANCE_TEST_ASSETS")
+pub(crate) fn installed_assets() -> anyhow::Result<std::path::PathBuf> {
+    use anyhow::Context;
+    std::env::var_os("RESONANCE_TEST_ASSETS")
         .map(std::path::PathBuf::from)
-        .context("set RESONANCE_TEST_ASSETS to a complete current named library")?;
-    resonance_content::library::Library::open(&source, &[])?;
-    let work = tempfile::tempdir()?;
-    let mut pending = vec![std::path::PathBuf::new()];
-    while let Some(relative) = pending.pop() {
-        std::fs::create_dir_all(work.path().join(&relative))?;
-        for entry in std::fs::read_dir(source.join(&relative))? {
-            let entry = entry?;
-            let path = relative.join(entry.file_name());
-            let kind = entry.file_type()?;
-            if kind.is_dir() {
-                pending.push(path);
-            } else {
-                ensure!(
-                    kind.is_file(),
-                    "fixture contains a non-regular file: {}",
-                    path.display()
-                );
-                // Independent copies allow in-place edits without modifying base
-                // content. Do not use hard links for these authoring fixtures.
-                std::fs::copy(entry.path(), work.path().join(path))?;
-            }
-        }
-    }
-    Ok(work)
-}
-
-pub(crate) fn named_opening_fixture() -> anyhow::Result<tempfile::TempDir> {
-    named_fixture()
-}
-
-pub(crate) fn named_world_fixture() -> anyhow::Result<tempfile::TempDir> {
-    named_fixture()
+        .context("set RESONANCE_TEST_ASSETS to a complete current named library")
 }
 
 pub(crate) fn await_preparation<T: Send + 'static>(
@@ -121,7 +87,6 @@ pub(crate) fn run_options(assets: impl Into<std::path::PathBuf>) -> crate::RunOp
         speculative: false,
         assets: assets.into(),
         mods: Vec::new(),
-        script_root: None,
         saves: Default::default(),
         presentation_start: None,
         replay: None,
@@ -149,24 +114,46 @@ pub(crate) fn field_checkpoint(
         party::Party,
     };
     let data = resonance_content::session::SessionData::load(files)?;
+    let library = files
+        .library()
+        .ok_or_else(|| anyhow::anyhow!("field fixture requires a library"))?;
     let mut party = Party::new(&data, Default::default())?;
-    party.formation = vec![1, 2, 3];
-    let leader = i32::from(party.field_leader);
+    party.formation = (1..=3)
+        .map(|id| library.native_key::<resonance_content::characters::Entry>(id))
+        .collect::<anyhow::Result<_>>()?;
+    party.restore_field_leader();
     let mut progress = SavedProgress::new(party);
     // Set the story counter for the field checkpoint.
     progress.script_globals[16] = 2500;
     progress.event_flags.extend([31, 520]);
     let mut camera = CameraRig::default();
-    *camera.current_mut() = EntryCamera::following(leader).camera;
+    // Only relative camera settings persist; field setup supplies its actual actor.
+    *camera.current_mut() = EntryCamera::following(0).camera;
     Ok(resonance_game::field::FieldCheckpoint {
-        map_id: 332,
+        field: library.native_key::<resonance_content::field::document::Definition>(332)?,
+        new_game_plus: false,
         position: [1968., 1005., 0.],
         heading: 276.,
-        camera: Some(camera.settings(leader).map_err(anyhow::Error::msg)?),
+        camera: Some(camera.settings(0).map_err(anyhow::Error::msg)?),
         allow_incomplete_scripts: false,
         progress,
         played_ticks: 0,
     })
+}
+
+pub(crate) fn encode_field_save(
+    label: &str,
+    location: &str,
+    checkpoint: resonance_game::field::FieldCheckpoint,
+) -> anyhow::Result<Vec<u8>> {
+    let header = resonance_persistence::Header {
+        version: resonance_persistence::VERSION,
+        label: label.into(),
+        location: location.into(),
+        played_ticks: checkpoint.played_ticks,
+        saved_unix_seconds: 0,
+    };
+    resonance_persistence::encode(&header, &resonance_game::Checkpoint::Field(checkpoint))
 }
 
 pub(crate) fn actor(side: Side, hp: i32, tp: u16) -> Actor {

@@ -1,3 +1,5 @@
+use symphonia_constants::GlobalId;
+use symphonia_script::scenario::known_global_address;
 #[derive(bevy::prelude::Resource, Clone, Default)]
 pub(crate) struct Diagnostics(pub resonance_content::diagnostics::Diagnostics);
 
@@ -268,15 +270,18 @@ fn describe(world: &World) -> String {
         );
         let _ = writeln!(
             snapshot,
-            "Scene: {}; map: {}; event tick: {}; story: {:?}; player control: {}; ready: {}\nMenu: {:?}\nTransitions: field={:?}, world={:?}",
+            "Scene: {}; field: {}; event tick: {}; story: {:?}; player control: {}; ready: {}\nMenu: {:?}\nTransitions: field={:?}, world={:?}",
             if session.is_field() {
                 "field"
             } else {
                 "overworld"
             },
-            session.map_id(),
+            session.scene_name(),
             events.tick(),
-            events.memory().read(0x40, symphonia_script::Width::S32),
+            events.memory().read(
+                known_global_address(GlobalId::Story),
+                symphonia_script::Width::S32
+            ),
             events.player_has_control(),
             session.ready_for_field,
             session.menu().map(|menu| menu.page),

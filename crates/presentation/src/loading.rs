@@ -7,8 +7,7 @@ pub(crate) mod startup;
 use anyhow::{Context as ContextExt, Result};
 use bevy::{
     asset::io::{
-        AssetReader, AssetReaderError, AssetSource, AssetSourceBuilder, AssetSourceId,
-        ErasedAssetReader, PathStream, Reader,
+        AssetReader, AssetReaderError, AssetSourceBuilder, AssetSourceId, PathStream, Reader,
     },
     prelude::*,
 };
@@ -77,7 +76,7 @@ pub(super) struct Resident {
     pub diagnostics: resonance_content::diagnostics::Diagnostics,
     pub files: Arc<RwLock<Option<Arc<Files>>>>,
     scopes: Arc<Mutex<Vec<std::sync::Weak<LoadScope>>>>,
-    cache: Arc<Mutex<Cache>>,
+    pub(crate) cache: Arc<Mutex<Cache>>,
     pub common: Arc<std::sync::OnceLock<Arc<startup::Common>>>,
     pub active: Arc<AtomicBool>,
     pub battle: Arc<AtomicBool>,
@@ -105,7 +104,7 @@ impl Default for Resident {
     }
 }
 impl Resident {
-    fn scope(&self, files: Arc<Files>) -> LoadTasks {
+    pub(super) fn scope(&self, files: Arc<Files>) -> LoadTasks {
         let scope = Arc::new(LoadScope {
             pending: AtomicUsize::new(0),
             files: Some(files),
@@ -115,16 +114,13 @@ impl Resident {
         scopes.push(Arc::downgrade(&scope));
         LoadTasks(scope)
     }
-    fn scoped_bytes(&self, path: &str) -> (Option<Arc<[u8]>>, bool) {
-        let scopes = self.scopes.lock().unwrap();
-        let mut prepared = false;
-        for scope in scopes.iter().filter_map(std::sync::Weak::upgrade) {
-            prepared = true;
-            if let Some(bytes) = scope.files.as_ref().and_then(|files| files.read(path).ok()) {
-                return (Some(bytes), true);
-            }
-        }
-        (None, prepared)
+    fn scoped_bytes(&self, path: &str) -> Option<Arc<[u8]>> {
+        self.scopes
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(std::sync::Weak::upgrade)
+            .find_map(|scope| scope.files.as_ref()?.read(path).ok())
     }
     /// Restart opens a new library and drops the resident preparations.
     pub fn library(&self, root: &Path) -> Result<resonance_content::library::Library> {
@@ -147,7 +143,6 @@ impl Resident {
 pub(super) struct Cache {
     pub common: Arc<std::sync::OnceLock<Arc<startup::Common>>>,
     pub audio: super::field_audio::Cache,
-    pub scripts: Option<resonance_game::authored::FieldScripts>,
     pub service_scripts: symphonia_script_tools::PreparationCache,
     /// The most recently captured field's bytes, while that field is still alive.
     pub previous: std::sync::Weak<Files>,
@@ -157,14 +152,9 @@ impl Cache {
         &self,
         library: &resonance_content::library::Library,
     ) -> Result<resonance_content::library::Snapshot> {
-        match self.common.get().filter(|_| self.scripts.is_none()) {
+        match self.common.get() {
             Some(common) => library.snapshot_with(&common.files),
             None => Ok(library.snapshot()),
-        }
-    }
-    fn configure_scripts(&mut self, root: Option<PathBuf>) {
-        if self.scripts.as_ref().map(|scripts| scripts.root()) != root.as_deref() {
-            self.scripts = root.map(resonance_game::authored::FieldScripts::new);
         }
     }
 }
@@ -220,80 +210,48 @@ impl Reader for SharedReader {
     }
 }
 
-struct ReaderAdapter {
-    resident: Resident,
-    fallback: Box<dyn ErasedAssetReader>,
-}
-impl AssetReader for ReaderAdapter {
+impl AssetReader for Resident {
     async fn read<'a>(&'a self, path: &'a Path) -> Result<impl Reader + 'a, AssetReaderError> {
         let key = path.to_string_lossy();
         resonance_content::validate_asset_path(&key).map_err(asset_error)?;
-        let (bytes, prepared) = {
-            let files = self.resident.files.read().unwrap();
-            (
-                files.as_ref().and_then(|f| f.read(key.as_ref()).ok()),
-                files.is_some() || self.resident.common.get().is_some(),
-            )
-        };
-        let mut scoped_prepared = false;
+        let bytes = self
+            .files
+            .read()
+            .unwrap()
+            .as_ref()
+            .and_then(|files| files.read(&key).ok());
         if let Some(bytes) = bytes
             .or_else(|| {
-                self.resident
-                    .common
+                self.common
                     .get()
                     .and_then(|common| common.files.read(&key).ok())
             })
-            .or_else(|| {
-                let (bytes, prepared) = self.resident.scoped_bytes(&key);
-                scoped_prepared = prepared;
-                bytes
-            })
+            .or_else(|| self.scoped_bytes(&key))
         {
-            self.resident.memory_reads.fetch_add(1, Ordering::Relaxed);
-            return Ok(Box::new(SharedReader::new(bytes)) as Box<dyn Reader>);
+            self.memory_reads.fetch_add(1, Ordering::Relaxed);
+            return Ok(SharedReader::new(bytes));
         }
-        if prepared || scoped_prepared {
-            self.resident
-                .unprepared_reads
-                .fetch_add(1, Ordering::Relaxed);
-            self.resident
-                .diagnostics
-                .report(
-                    "asset reader",
-                    anyhow::anyhow!("unprepared scene asset {}", path.display()),
-                )
-                .map_err(asset_error)?;
-            return Err(AssetReaderError::NotFound(path.to_owned()));
-        }
-        match self.fallback.read(path).await {
-            Ok(reader) => Ok(reader),
-            Err(error) => {
-                self.resident
-                    .diagnostics
-                    .report(
-                        "asset reader",
-                        anyhow::anyhow!("read scene asset {}: {error}", path.display()),
-                    )
-                    .map_err(asset_error)?;
-                Err(error)
-            }
-        }
+        self.unprepared_reads.fetch_add(1, Ordering::Relaxed);
+        self.diagnostics
+            .report(
+                "asset reader",
+                anyhow::anyhow!("unprepared scene asset {}", path.display()),
+            )
+            .map_err(asset_error)?;
+        Err(AssetReaderError::NotFound(path.to_owned()))
     }
 
     async fn read_meta<'a>(&'a self, path: &'a Path) -> Result<impl Reader + 'a, AssetReaderError> {
-        if self.resident.files.read().unwrap().is_some() || self.resident.common.get().is_some() {
-            return Err(AssetReaderError::NotFound(path.to_owned()));
-        }
-        self.fallback.read_meta(path).await
+        Err::<SharedReader, _>(AssetReaderError::NotFound(path.to_owned()))
     }
     async fn read_directory<'a>(
         &'a self,
         path: &'a Path,
     ) -> Result<Box<PathStream>, AssetReaderError> {
-        self.fallback.read_directory(path).await
+        Err(AssetReaderError::NotFound(path.to_owned()))
     }
-    async fn is_directory<'a>(&'a self, path: &'a Path) -> Result<bool, AssetReaderError> {
-        self.fallback.is_directory(path).await
+    async fn is_directory<'a>(&'a self, _: &'a Path) -> Result<bool, AssetReaderError> {
+        Ok(false)
     }
 }
 
@@ -301,15 +259,9 @@ fn asset_error(error: anyhow::Error) -> AssetReaderError {
     AssetReaderError::Io(std::io::Error::other(format!("{error:#}")).into())
 }
 
-pub(super) fn install(
-    app: &mut App,
-    root: &Path,
-    library: Option<&resonance_content::library::Library>,
-) {
+pub(super) fn install(app: &mut App, library: Option<&resonance_content::library::Library>) {
     prefetch::install(app);
-    let supported = super::texture::Supported::default();
-    app.insert_resource(supported.clone());
-    super::model_preview::register(app, supported.clone());
+    super::model_preview::register(app);
     let resident = Resident {
         library: library.cloned(),
         diagnostics: app
@@ -320,16 +272,11 @@ pub(super) fn install(
         ..Default::default()
     };
     app.insert_resource(resident.clone());
-    let root = root.to_string_lossy().to_string();
     app.register_asset_source(
         AssetSourceId::Default,
         AssetSourceBuilder::new(move || {
             Box::new(super::texture::Textures {
-                reader: Box::new(ReaderAdapter {
-                    resident: resident.clone(),
-                    fallback: AssetSource::get_default_reader(root.clone())(),
-                }),
-                supported: supported.clone(),
+                reader: Box::new(resident.clone()),
             })
         }),
     );
@@ -348,7 +295,6 @@ pub(super) struct Task<T: Send + 'static> {
 impl Pending {
     pub fn start(
         root: PathBuf,
-        script_root: Option<PathBuf>,
         checkpoint: Option<Vec<u8>>,
         initial_preferences: Option<resonance_content::menu_data::CustomizeSettings>,
         resident: &Resident,
@@ -361,49 +307,63 @@ impl Pending {
                 .map(|bytes| resonance_persistence::decode::<super::saves::SceneCheckpoint>(&bytes))
                 .transpose()?;
             let mut cache = cache.lock().unwrap();
-            cache.configure_scripts(script_root);
             let checkpoint = match checkpoint.map(|save| save.into_parts().1) {
                 Some(super::saves::SceneCheckpoint::World(saved)) => {
-                    let package = Arc::new(super::overworld::Package::capture(
+                    let assets = saved.progress.assets()?.cloned().collect::<Vec<_>>();
+                    let models = super::overworld::Package::required_models(
+                        &library,
+                        &saved.progress.party,
+                        &assets,
+                    )?;
+                    let package = Arc::new(super::overworld::Package::capture_for(
                         &library,
                         &mut cache,
+                        None,
+                        &assets,
+                        &models,
                         || stop.load(Ordering::Relaxed),
                         diagnostics,
                     )?);
-                    return super::new_game::Session::load_world_prepared(package, saved);
+                    return super::new_game::Session::load_world_prepared(
+                        package,
+                        saved,
+                        &mut cache,
+                        || stop.load(Ordering::Relaxed),
+                    );
                 }
                 Some(super::saves::SceneCheckpoint::Field(saved)) => Some(saved),
                 None => None,
             };
-            let new_game = checkpoint.is_none();
-            let map = checkpoint.as_ref().map_or(5, |saved| saved.map_id);
-            let package = Arc::new(super::new_game::FieldPackage::capture(
+            super::new_game::Session::capture_start(
                 &library,
-                map,
+                checkpoint,
+                initial_preferences,
                 &mut cache,
-                || stop.load(Ordering::Relaxed),
                 diagnostics,
-            )?);
-            let mut session =
-                super::new_game::Session::load_prepared(package, checkpoint, initial_preferences)?;
-            if new_game {
-                session.prepare_movie(|| stop.load(Ordering::Relaxed))?;
-            }
-            Ok(session)
+                || stop.load(Ordering::Relaxed),
+            )
         })
     }
 }
 pub(super) type WorldPending = Task<super::overworld::Package>;
 impl WorldPending {
-    pub fn overworld(root: PathBuf, resident: &Resident) -> Result<Self> {
-        let library = resident.library(&root)?;
+    pub fn overworld(
+        library: resonance_content::library::Library,
+        resident: &Resident,
+        cinematic: Option<resonance_content::overworld::document::cinematics::Key>,
+        assets: Vec<symphonia_script::authored::AssetReference>,
+        models: std::collections::BTreeSet<resonance_content::overworld::document::ModelKey>,
+    ) -> Result<Self> {
         let cache = resident.cache.clone();
         let diagnostics = resident.diagnostics.clone();
         Self::spawn("overworld", move |stop| {
             let mut cache = cache.lock().unwrap();
-            super::overworld::Package::capture(
+            super::overworld::Package::capture_for(
                 &library,
                 &mut cache,
+                cinematic.as_ref(),
+                &assets,
+                &models,
                 || stop.load(Ordering::Relaxed),
                 diagnostics,
             )
@@ -416,8 +376,8 @@ impl BattlePending {
         let diagnostics = resident.diagnostics.clone();
         Self::spawn(
             format!(
-                "battle {:?}; map {}; seed {}",
-                entry.setup, entry.options.map, entry.options.random_seed
+                "battle {:?}; field {:?}; seed {}",
+                entry.setup, entry.options.field, entry.options.random_seed
             ),
             move |stop| {
                 let super::battle::Entry {
@@ -594,7 +554,7 @@ pub(super) fn black_hold(
             art.retaining_output
                 && session
                     .as_ref()
-                    .is_some_and(|s| s.is_field() && s.map_id() == art.map)
+                    .is_some_and(|s| s.field_key() == Some(&art.map))
         });
     for mut camera in &mut overlays {
         if matches!(camera.output_mode, bevy::camera::CameraOutputMode::Skip) != retain {
@@ -636,12 +596,12 @@ mod tests {
         assert!(!loads.complete());
         drop(loads);
         assert_eq!(
-            resident.scoped_bytes("late.bin").0.unwrap().as_ref(),
+            resident.scoped_bytes("late.bin").unwrap().as_ref(),
             b"captured"
         );
         drop(ticket);
         assert!(retired.upgrade().is_none());
-        assert!(resident.scoped_bytes("late.bin").0.is_none());
+        assert!(resident.scoped_bytes("late.bin").is_none());
         let next = resident.scope(Arc::new(Files::default()));
         assert_eq!(resident.scopes.lock().unwrap().len(), 1);
         drop(next);
@@ -695,26 +655,25 @@ mod tests {
         fs::write(root.path().join("extra.bin"), b"disk").unwrap();
         for paranoid in [false, true] {
             let diagnostics = Diagnostics::new(paranoid);
-            let resident = Resident {
+            let reader = Resident {
                 diagnostics: diagnostics.clone(),
                 ..Default::default()
             };
-            let reader = ReaderAdapter {
-                resident,
-                fallback: AssetSource::get_default_reader(
-                    root.path().to_string_lossy().into_owned(),
-                )(),
+            assert!(
+                bevy::tasks::block_on(AssetReader::read(&reader, Path::new("extra.bin"))).is_err()
+            );
+            assert!(diagnostics.has_errors());
+            assert_eq!(reader.unprepared_reads.load(Ordering::Relaxed), 1);
+            // Each preparation owns its diagnostics and captured input generation.
+            let diagnostics = Diagnostics::new(paranoid);
+            let reader = Resident {
+                diagnostics: diagnostics.clone(),
+                ..Default::default()
             };
-            let mut disk =
-                bevy::tasks::block_on(AssetReader::read(&reader, Path::new("extra.bin"))).unwrap();
-            let mut bytes = Vec::new();
-            bevy::tasks::block_on(disk.read_to_end(&mut bytes)).unwrap();
-            assert_eq!(bytes, b"disk");
-            assert!(!diagnostics.has_errors());
             let mut files = Files::default();
             files.insert("prepared.bin".into(), Arc::from(b"verified".as_slice()));
-            *reader.resident.files.write().unwrap() = Some(Arc::new(files));
-            reader.resident.active.store(true, Ordering::Release);
+            *reader.files.write().unwrap() = Some(Arc::new(files));
+            reader.active.store(true, Ordering::Release);
             let mut memory =
                 bevy::tasks::block_on(AssetReader::read(&reader, Path::new("prepared.bin")))
                     .unwrap();
@@ -725,8 +684,8 @@ mod tests {
             assert!(
                 bevy::tasks::block_on(AssetReader::read(&reader, Path::new("extra.bin"))).is_err()
             );
-            assert_eq!(reader.resident.memory_reads.load(Ordering::Relaxed), 1);
-            assert_eq!(reader.resident.unprepared_reads.load(Ordering::Relaxed), 1);
+            assert_eq!(reader.memory_reads.load(Ordering::Relaxed), 1);
+            assert_eq!(reader.unprepared_reads.load(Ordering::Relaxed), 1);
             assert_eq!(diagnostics.entries().len(), 1);
             assert!(
                 bevy::tasks::block_on(AssetReader::read(&reader, Path::new("../extra.bin")))
