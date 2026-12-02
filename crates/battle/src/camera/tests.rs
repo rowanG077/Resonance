@@ -194,7 +194,7 @@ fn retargeting_pans_without_a_selection_or_tracking_jump() -> Result<()> {
 
         // A held target selector and its release use the same eye geometry as
         // ordinary tracking; changing mode must not introduce a vertical cut.
-        for update in [Update::Selecting(ActorId(1)), Update::Tracking] {
+        for update in [Update::Inspecting, Update::Tracking] {
             let before = camera.pose;
             camera.step(&actors, ActorId(1), false, update)?;
             assert!(distance::length(sub(camera.pose.focus, before.focus)) <= MAXIMUM_FOCUS_SPEED);
@@ -523,9 +523,9 @@ fn leader_switch_redirects_the_return_from_a_spell_close_up() -> Result<()> {
         let close_up = camera.frame();
         camera.definition.leader = ActorId(2);
         camera.step(&actors, ActorId(1), false, update)?;
-        // The 900-unit horizontal gap to the new midpoint gives a 96-unit step.
+        // Clipping the leader at the arena edge places the new midpoint at -750.
         let first = sub(camera.frame().focus, close_up.focus);
-        assert!(first[0] < 0. && (distance::length(first) - 96.).abs() < 0.001);
+        assert!(first[0] < 0. && (distance::length(first) - 91.).abs() < 0.001);
         for _ in 0..60 {
             if camera.spell.is_none() {
                 break;
@@ -536,7 +536,7 @@ fn leader_switch_redirects_the_return_from_a_spell_close_up() -> Result<()> {
         let handoff = camera.frame();
         camera.step(&actors, ActorId(1), false, update)?;
         let next = camera.frame();
-        assert!(handoff.focus[0] > -800. && next.focus[0] < handoff.focus[0]);
+        assert!(handoff.focus[0] > -750. && next.focus[0] < handoff.focus[0]);
         assert!(
             ((handoff.eye[1] - handoff.focus[1]) - (next.eye[1] - next.focus[1])).abs() < 0.001
         );

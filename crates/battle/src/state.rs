@@ -92,6 +92,8 @@ pub struct RecoveryTraits {
 pub struct Actor {
     pub side: Side,
     pub species: Species,
+    /// Keep a wider automatic view when this actor is the combat target.
+    pub wide_camera: bool,
     /// Enemy information learned before entry, from contact, or through a scan.
     pub weakness_known: bool,
     pub resistance_known: bool,
@@ -139,6 +141,7 @@ impl Actor {
     pub fn new(side: Side, control: crate::Control, equipment: EquipmentAttributes) -> Self {
         Self {
             side,
+            wide_camera: false,
             weakness_known: false,
             resistance_known: false,
             control,
