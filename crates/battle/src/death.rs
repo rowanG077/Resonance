@@ -58,6 +58,10 @@ impl Battle {
 
     pub(crate) fn enter_death(&mut self, id: ActorId, cues: &mut Vec<Cue>) {
         if self.defeat_actor(id, cues) {
+            if let Some(layers) = self.prepared.actor_setup[id.index()].knockout_expression {
+                self.model_requests
+                    .push(crate::ModelRequest::KnockoutExpression { actor: id, layers });
+            }
             cues.push(Cue::Defeated { actor: id });
         }
     }

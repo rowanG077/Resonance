@@ -210,6 +210,7 @@ impl ActorRow<'_> {
         self.setup.overlimit_gain = self.profile.overlimit_gain;
         self.setup.extended_overlimit = self.extended_overlimit;
         self.setup.wait_for_defeat_animation = self.profile.traits.wait_for_defeat_animation;
+        self.setup.knockout_expression = self.profile.knockout_expression();
         self.setup.stationary_defeat =
             self.profile.death_motion == 0 && !self.profile.traits.retain_defeated_body;
         let party = &inputs.party;

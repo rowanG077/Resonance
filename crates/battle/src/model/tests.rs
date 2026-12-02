@@ -1727,30 +1727,49 @@ fn blink_overlay_preserves_expressions_and_pauses_with_the_model() -> Result<()>
 }
 
 #[test]
-fn forced_eyes_survive_expressions_and_blinking() -> Result<()> {
+fn forced_eyes_yield_to_an_in_battle_knockout() -> Result<()> {
     let mut body = (*definition()).clone();
     body.forced_eye_frame = Some(15);
+    body.idle_motions[0] = Some(body.initial.clip);
+    body.active_expression = [4, 6, 0, 0];
     body.blinks = vec![resonance_content::battle_profile::Blink {
         channel: 0,
         frames: [1, 2],
         excluded_expressions: vec![],
     }];
-    let actor = actor();
-    let mut model = Model::new(Arc::new(body), ActorId(0), &actor)?;
-    for tick in 0..BLINK_PERIOD_TICKS {
-        let expression = (tick % 8) as u8;
-        model.shown.texture_layers = [expression; 4];
-        model.step(&actor, true)?;
-        assert_eq!(
-            model.render_frame(&actor).texture_layers,
-            [15, expression, expression, expression]
-        );
-    }
-    Arc::make_mut(&mut model.definition).forced_eye_frame = None;
-    assert_eq!(
-        model.render_frame(&actor).texture_layers,
-        model.shown.texture_layers
-    );
+    let mut subject = actor();
+    subject.hp = 0;
+    let layers = [10, 4, 0, 0];
+    let mut prepared = prepare_actors(vec![subject], 1);
+    prepared.resources.actor_setup[0].knockout_expression = Some(layers);
+    let mut battle = prepared.finish()?;
+    let mut models = models(battle.actors(), [Some(Arc::new(body))])?;
+    // Sample the active face while its blink would otherwise cover the eyes.
+    models.models[0].as_mut().unwrap().blink_ticks = BLINK_PERIOD_TICKS - 1;
+    battle.set_models(models);
+    let actor = ActorId(0);
+    let face = |battle: &mut crate::Battle| -> Result<_> {
+        let mut frame = battle.publish(Vec::new());
+        battle.advance_models(&mut frame, crate::BattleClock::Held, false)?;
+        Ok(frame.models[0].texture_layers)
+    };
+    assert_eq!(face(&mut battle)?, [15, 0, 0, 0]);
+    crate::tests::revive(&mut battle, actor, 50, &mut Vec::new())?;
+    battle
+        .model_requests
+        .push(ModelRequest::ActiveExpression { actor });
+    assert_eq!(face(&mut battle)?, [15, 6, 0, 0]);
+
+    battle.actors[0].hp = 0;
+    battle.enter_death(actor, &mut Vec::new());
+    assert_eq!(face(&mut battle)?, layers);
+    crate::tests::revive(&mut battle, actor, 50, &mut Vec::new())?;
+    assert_eq!(battle.activity(actor), crate::Activity::GettingUp);
+    assert_eq!(face(&mut battle)?, layers);
+
+    crate::tests::step_idle(&mut battle, crate::knockdown::GET_UP_DURATION + 1)?;
+    assert_eq!(battle.activity(actor), crate::Activity::Idle);
+    assert_eq!(face(&mut battle)?, [15, 0, 0, 0]);
     Ok(())
 }
 

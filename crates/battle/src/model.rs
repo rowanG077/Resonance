@@ -346,7 +346,7 @@ pub struct ModelDefinition {
     pub idle_motions: [Option<u16>; 2],
     pub idle_expression: [u8; 4],
     pub active_expression: [u8; 4],
-    /// Story-selected eyes take precedence over expressions and blinking.
+    /// Story-selected eyes take precedence over ordinary expressions and blinking.
     pub forced_eye_frame: Option<u8>,
     pub blinks: Vec<resonance_content::battle_profile::Blink>,
     pub weapons: Vec<Arc<WeaponDefinition>>,
@@ -1123,7 +1123,7 @@ impl Model {
                 tint: definition.tint,
                 material: ModelMaterial::Normal,
 
-                texture_layers: definition.idle_expression,
+                texture_layers: [0; 4],
                 texture_tick: 0,
                 light: None,
                 shadow: None,
@@ -1144,6 +1144,7 @@ impl Model {
             parts: Vec::new(),
             bone_scales: Vec::new(),
         };
+        model.set_expression(model.definition.idle_expression);
         model.step(
             actor,
             actor.availability != crate::ActorAvailability::Petrified,
@@ -1405,11 +1406,21 @@ impl Model {
         Ok(self.clip == binding.clip)
     }
 
+    fn set_expression(&mut self, mut layers: [u8; 4]) {
+        if let Some(eyes) = self.definition.forced_eye_frame {
+            layers[0] = eyes;
+        }
+        self.shown.texture_layers = layers;
+    }
+
     pub(crate) fn render_frame(&self, actor: &Actor) -> ModelFrame {
         let mut frame = self.shown.clone();
         let blink_start = BLINK_PERIOD_TICKS - 3 * BLINK_FRAME_TICKS;
         if actor.available() && self.blink_ticks >= blink_start {
             for blink in &self.definition.blinks {
+                if blink.channel == 0 && self.definition.forced_eye_frame.is_some() {
+                    continue;
+                }
                 if let Some(expression) = frame.texture_layers.get_mut(usize::from(blink.channel))
                     && !blink.excluded_expressions.contains(expression)
                 {
@@ -1420,9 +1431,6 @@ impl Model {
                     };
                 }
             }
-        }
-        if let Some(eyes) = self.definition.forced_eye_frame {
-            frame.texture_layers[0] = eyes;
         }
         frame
     }
@@ -1777,7 +1785,7 @@ impl Model {
                         }
                     } =>
             {
-                self.shown.texture_layers = self.definition.idle_expression;
+                self.set_expression(self.definition.idle_expression);
                 let clip = self.idle_clip(actor);
                 blend = self.idle_blend(
                     clip,
