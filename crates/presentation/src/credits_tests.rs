@@ -1,14 +1,17 @@
 use super::*;
-use resonance_events::{EventRuntime, GameWorld, ResourceLibrary};
+use resonance_events::{EventRuntime, GameWorld};
 use resonance_game::clock::{UPDATE_RATE_DENOMINATOR, UPDATE_RATE_NUMERATOR};
 
 #[test]
-#[ignore = "requires RESONANCE_TEST_ASSETS and extracted discs; publishes named session/credits and runs audio without a device"]
+#[ignore = "requires RESONANCE_TEST_ASSETS; runs credits audio without a device"]
 fn credits_finish_the_music_and_hold_before_resuming_and_cancel_cleanly() -> Result<()> {
-    let work = crate::test_support::named_opening_fixture()?;
-    let root = work.path();
-    let library = resonance_content::library::Library::open(root, &[])?;
-    let mut snapshot = library.snapshot();
+    let root = crate::test_support::installed_assets()?;
+    let mut session = crate::new_game::Session::load(&root)?;
+    let resources = Arc::new(session.events().resources().clone());
+    let mut snapshot = resources
+        .namespace()
+        .map_err(anyhow::Error::msg)?
+        .snapshot();
     resonance_content::credits::document::capture(&mut snapshot, &|| false)?;
     let files = resonance_content::prepared::Files::from_snapshot(
         snapshot,
@@ -16,7 +19,8 @@ fn credits_finish_the_music_and_hold_before_resuming_and_cancel_cleanly() -> Res
         resonance_content::diagnostics::Diagnostics::new(true),
     )?;
     let manifest = Manifest::load(&files)?;
-    let font: BitmapFont = files.json("fonts/dialogue.json")?;
+    let dialogue: resonance_content::font::DialogueArt = files.json("ui/dialogue.jsonc")?;
+    let font: BitmapFont = files.json(&dialogue.font)?;
     let batches = layout(&manifest, &font)?;
     assert!(batches[1].positions.len() > 4);
     assert!(
@@ -41,12 +45,9 @@ fn credits_finish_the_music_and_hold_before_resuming_and_cancel_cleanly() -> Res
          push.s8 18\ncalc 0\narg\npush.s8 0\ncalc 0\narg\nproc 0x6d\nend\n",
         )?,
     )?);
-    let mut session = crate::new_game::Session::load(root)?;
-    let resources = Arc::new(ResourceLibrary {
-        session_data: session.events().resources().session_data.clone(),
-        ..default()
-    });
     let mut world = World::new();
+    world.init_resource::<crate::loading::Resident>();
+    world.init_resource::<Assets<crate::field_audio::FieldSource>>();
     world.init_resource::<Assets<Audio>>();
     // Exercise cancellation first, then reuse the session and decoded music.
     for cancel in [true, false] {
