@@ -35,6 +35,13 @@ fn chance_percent(owner: &Actor, target: &Actor, base: u8) -> u16 {
     adjusted + if owner.equipment.stun_ex_bonus { 5 } else { 0 }
 }
 
+impl crate::PreparedBattle {
+    pub fn with_stun_sound(mut self, sound: Option<crate::Sound>) -> Self {
+        self.resources.stun_sound = sound;
+        self
+    }
+}
+
 impl Battle {
     pub(crate) fn enter_action_stun(&mut self, id: ActorId, cues: &mut Vec<Cue>) {
         self.enter_stun(id, cues);
@@ -119,6 +126,15 @@ impl Battle {
             if let Some(models) = &mut self.models {
                 models.preserve_pose_through(id, self.update + 1);
             }
+        } else if remaining.is_multiple_of(40)
+            && let Some(sound) = self.prepared.stun_sound
+        {
+            cues.push(Cue::Sound {
+                actor: id,
+                sound,
+                position: self.actors[index].audio_position(),
+                priority: 1,
+            });
         }
         let actor = &mut self.actors[index];
         actor

@@ -520,10 +520,11 @@ fn stun_interrupts_work_and_recovers_without_resuming_it() {
 }
 
 #[test]
-fn stun_recovery_respects_pause_immunity_and_manual_struggle() {
-    fn recovery_time(control: Control, short: bool, struggle: bool) -> u32 {
+fn stun_recovery_and_chirps_follow_the_active_countdown() {
+    fn recovery(control: Control, short: bool, struggle: bool) -> (u32, Vec<u32>) {
         let mut target = actor(Side::Party);
         target.control = control;
+        target.position = [24., 0., -10.];
         if short {
             target.conditions = crate::conditions::Conditions::new(crate::conditions::Layers {
                 immunity: ConditionSet::of(&[Condition::ShortStun]),
@@ -544,12 +545,14 @@ fn stun_recovery_respects_pause_immunity_and_manual_struggle() {
             })),
             ..Default::default()
         };
+        let sound = crate::Sound::Cue(321);
         let mut battle = PreparedBattle::new(
             vec![(target, setup), (actor(Side::Enemy), Default::default())],
             actions,
             0,
         )
         .unwrap()
+        .with_stun_sound(Some(sound))
         .finish()
         .unwrap();
         battle.enter_stun(ActorId(0), &mut vec![]);
@@ -561,22 +564,44 @@ fn stun_recovery_respects_pause_immunity_and_manual_struggle() {
             }],
             ..Default::default()
         };
-        for _ in 0..DURATION + 1 {
-            battle.step(input(true, true)).unwrap();
-        }
-        assert_eq!(battle.activity(ActorId(0)), Activity::Stunned);
+        let chirp = Cue::Sound {
+            actor: ActorId(0),
+            sound,
+            position: battle.actors[0].audio_position(),
+            priority: 1,
+        };
+        let mut heard = Vec::new();
         for elapsed in 1..=DURATION + 1 {
-            battle.step(input(false, struggle)).unwrap();
-            if battle.activity(ActorId(0)) == Activity::Idle {
-                return elapsed;
+            // A single struggle at 161 skips the chirp at 160.
+            let frame = battle
+                .step(input(false, struggle && elapsed == 20))
+                .unwrap();
+            let remaining = frame.actors[0].stun_remaining;
+            for cue in frame.cues {
+                if matches!(cue, Cue::Sound { .. }) {
+                    assert_eq!(cue, chirp);
+                    heard.push(remaining);
+                }
+            }
+            if remaining == 80 {
+                let paused = battle.step(input(true, true)).unwrap();
+                assert_eq!(paused.actors[0].stun_remaining, remaining);
+                assert!(!paused.cues.contains(&chirp));
+            }
+            if frame.actors[0].activity == Activity::Idle {
+                return (elapsed, heard);
             }
         }
         panic!("stun did not recover");
     }
-    let ordinary = recovery_time(Control::Manual, false, false);
-    assert!(recovery_time(Control::Manual, true, false) < ordinary);
-    assert!(recovery_time(Control::SemiAuto, false, true) < ordinary);
-    assert_eq!(recovery_time(Control::Auto, false, true), ordinary);
+    let ordinary = (181, vec![160, 120, 80, 40]);
+    assert_eq!(recovery(Control::Manual, false, false), ordinary);
+    assert_eq!(recovery(Control::Manual, true, false), (91, vec![80, 40]));
+    assert_eq!(
+        recovery(Control::SemiAuto, false, true),
+        (179, vec![120, 80, 40])
+    );
+    assert_eq!(recovery(Control::Auto, false, true), ordinary);
 }
 
 #[test]
