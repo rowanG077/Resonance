@@ -101,6 +101,17 @@ mod tests {
         let restored: Vec<Expression> = serde_json::from_value(saved)?;
         assert_eq!(restored, profile.expressions);
         assert!(serde_json::from_str::<Expression>(r#"{"texture":"eyse","frames":16}"#).is_err());
+        profile.species = super::super::Species::Human;
+        assert_eq!(profile.knockout_expression(), Some([10, 4, 0, 0]));
+        profile.expressions.swap(0, 1);
+        profile.expressions[0].texture = ExpressionTexture::Role(FacialTexture::Mouth);
+        assert_eq!(profile.knockout_expression(), Some([4, 10, 0, 0]));
+        // Foot Soldier uses a single eight-row mouth atlas in channel zero.
+        profile.expressions.truncate(1);
+        profile.expressions[0].texture = ExpressionTexture::Slot(1);
+        assert_eq!(profile.knockout_expression(), Some([10, 0, 0, 0]));
+        profile.species = super::super::Species::Beast;
+        assert_eq!(profile.knockout_expression(), None);
         Ok(())
     }
 }
@@ -116,6 +127,27 @@ pub struct Blink {
 impl Profile {
     pub fn expression_frames(&self, select: impl Fn(&Expression) -> u8) -> [u8; 4] {
         std::array::from_fn(|index| self.expressions.get(index).map_or(0, &select))
+    }
+
+    /// Human knockout poses use offsets 10 and 4 for the eyes and mouth.
+    /// Explicit slots take the offsets in channel order. The texture sampler
+    /// handles wrapping, including single-channel, eight-row mouth atlases.
+    pub fn knockout_expression(&self) -> Option<[u8; 4]> {
+        use ExpressionTexture::{Role, Slot};
+        use FacialTexture::{Eyes, Mouth};
+
+        if self.species != super::Species::Human || self.expressions.is_empty() {
+            return None;
+        }
+        let mut layers = [0; 4];
+        for (index, (expression, layer)) in self.expressions.iter().zip(&mut layers).enumerate() {
+            *layer = match (expression.texture, index) {
+                (Role(Eyes), _) | (Slot(_), 0) => 10,
+                (Role(Mouth), _) | (Slot(_), 1) => 4,
+                _ => expression.idle,
+            };
+        }
+        Some(layers)
     }
 
     pub fn blinks(&self) -> Result<Vec<Blink>> {
