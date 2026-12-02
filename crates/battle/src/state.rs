@@ -1801,6 +1801,8 @@ impl Battle {
                     self.volleys.values().find(|volley| volley.transitioning())
                 {
                     crate::camera::Update::CloseUp(volley.actor)
+                } else if self.terminal.result == Some(BattleResult::Defeat) {
+                    crate::camera::Update::Defeat
                 } else {
                     crate::camera::Update::Tracking
                 })?;

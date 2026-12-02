@@ -836,6 +836,50 @@ fn petrification_stops_target_traversal_but_ordinary_hits_keep_recoil() -> Resul
 }
 
 #[test]
+fn last_party_member_petrified_during_group_camera_zoom() -> Result<()> {
+    for (leader_control, orbit_step) in [(Control::Manual, 0.), (Control::Auto, 0.05)] {
+        let mut enemy = crate::tests::actor(Side::Enemy);
+        enemy.position[0] = 3000.;
+        let mut survivor = crate::tests::actor(Side::Party);
+        survivor.control = Control::Auto;
+        survivor.control_slot = crate::ControllerPort::Two;
+        survivor.body.collider = Some(crate::Collider::sphere(1.));
+        let mut leader = crate::tests::actor(Side::Party);
+        leader.control = leader_control;
+        leader.hp = 0;
+        let mut battle = crate::tests::prepare_actors(vec![enemy, survivor, leader], 1)
+            .with_camera(crate::CameraDefinition {
+                leader: ActorId(2),
+                stage_pitch: 0.,
+                auto_zoom: true,
+                yaw_limits: None,
+            })?
+            .finish()?;
+        // The enemy closes on the surviving companion. Group zoom is still moving inward.
+        battle.actors[0].position = [0.; 3];
+        let before = battle.step(Default::default())?.camera.unwrap();
+        assert!(before.radius > 2000.);
+        let mut hit = rule(1);
+        hit.condition = Some(crate::HitCondition {
+            condition: HitAilment::Petrified,
+            chance: 100,
+            value: 0,
+        });
+        strike(&mut battle, hit)?;
+        assert!(battle.actors[1].is_petrified() && battle.actors[1].hp > 0);
+        let frame = battle.step(Default::default())?;
+        assert_eq!(frame.recognized_result, Some(crate::BattleResult::Defeat));
+        let after = frame.camera.unwrap();
+        let zoom_step = 4. + 0.025 * (before.radius - 1950.);
+        crate::tests::assert_close(before.radius - after.radius, zoom_step, 0.001);
+        crate::tests::assert_close(after.yaw - before.yaw, orbit_step, 0.001);
+        assert_eq!(after.focus[1], before.focus[1]);
+        assert_eq!(battle.step(Default::default())?.camera, Some(after));
+    }
+    Ok(())
+}
+
+#[test]
 fn petrified_contact_is_skipped_without_condition_or_rng() -> Result<()> {
     let owner = crate::tests::actor(Side::Party);
     let mut target = crate::tests::actor(Side::Enemy);

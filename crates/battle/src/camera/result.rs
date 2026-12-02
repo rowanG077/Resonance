@@ -1,6 +1,8 @@
-//! The result scene's held opening, zoom and slow orbit.
-use super::Camera;
-use crate::{ActorId, Battle, BattlePhase, Side};
+//! Camera framing at party defeat and in the victory results scene.
+use super::{
+    Camera, CameraPose, MAXIMUM_FOCUS_SPEED, ZOOM_RESPONSE, add, approach_position, scale, sub,
+};
+use crate::{Actor, ActorId, Battle, BattlePhase, Control, Side, project_screen_x};
 use anyhow::{Result, ensure};
 
 const RESULT_HEADING: f32 = 120.;
@@ -55,7 +57,66 @@ impl Battle {
     }
 }
 
+fn defeat_midpoint(actors: &[Actor], pose: CameraPose) -> [f32; 3] {
+    const EDGE_MARGIN_PIXELS: f32 = 24.;
+    let project = |actor: &Actor| {
+        let [x, _, z] = actor.position;
+        let ground = [x, 0., z];
+        (project_screen_x(pose, ground), ground)
+    };
+    // The first formation slot anchors the view even when another slot owns the camera.
+    let first = actors
+        .iter()
+        .filter(|actor| actor.side == Side::Party)
+        .min_by_key(|actor| actor.control_slot.index())
+        .expect("battle camera requires a party leader");
+    let mut left = project(first);
+    let mut right = left;
+    for candidate in actors.iter().filter(|actor| actor.available()).map(project) {
+        if candidate.0 <= left.0 - EDGE_MARGIN_PIXELS {
+            left = candidate;
+        }
+        if candidate.0 >= right.0 + EDGE_MARGIN_PIXELS {
+            right = candidate;
+        }
+    }
+    scale(add(left.1, right.1), 0.5)
+}
+
 impl Camera {
+    /// Finish the combat view with one lateral pan before the defeat notice holds it.
+    pub(super) fn frame_defeat(&mut self, actors: &[Actor], pitch: f32) {
+        const PAN_SPEED: f32 = 5.;
+        const PAN_RESPONSE: f32 = 0.002;
+        const GROUP_ZOOM_RESPONSE: f32 = 0.025;
+        const AUTO_ORBIT_STEP: f32 = 0.05;
+
+        self.pose = self.frame();
+        let focus = self.pose.focus;
+        let [x, _, z] = self.summon_focus.map_or_else(
+            || defeat_midpoint(actors, self.pose),
+            |summon| summon.target,
+        );
+        let distance = (x - focus[0]).hypot(z - focus[2]);
+        let speed = (PAN_SPEED + PAN_RESPONSE * distance).min(MAXIMUM_FOCUS_SPEED);
+        approach_position(&mut self.pose.focus, [x, focus[1], z], speed);
+        if self.spell.take().is_some() {
+            self.pose.eye = add(self.pose.eye, sub(self.pose.focus, focus));
+        } else {
+            self.approach_pitch(pitch);
+            if actors[self.definition.leader.index()].control == Control::Auto {
+                self.pose.yaw += AUTO_ORBIT_STEP;
+                self.constrain_yaw();
+            }
+            self.advance_zoom(if self.tracking_leader {
+                ZOOM_RESPONSE
+            } else {
+                GROUP_ZOOM_RESPONSE
+            });
+            self.approach_eye(self.tracking_eye());
+        }
+    }
+
     pub(crate) fn frame_results(&mut self) {
         self.spell = None;
         self.scene = None;
