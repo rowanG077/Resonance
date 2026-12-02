@@ -105,7 +105,7 @@ fn live_resolution_preview_recovers_in_an_open_field_menu() -> Result<()> {
         .settings
         .clone();
     checkpoint.progress.party.settings.preferences = preferences.clone();
-    let mut menu = Menu::title_customize(preferences.clone(), data)?;
+    let mut menu = Menu::title_customize(preferences.clone(), data.document)?;
     menu.checkpoint = Some(resonance_game::Checkpoint::Field(checkpoint));
     menu.main_fade = 0;
     menu.customize.transition = Default::default();

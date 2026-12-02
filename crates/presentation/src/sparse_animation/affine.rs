@@ -1334,7 +1334,8 @@ mod tests {
         use resonance_content::{animation::Skeleton, field::document, library::Library};
         let root = std::path::PathBuf::from(std::env::var_os("RESONANCE_TEST_ASSETS").unwrap());
         let library = Library::open(&root, &[])?;
-        let (_, field) = document::capture_scene(&mut library.snapshot(), 9, || false)?;
+        let key = library.native_key::<document::Definition>(9)?;
+        let (_, field) = document::capture_scene(&mut library.snapshot(), &key, || false)?;
         let skeleton = Skeleton::from_glb(&std::fs::read(root.join(&field.parts[0].mesh))?)?;
         // The platform and both teleporters must rise together.
         let targets = ["aqu_d03_base00", "aqu_d03_po00", "aqu_d03_po01"]
