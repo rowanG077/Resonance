@@ -320,6 +320,8 @@ pub struct ProfileTraits {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub suppress_hurt_motion: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub suppress_victory_motion: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub push_obstacle_disabled: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub item_target_excluded: bool,

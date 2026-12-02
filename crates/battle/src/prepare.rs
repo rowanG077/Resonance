@@ -94,6 +94,8 @@ pub struct ActorSetup {
     pub extended_overlimit: bool,
     /// Finish this enemy's authored defeat pose before the victory wash begins.
     pub wait_for_defeat_animation: bool,
+    pub enemy_victory_motion: Option<crate::MotionBinding>,
+    pub enemy_victory_voice: Option<crate::Sound>,
     /// Disappearing bodies keep their position throughout the fade.
     pub stationary_defeat: bool,
     pub knockout_expression: Option<[u8; 4]>,

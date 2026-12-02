@@ -166,6 +166,34 @@ impl Battle {
         self.terminal.result
     }
 
+    /// Each survivor finishes its own action and returns to idle before celebrating.
+    pub(crate) fn advance_enemy_victory(&mut self, actor: ActorId, cues: &mut Vec<Cue>) {
+        if self.terminal.result != Some(BattleResult::Defeat)
+            || self.actors[actor.index()].side != Side::Enemy
+            || self.actors[actor.index()].hit_stop != 0
+            || !self.actor_command_ready(actor)
+            || self
+                .models
+                .as_ref()
+                .is_some_and(|models| models.waiting_for_idle_pose(actor))
+        {
+            return;
+        }
+        let setup = &mut self.prepared.actor_setup[actor.index()];
+        let motion = setup.enemy_victory_motion.take();
+        if let Some(sound) = setup.enemy_victory_voice.take() {
+            cues.push(self.voice_cue(actor, sound, crate::VoicePriority::Announcement, None));
+        }
+        self.request_pose(
+            actor,
+            motion,
+            crate::Pose {
+                blend: 8,
+                ..Default::default()
+            },
+        );
+    }
+
     /// Called after Escape succeeds.
     pub fn recognize_escape(&mut self, forced: bool) -> Result<()> {
         ensure!(
@@ -571,6 +599,103 @@ mod tests {
             }
         }
         anyhow::bail!("authored defeat performance did not finish")
+    }
+
+    #[test]
+    fn surviving_enemies_celebrate_once_as_each_returns_to_idle() -> Result<()> {
+        use crate::tests::{
+            action, assign_action, attack_mut, model_definition, models, prepare_actors,
+        };
+        use crate::{ActionRequest, Activity, AttackPose, BattleClock, MotionBinding, Sound};
+
+        let party = ActorId(0);
+        let boss = ActorId(1);
+        let ally = ActorId(2);
+        let fallen = ActorId(3);
+        let line = Sound::Stream(41);
+        let mut prepared = prepare_actors(
+            [Side::Party, Side::Enemy, Side::Enemy, Side::Enemy]
+                .map(actor)
+                .into(),
+            1,
+        );
+        let mut body = model_definition(1, [(0, 60.), (12, 12.), (27, 8.)]);
+        body.idle_motions[0] = Some(0);
+        let motion = |clip| MotionBinding {
+            model: body.resource,
+            clip,
+        };
+        let mut strike = action(3);
+        attack_mut(&mut strike).opening = Some(AttackPose {
+            motion: motion(12),
+            start: 0.,
+            end: None,
+            repeat: false,
+            rate: 0.5,
+            blend: 0,
+        });
+        let attack = prepared.resources.actions.insert(strike);
+        assign_action(&mut prepared, boss.index(), attack);
+        for setup in &mut prepared.resources.actor_setup[1..] {
+            setup.enemy_victory_voice = Some(line);
+        }
+        prepared.resources.actor_setup[boss.index()].enemy_victory_motion = Some(motion(27));
+        let mut battle = prepared.finish()?;
+        let voice_only = model_definition(2, [(8, 60.)]);
+        battle.set_models(models(
+            battle.actors(),
+            [None, Some(body.into()), Some(voice_only.into()), None],
+        )?);
+        let command = ActionRequest {
+            actor: boss,
+            action: attack,
+            target: party,
+        };
+        let mut poses = Vec::new();
+        let mut lines = Vec::new();
+        let mut step = |battle: &mut Battle, input| -> Result<()> {
+            let mut frame = battle.step(input)?;
+            battle.advance_models(&mut frame, BattleClock::Running, true)?;
+            let clip = frame.models[0].clip;
+            if poses.last().is_none_or(|&(_, last)| clip != last) {
+                poses.push((frame.update, clip));
+            }
+            for cue in frame.cues {
+                if let Cue::Voice {
+                    actor,
+                    sound,
+                    priority,
+                    centered,
+                    ..
+                } = cue
+                {
+                    assert_eq!(
+                        (sound, priority, centered),
+                        (line, crate::VoicePriority::Announcement, false)
+                    );
+                    lines.push((frame.update, actor));
+                }
+            }
+            Ok(())
+        };
+        step(&mut battle, command.into())?;
+        assert_eq!(battle.recognize_result(), None);
+        assert_eq!(battle.activity(boss), Activity::Action);
+
+        for victim in [party, fallen] {
+            battle.actors[victim.index()].hp = 0;
+            battle.enter_death(victim, &mut Vec::new());
+        }
+        assert_eq!(battle.recognize_result(), Some(BattleResult::Defeat));
+        for _ in 0..80 {
+            step(&mut battle, Default::default())?;
+        }
+        let [(opening, 12), (idle, 0), (victory, 27), (_, 0)] = poses[..] else {
+            panic!("unexpected boss poses {poses:?}");
+        };
+        assert_eq!(victory, idle + 1);
+        assert_eq!(lines, [(opening + 1, ally), (victory, boss)]);
+        Ok(())
     }
 
     #[test]

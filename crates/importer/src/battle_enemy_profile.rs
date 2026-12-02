@@ -116,6 +116,7 @@ fn traits(flags: u32, body: u16) -> ProfileTraits {
         passes_allied_obstacles: body & 1 != 0,
         passable_for_allies: body & 0x20 != 0,
         suppress_hurt_motion: body & 0x20 != 0,
+        suppress_victory_motion: body & 4 != 0,
         push_obstacle_disabled: body & 0x100 != 0,
         item_target_excluded: body & 0x200 != 0,
         secondary_body_entry: body & 0x400 != 0,
@@ -140,7 +141,12 @@ mod information_tests {
     }
 }
 
-fn voices(usual: &[u8], base: u32, party: bool) -> Result<Voices> {
+fn voices(profile: &[u8], usual: &[u8], party: bool) -> Result<Option<Voices>> {
+    use crate::battle_party_native::sound;
+    let base = word(profile, 0x104)?;
+    if base == 0 {
+        return Ok(None);
+    }
     let streams =
         native_archive::member(usual, 11, 14)?.context("missing battle voice stream table")?;
     let durations =
@@ -169,10 +175,16 @@ fn voices(usual: &[u8], base: u32, party: bool) -> Result<Voices> {
             Sound::Cue(index as u16 + 501)
         })
     };
-    Ok(Voices {
+    let (alternate_defeat, enemy_victory) = if party {
+        (sound(half(profile, 0xf4)?), None)
+    } else {
+        (None, sound(half(profile, 0xaa)?))
+    };
+    Ok(Some(Voices {
         hurt: [line(3), line(4)],
         defeat: line(6),
-        alternate_defeat: None,
+        alternate_defeat,
+        enemy_victory,
         critical: line(8),
         guard: line(9),
         ally_defeated: [line(10), line(11)],
@@ -197,7 +209,7 @@ fn voices(usual: &[u8], base: u32, party: bool) -> Result<Voices> {
         escape_cancel: line(53),
         taunt: line(56),
         contact_recovery: line(57),
-    })
+    }))
 }
 
 fn category<T: Copy>(items: &[T], index: usize, label: &str) -> Result<T> {
@@ -214,9 +226,6 @@ pub(crate) fn profile(data: &[u8], nodes: &[String], usual: &[u8]) -> Result<Pro
 
 pub(crate) fn party_profile(data: &[u8], usual: &[u8]) -> Result<Profile> {
     let mut profile = read_profile(data, None, usual)?;
-    if let Some(voices) = &mut profile.voices {
-        voices.alternate_defeat = crate::battle_party_native::sound(half(data, 0xf4)?);
-    }
     let anchors = crate::world_gpl::animation_target_bindings(vec![
         (0, profile.head_anchor.bone),
         (1, profile.overlimit_bone),
@@ -300,7 +309,6 @@ fn read_profile(data: &[u8], nodes: Option<&[String]>, usual: &[u8]) -> Result<P
         .then(|| float(b, 0x88).map(|scale| Shadow { scale, color }))
         .transpose()?;
     let rate = float(b, 0xa0)?;
-    let voice_base = word(b, 0x104)?;
     let profile = Profile {
         walk_speed: float(b, 0x20)?,
         run_speed: float(b, 0x24)?,
@@ -391,9 +399,7 @@ fn read_profile(data: &[u8], nodes: Option<&[String]>, usual: &[u8]) -> Result<P
             usize::from(b[0xe7]),
             "size",
         )?,
-        voices: (voice_base != 0)
-            .then(|| voices(usual, voice_base, party))
-            .transpose()?,
+        voices: voices(b, usual, party)?,
         death_motion: b[0x9c],
         overlimit_bone,
         overlimit_scale: float(b, 0xb0)?,
