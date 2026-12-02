@@ -255,6 +255,65 @@ fn leader_death_and_revival_ease_between_controlled_and_group_views() -> Result<
 }
 
 #[test]
+fn party_defeat_finishes_the_current_camera_update_then_holds() -> Result<()> {
+    // The first recording has settled zoom. In the second the party is running toward an enemy.
+    for (first_x, near_x, far, focus_x, radius, final_focus, final_eye) in [
+        (
+            -500.,
+            -385.425,
+            [232.9575, 0., -251.81845],
+            -441.74377,
+            2450.,
+            [-436.49863, 120., -2.14264],
+            [-222.9672, 580.974, 2438.5344],
+        ),
+        (
+            -84.26226,
+            24.177275,
+            [400., 0., -250.],
+            -30.596817,
+            2507.1401,
+            [-26.053076, 120., -3.013639],
+            [191.73633, 587.7733, 2486.3323],
+        ),
+    ] {
+        let mut subjects = actors();
+        // Slot one anchors the pan even when the player controls slot two.
+        subjects.insert(1, subjects[0].clone());
+        subjects[0].position[0] = first_x;
+        subjects[0].control = Control::Auto;
+        subjects[0].hp = 0;
+        subjects[1].control_slot = crate::ControllerPort::Two;
+        subjects[1].position = [-700., 0., 150.];
+        subjects[2].position[0] = near_x;
+        subjects[3].position = far;
+        let leader = ActorId(1);
+        let mut battle = prepare_actors(subjects, 1)
+            .with_camera(CameraDefinition {
+                leader,
+                ..definition(true)
+            })?
+            .finish()?;
+        let camera = battle.camera.as_mut().unwrap();
+        camera.pose.focus = [focus_x, 120., 0.];
+        camera.pose.yaw = 85.;
+        camera.pose.radius = radius;
+        camera.pose.eye = controlled_eye(camera.pose);
+        camera.pending_radius = 2450.;
+        battle.actors[leader.index()].hp = 0;
+        battle.enter_death(leader, &mut vec![]);
+
+        let frame = battle.step(Default::default())?;
+        assert_eq!(frame.recognized_result, Some(crate::BattleResult::Defeat));
+        let after = frame.camera.unwrap();
+        crate::tests::assert_vector_close(after.focus, final_focus, 0.01);
+        crate::tests::assert_vector_close(after.eye, final_eye, 0.01);
+        assert_eq!(battle.step(Default::default())?.camera, Some(after));
+    }
+    Ok(())
+}
+
+#[test]
 fn results_camera_matches_recorded_victory_transition() {
     // Eye positions sampled at result-scene ages in the opening Iselia battle.
     let samples = [
@@ -361,7 +420,7 @@ fn stored_spell_framing_matches_recorded_casts_and_returns() -> Result<()> {
 }
 
 #[test]
-fn active_scene_camera_starts_at_initialization_holds_then_restores_tracking() -> Result<()> {
+fn active_scene_framing_respects_holds_expiry_and_party_defeat() -> Result<()> {
     use resonance_content::battle_scene::CameraBounds;
     let mut actors = actors();
     actors.truncate(2);
@@ -435,6 +494,15 @@ fn active_scene_camera_starts_at_initialization_holds_then_restores_tracking() -
     assert_eq!((camera.pose.radius, camera.pose.pitch), (2050., 8.));
     camera.request_scene(framing);
     assert_eq!(camera.scene, Some(framing));
+    // A summon can still own the focus and elevation when the last party member falls.
+    camera.request_summon_focus([800., 0., 0.], 2450., 20);
+    let before = battle.step(Default::default())?.camera.unwrap();
+    battle.actors[0].hp = 0;
+    battle.enter_death(ActorId(0), &mut vec![]);
+    let after = battle.step(Default::default())?.camera.unwrap();
+    assert!(after.focus[0] > before.focus[0]);
+    assert_eq!(after.pitch, before.pitch + SCENE_PITCH_SPEED);
+    assert_eq!(battle.step(Default::default())?.camera, Some(after));
     Ok(())
 }
 
