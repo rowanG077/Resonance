@@ -388,7 +388,16 @@ fn script_movie_fixture() -> (App, resonance_events::Operation) {
         );
         thread::sleep(Duration::from_millis(1));
     }
-    assert_eq!(app.world().resource::<new_game::Session>().map_id(), 5);
+    {
+        let session = app.world().resource::<new_game::Session>();
+        let expected = session
+            .files()
+            .library()
+            .unwrap()
+            .native_key::<resonance_content::field::document::Definition>(5)
+            .unwrap();
+        assert_eq!(session.field_key(), Some(&expected));
+    }
     for _ in 0..1000 {
         {
             let mut session = app.world_mut().resource_mut::<new_game::Session>();
@@ -447,7 +456,17 @@ fn script_movie_fixture() -> (App, resonance_events::Operation) {
         }
     }
     let session = app.world().resource::<new_game::Session>();
-    assert_eq!(session.map_id(), 340);
+    assert_eq!(
+        session.field_key(),
+        Some(
+            &session
+                .files()
+                .library()
+                .unwrap()
+                .native_key::<resonance_content::field::document::Definition>(340)
+                .unwrap()
+        )
+    );
     assert!(!session.ready_for_field);
     assert!(session.field().events.world.blocked_by_movie());
     let completion = session
@@ -515,33 +534,39 @@ fn new_game_confirm_opens_script_movie_and_preserves_the_field_session() {
 fn named_opening_prepares_short_unknown_lengths_and_preserves_cancellation() -> Result<()> {
     use resonance_content::library::Library;
     let root = tempfile::tempdir()?;
-    fs::create_dir(root.path().join("movies"))?;
+    fs::create_dir_all(root.path().join("movies/short"))?;
     fs::write(
-        root.path().join("content.json"),
+        root.path().join(resonance_content::library::DESCRIPTOR),
         &serde_json::to_vec(&resonance_content::library::Descriptor {
             version: resonance_content::library::VERSION,
             game: resonance_content::library::GAME.into(),
         })?,
     )?;
     fs::write(
-        root.path().join("movies/mappings.json"),
-        br#"{"0":"short.mkv"}"#,
+        root.path().join("movies/short/movie.jsonc"),
+        br#"{"file":"movies/short/movie.mkv"}"#,
     )?;
+    fs::create_dir(root.path().join("bindings"))?;
     fs::write(
-        root.path().join("movies/short.mkv"),
+        root.path().join("bindings/movies.jsonc"),
+        br#"{"0":"movies/short"}"#,
+    )?;
+    let key = resonance_content::movie::Key::new("movies/short")?;
+    fs::write(
+        root.path().join("movies/short/movie.mkv"),
         include_bytes!("../../../media/tests/data/short.mkv"),
     )?;
     let library = Library::open(root.path(), &[])?;
-    assert!(Prepared::capture(&mut library.snapshot(), 0, || true).is_err());
+    assert!(Prepared::capture(&mut library.snapshot(), &key, || true).is_err());
     let calls = std::cell::Cell::new(0);
-    let error = Prepared::capture(&mut library.snapshot(), 0, || {
+    let error = Prepared::capture(&mut library.snapshot(), &key, || {
         calls.set(calls.get() + 1);
         calls.get() > 1
     })
     .err()
     .context("cancellation after stream admission was ignored")?;
     assert!(error.to_string().contains("cancelled"));
-    let prepared = Prepared::capture(&mut library.snapshot(), 0, || false)?;
+    let prepared = Prepared::capture(&mut library.snapshot(), &key, || false)?;
     assert_eq!(prepared.decoder.format().audio_frames, None);
     assert_eq!(
         prepared
@@ -573,6 +598,106 @@ fn named_opening_prepares_short_unknown_lengths_and_preserves_cancellation() -> 
     assert!(movie.active);
     assert_eq!(movie.asset.unwrap().sample_rate, 8000);
     assert_eq!(movie.video_timestamps()?, [Duration::ZERO]);
+    assert!(movie.subtitles.is_empty());
+
+    // Captions belong to the selected movie and use the effective dialogue font.
+    use resonance_content::font::{BitmapFont, DialogueArt, Glyph, SelectionArt, UiTexture};
+    let write = |path: &str, value: serde_json::Value| -> Result<()> {
+        let path = root.path().join(path);
+        fs::create_dir_all(path.parent().unwrap())?;
+        fs::write(path, serde_json::to_vec(&value)?)?;
+        Ok(())
+    };
+    let image = UiTexture {
+        path: "fonts/subtitles/atlas.ktx2".into(),
+        width: 1,
+        height: 1,
+    };
+    let mut font = BitmapFont {
+        texture: image.path.clone(),
+        width: 1,
+        height: 1,
+        line_height: 1,
+        glyphs: "Ready"
+            .chars()
+            .map(|c| {
+                (
+                    c,
+                    Glyph {
+                        rect: [0, 0, 1, 1],
+                        advance: 1,
+                    },
+                )
+            })
+            .collect(),
+    };
+    write("fonts/subtitles/font.jsonc", serde_json::to_value(&font)?)?;
+    let atlas = resonance_asset_writer::ktx2::encode_rgba8(1, 1, &[255; 4])?;
+    fs::write(root.path().join(&image.path), &atlas)?;
+    write(
+        "ui/dialogue.jsonc",
+        serde_json::to_value(DialogueArt {
+            font: "fonts/subtitles/font.jsonc".into(),
+            textures: vec![image.clone(); 9],
+            cursor: image.clone(),
+            selection: SelectionArt {
+                mode: 0,
+                color: [255; 4],
+                row_offsets: [0; 9],
+                bob_amplitude: 0.,
+                bob_step: 0.,
+            },
+        })?,
+    )?;
+    let definition = serde_json::json!({
+        "file":"movies/short/movie.mkv",
+        "subtitles":[{"frame":1,"lines":[{"position":[0,0],"text":"Ready"}]}]
+    });
+    write(&key.entry_path(), definition.clone())?;
+    let selected_library = Library::open(root.path(), &[])?;
+    let mut snapshot = selected_library.snapshot();
+    let prepared = Prepared::capture(&mut snapshot, &key, || false)?;
+    assert_eq!(prepared.subtitles.len(), 1);
+    assert_eq!(prepared.subtitles[0].lines[0].text, "Ready");
+    assert!(snapshot.contains_key("fonts/subtitles/font.jsonc"));
+    assert!(snapshot.contains_key(&image.path));
+    let frozen =
+        resonance_content::prepared::Files::from_snapshot(snapshot, || false, Default::default())?;
+    assert_eq!(&*frozen.read(&image.path)?, atlas);
+
+    let layer = tempfile::tempdir()?;
+    font.glyphs.remove(&'y');
+    fs::create_dir_all(layer.path().join("fonts/subtitles"))?;
+    fs::write(
+        layer.path().join("fonts/subtitles/font.jsonc"),
+        serde_json::to_vec(&font)?,
+    )?;
+    let changed = Library::open(
+        root.path(),
+        &[resonance_content::library::Mod {
+            name: "subtitle font".into(),
+            root: layer.path().into(),
+        }],
+    )?;
+    let error = Prepared::capture(&mut changed.snapshot(), &key, || false)
+        .err()
+        .context("movie accepted a missing selected caption glyph")?;
+    assert!(format!("{error:#}").contains("uncooked glyph"));
+    assert!(
+        frozen
+            .json::<BitmapFont>("fonts/subtitles/font.jsonc")?
+            .glyphs
+            .contains_key(&'y')
+    );
+    for subtitles in [
+        serde_json::json!([]),
+        serde_json::json!({"version":0,"movie":1,"cues":[]}),
+    ] {
+        let mut invalid = definition.clone();
+        invalid["subtitles"] = subtitles;
+        write(&key.entry_path(), invalid)?;
+        assert!(Library::open(root.path(), &[]).is_err());
+    }
     // The public title loader uses only named entry points and current stream
     // facts. No movies/0.json, recorded hash or frame count exists in this fixture.
     Ok(())
