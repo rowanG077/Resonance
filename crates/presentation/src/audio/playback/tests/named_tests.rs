@@ -6,20 +6,40 @@ use resonance_content::{
 
 pub(super) fn write_startup(root: &Path) -> Result<startup::Definition> {
     fs::write(
-        root.join("content.json"),
+        root.join(resonance_content::library::DESCRIPTOR),
         &serde_json::to_vec(&resonance_content::library::Descriptor {
             version: resonance_content::library::VERSION,
             game: resonance_content::library::GAME.into(),
         })?,
     )?;
     write_music(&root.join("music.flac"), 16, 32028, [4000, -2000])?;
-    // Audio preparation intentionally does not load title images.
+    fs::create_dir_all(root.join("audio/music/test/title"))?;
+    fs::write(
+        root.join("audio/music/test/title/music.jsonc"),
+        serde_json::to_vec(&resonance_content::music::Definition {
+            file: "music.flac".into(),
+            reverb: None,
+        })?,
+    )?;
+    // Valid field owners need no scene bytes during audio-only preparation.
+    for name in ["day", "night"] {
+        let owner = root.join(format!("fields/test/{name}"));
+        fs::create_dir_all(&owner)?;
+        fs::write(
+            owner.join("field.jsonc"),
+            serde_json::to_vec(&serde_json::json!({
+                "script":format!("fields/test/{name}/scenario.sym"),
+                "scene":format!("fields/test/{name}/scene.glb"),
+                "actors":format!("fields/test/{name}/actors.jsonc")
+            }))?,
+        )?;
+    }
     let definition = startup::Definition {
-        day_field: 474,
-        night_field: 531,
+        day_field: resonance_content::field::document::Key::new("fields/test/day")?,
+        night_field: resonance_content::field::document::Key::new("fields/test/night")?,
         artwork: Vec::new(),
-        music: "music.flac".into(),
-        cues: "cues.json".into(),
+        music: resonance_content::music::Key::new("audio/music/test/title")?,
+        cues: "audio/menu.jsonc".into(),
     };
     fs::create_dir_all(root.join("ui/title"))?;
     fs::write(
@@ -154,10 +174,13 @@ fn named_title_audio_isolates_bad_cues_and_accepts_current_loop_edits() -> Resul
         Some(4..16),
     )?;
     assert!(PlaybackAssets::load(root.path(), Diagnostics::new(true)).is_ok());
-    for (path, scope) in [
-        ("music.flac", "title music preparation"),
-        ("cues.json", "title cue preparation"),
-        ("back.json", "title cue back"),
+    let retained = PlaybackAssets::load(root.path(), Diagnostics::new(true))?;
+    let healthy = render(retained.clone());
+    assert!(healthy.iter().any(|sample| *sample != 0.));
+    for path in [
+        "music.flac",
+        "audio/menu.jsonc",
+        "audio/sounds/test/back/recipe.jsonc",
     ] {
         let original = fs::read(root.path().join(path))?;
         for missing in [false, true] {
@@ -168,17 +191,20 @@ fn named_title_audio_isolates_bad_cues_and_accepts_current_loop_edits() -> Resul
             }
             for paranoid in [false, true] {
                 let policy = Diagnostics::new(paranoid);
-                let result = PlaybackAssets::load(root.path(), policy.clone());
-                assert_eq!(result.is_err(), paranoid, "{path}");
-                assert_eq!(policy.entries().len(), 1);
-                assert_eq!(policy.entries()[0].scope, scope);
-                if let Ok(assets) = result {
-                    assert_eq!(assets.music.is_none(), path == "music.flac");
-                    assert_eq!(assets.cues.is_none(), path == "cues.json");
-                    if let Some(cues) = assets.cues {
-                        assert_eq!(cues.cues.contains_key("back"), path != "back.json");
-                    }
-                }
+                let error = match PlaybackAssets::load(root.path(), policy.clone()) {
+                    Ok(_) => anyhow::bail!("selected broken title audio was accepted: {path}"),
+                    Err(error) => error,
+                };
+                assert!(format!("{error:#}").contains(path), "{path}: {error:#}");
+                assert!(
+                    policy.entries().is_empty(),
+                    "selected failures cannot be downgraded"
+                );
+                assert_eq!(
+                    render(retained.clone()),
+                    healthy,
+                    "retained healthy cues changed after {path}"
+                );
             }
             fs::write(root.path().join(path), &original)?;
         }
@@ -273,9 +299,12 @@ fn shared_program_mod_edits_reach_all_cues_and_keep_retained_playback() -> Resul
         recipe::{ProgramSource, SharedProgram},
     };
     let root = disk_assets();
-    let path = "audio/programs/menu.json";
-    fs::create_dir_all(root.path().join("audio/programs"))?;
-    for cue in ["cue.json", "back.json"] {
+    let path = "audio/effects/programs/menu/program.jsonc";
+    fs::create_dir_all(root.path().join("audio/effects/programs/menu"))?;
+    for cue in [
+        "audio/sounds/test/cue/recipe.jsonc",
+        "audio/sounds/test/back/recipe.jsonc",
+    ] {
         let Definition::Synthesized(mut recipe) =
             serde_json::from_slice(&fs::read(root.path().join(cue))?)?
         else {
@@ -309,7 +338,7 @@ fn shared_program_mod_edits_reach_all_cues_and_keep_retained_playback() -> Resul
     assert!(expected.iter().any(|&sample| sample != 0.));
     assert_eq!(play(original.clone(), "back")?, expected);
     let modification = tempfile::tempdir()?;
-    fs::create_dir_all(modification.path().join("audio/programs"))?;
+    fs::create_dir_all(modification.path().join("audio/effects/programs/menu"))?;
     let mut edited: serde_json::Value = serde_json::from_slice(&fs::read(root.path().join(path))?)?;
     edited["instructions"]
         .as_array_mut()

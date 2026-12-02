@@ -60,12 +60,7 @@ pub(super) fn setup(
         .sequence()
         .0
         .iter()
-        .map(|logo| {
-            server
-                .load_builder()
-                .with_settings(|s: &mut ImageLoaderSettings| s.is_srgb = false)
-                .load(logo.image.clone())
-        })
+        .map(|logo| server.load(logo.image.clone()))
         .collect();
     commands.spawn((
         Mesh2d(meshes.add(Rectangle::new(1., 1.))),

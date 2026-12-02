@@ -68,11 +68,11 @@ fn capture(
     let mut snapshot = library.snapshot();
     let (definition, boot) = resonance_content::startup::capture(&mut snapshot, boot, &cancelled)?;
     let map = if (7..19).contains(&hour) {
-        definition.day_field
+        &definition.day_field
     } else {
-        definition.night_field
+        &definition.night_field
     };
-    let (_, mut assets) = document::capture_scene(&mut snapshot, map, &cancelled)?;
+    let (_, assets) = document::capture_scene(&mut snapshot, map, &cancelled)?;
     preparation::ui(&mut snapshot, &diagnostics, &cancelled)?;
     let audio = super::audio::PlaybackAssets::capture(
         &mut snapshot,
@@ -80,11 +80,9 @@ fn capture(
         diagnostics.clone(),
         &cancelled,
     )?;
+    let program =
+        resonance_content::scenario::capture_program(&mut snapshot, &assets.script, &cancelled)?;
     let files = Arc::new(Files::from_snapshot(snapshot, &cancelled, diagnostics)?);
-    // The title has no playable party. Its script creates the embedded field actors.
-    assets
-        .actors
-        .retain(|actor| resonance_content::field::LOCAL_MODEL_RESOURCES.contains(&actor.resource));
     ensure!(
         !assets.texture_animations.is_empty(),
         "title field {map} is missing native UV controllers"
@@ -98,10 +96,7 @@ fn capture(
         .get(&ORB_SPRITE)
         .context("missing title glow sprite")?
         .clone();
-    let events =
-        resonance_game::title_events::start(&files.read(&assets.script)?, &assets, |path| {
-            files.read(path)
-        })?;
+    let events = resonance_game::title_events::start(program, &assets, &files)?;
     ensure!(!cancelled(), "title preparation cancelled");
     Ok(Prepared {
         scene: Scene { assets, glow },

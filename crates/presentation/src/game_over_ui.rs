@@ -84,6 +84,10 @@ impl Artwork {
     ) -> Result<MenuOverlay> {
         MenuOverlay::load_with(
             |path| Ok(self.data.files.read(path)?.to_vec()),
+            self.data
+                .files
+                .library()
+                .context("game-over menu needs a captured library")?,
             server,
             materials,
             self.data.files.diagnostics(),
