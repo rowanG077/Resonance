@@ -16,12 +16,12 @@ struct Args {
     /// Skip automatic mods (explicit --mod directories still apply).
     #[arg(long)]
     no_default_mods: bool,
-    /// Enable a mod directory. Repeat in priority order; the last mod wins.
-    #[arg(long = "mod", value_name = "DIRECTORY")]
+    /// Enable a mod directory or ZIP archive. Repeat in priority order, last wins.
+    #[arg(long = "mod", value_name = "PATH")]
     mods: Vec<PathBuf>,
-    /// Editable SymphoniaScript project with fields.json entry bindings.
-    #[arg(long)]
-    scripts: Option<PathBuf>,
+    /// Check metadata, patch scripts and links without launching. Optionally explain one asset.
+    #[arg(long, value_name = "ASSET_PATH", conflicts_with_all = ["checkpoint", "record_music", "record_playthrough"])]
+    check_mods: Option<Option<String>>,
     /// Directory for player saves.
     #[arg(long)]
     save_directory: Option<PathBuf>,
@@ -120,7 +120,11 @@ fn main() -> anyhow::Result<()> {
     if let Some(result) = crash_dumps::self_test_command() {
         return result;
     }
-    let args = Args::parse();
+    let mut args = Args::parse();
+    args.select_mods()?;
+    if let Some(path) = &args.check_mods {
+        return args.check_mods(path.as_deref());
+    }
     let reports = logging::init();
     let _dumps = if args.no_crash_dumps {
         None
@@ -137,22 +141,79 @@ fn main() -> anyhow::Result<()> {
     result
 }
 
-fn run(mut args: Args) -> anyhow::Result<()> {
-    if !args.no_default_mods {
-        let mut mods = resonance_content::library::discover_mods(&args.mods_directory)?;
-        // An explicit --mod keeps its own priority, even for an automatic mod.
-        let explicit: Vec<_> = args.mods.iter().map(std::fs::canonicalize).collect();
-        mods.retain(|path| {
-            let path = std::fs::canonicalize(path).ok();
-            !explicit
+impl Args {
+    fn select_mods(&mut self) -> anyhow::Result<()> {
+        if self.no_default_mods {
+            return Ok(());
+        }
+        let mut mods = resonance_content::library::discover_mods(&self.mods_directory)?;
+        // An explicitly enabled automatic mod keeps its command-line priority.
+        if !self.mods.is_empty() {
+            let explicit = self
+                .mods
                 .iter()
-                .any(|other| other.as_ref().ok() == path.as_ref())
-        });
-        mods.append(&mut args.mods);
-        args.mods = mods;
+                .map(|path| {
+                    use anyhow::Context;
+                    path.canonicalize()
+                        .with_context(|| format!("open mod {}", path.display()))
+                })
+                .collect::<anyhow::Result<std::collections::BTreeSet<_>>>()?;
+            mods.retain(|path| !path.canonicalize().is_ok_and(|p| explicit.contains(&p)));
+        }
+        mods.append(&mut self.mods);
+        self.mods = mods;
+        Ok(())
     }
+
+    fn check_mods(&self, path: Option<&str>) -> anyhow::Result<()> {
+        use resonance_content::{
+            diagnostics::Diagnostics, library::Library, prepared::Files, session,
+        };
+        for (index, root) in self.mods.iter().enumerate() {
+            eprintln!("Mod {}  {}", index + 1, root.display());
+        }
+        let library = Library::open_paths(&self.assets, &self.mods)?;
+        if library.contains_key(session::PARTY_RULES) {
+            let files = Files::from_snapshot(
+                library.metadata_snapshot()?,
+                || false,
+                Diagnostics::new(self.paranoid),
+            )?;
+            session::SessionData::load(&files)?;
+        }
+        eprintln!(
+            "Checked {} documents, {} layer overrides",
+            library.resolved_documents().count(),
+            library.overrides().count()
+        );
+        let Some(path) = path else { return Ok(()) };
+        let source = library
+            .provenance(path, "$")
+            .ok_or_else(|| anyhow::anyhow!("unknown asset {path}"))?;
+        if !library.contains_key(path) {
+            eprintln!("{path} was removed by {source}");
+            return Ok(());
+        }
+        eprintln!("{path} supplied by {source}");
+        for entry in library.overrides().filter(|entry| entry.path == path) {
+            eprintln!("  {} -> {}", entry.previous, entry.replacement);
+        }
+        for (property, source) in library
+            .property_sources(path)
+            .filter(|(key, _)| *key != "$")
+        {
+            eprintln!("  {property} from {source}");
+        }
+        if let Some((_, bytes)) = library.resolved_documents().find(|(key, _)| *key == path) {
+            println!("{}", std::str::from_utf8(&bytes)?);
+        }
+        Ok(())
+    }
+}
+
+fn run(mut args: Args) -> anyhow::Result<()> {
     bevy::log::info!(
-        assets = ?args.assets, mods = ?args.mods, scripts = ?args.scripts,
+        assets = ?args.assets, mods = ?args.mods,
         load = ?args.load, saves = ?args.save_directory, resolution = ?args.resolution,
         silent = args.silent, paranoid = args.paranoid, capture = ?args.capture,
         "Launch options"
@@ -165,7 +226,6 @@ fn run(mut args: Args) -> anyhow::Result<()> {
         resonance_presentation::prepare_overworld_test_fixture(
             &args.assets,
             &args.mods,
-            args.scripts.as_deref(),
             &checkpoint,
         )?;
         args.load = Some(checkpoint);
@@ -194,7 +254,6 @@ fn run(mut args: Args) -> anyhow::Result<()> {
             },
             assets: args.assets,
             mods: args.mods,
-            script_root: args.scripts,
             capture_at,
             presentation_start: args.presentation_start,
             replay: args.replay,
