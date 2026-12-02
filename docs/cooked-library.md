@@ -1339,6 +1339,11 @@ under `audio/speech/battle/victory/`, with their participants and situation in t
 filename. Each recording stays in one file. Unidentified event lines retain
 explicit `events/voice-NNNN.wav` names until their speaker is established.
 
+On party defeat, each surviving enemy plays its optional `voices.enemy_victory`
+sound once it returns to idle. Its body uses the victory motion when available,
+with taunt as a fallback. Set `traits.suppress_victory_motion` to skip the pose
+while allowing the voice.
+
 A character's battle recordings have names such as
 `audio/speech/battle/lloyd/hurt-01.wav`, `lloyd/guard.wav`,
 `lloyd/demon-fang.wav`, and `colette/victory-01.wav`.

@@ -310,6 +310,16 @@ impl Models {
                     && !model.animation.clock.blending()
             })
     }
+
+    pub(crate) fn waiting_for_idle_pose(&self, actor: ActorId) -> bool {
+        self.models
+            .get(actor.index())
+            .and_then(Option::as_ref)
+            .is_some_and(|model| {
+                model.definition.idle_motions[0]
+                    .is_some_and(|idle| idle != model.clip && !model.motion_disabled(idle))
+            })
+    }
 }
 
 /// A read-only copy of the live selected main track, separate from ModelFrame.

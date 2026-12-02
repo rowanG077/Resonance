@@ -2346,6 +2346,7 @@ impl Battle {
         items: &mut dyn crate::item::Provider,
     ) -> Result<Option<(ActionId, ActionTransition)>> {
         let index = actor.index();
+        self.advance_enemy_victory(actor, cues);
         let already_stopping = self.actors[index].movement.locomotion == crate::Locomotion::Stop;
         if self.phase() == crate::BattlePhase::Combat && self.actors[index].hit_stop == 0 {
             self.advance_enemy_transformation(index)?;
