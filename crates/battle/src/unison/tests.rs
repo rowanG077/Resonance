@@ -155,6 +155,7 @@ fn party_fixture(combination: bool, participants: [u8; 2]) -> Battle {
                     native_id: crate::UnisonArteId(301),
                     duration: 24,
                     camera_pitch: 0.,
+                    prelude_x: [-10., 10.],
                     ingredients: vec![vec![crate::UnisonArteId(1); 2]],
                     execution: Some(UnisonCombination {
                         roles: std::array::from_fn(|index| {
@@ -172,8 +173,6 @@ fn party_fixture(combination: bool, participants: [u8; 2]) -> Battle {
                 }]
             }),
             combination_prelude: combination.then_some(UnisonPrelude {
-                first_x: -10.,
-                spacing: 20.,
                 camera: CameraPose {
                     eye: [0., 100., 100.],
                     focus: [0.; 3],
@@ -485,7 +484,7 @@ fn unison_elemental_conversion_keeps_base_counts_and_recipe_identity() {
         let mut battle = fixture(true);
         battle.prepared.elemental_variants.insert(
             (TechniqueId(variant.base), variant.element),
-            TechniqueId(variant.id),
+            (TechniqueId(variant.id), 200),
         );
         battle.actors[0].equipment.base_element = Some(variant.element);
         let action = battle.prepared.actions.insert(ActionDefinition {
@@ -545,7 +544,7 @@ fn unison_elemental_hammer_rolls_once_and_preserves_lucky_toss() {
         let mut battle = fixture(false);
         battle.prepared.elemental_variants.insert(
             (TechniqueId(40), crate::Element::Ice),
-            TechniqueId(elemental::ICE_HAMMER),
+            (TechniqueId(elemental::ICE_HAMMER), 200),
         );
         battle.actors[0].equipment.base_element = Some(crate::Element::Ice);
         battle.actors[0].equipment.luck = luck;
@@ -558,7 +557,13 @@ fn unison_elemental_hammer_rolls_once_and_preserves_lucky_toss() {
         });
         let ice = battle.prepared.actions.insert((*variants[1]).clone());
         crate::tests::attack_mut(Arc::make_mut(&mut battle.prepared.actions.entries[0])).events =
-            vec![(0, AttackEvent::ChooseHammer(variants))];
+            vec![(
+                0,
+                AttackEvent::ChooseHammer {
+                    variants: [variants[0].clone(), variants[2].clone()],
+                    toss_luck_divisor: 8,
+                },
+            )];
         battle.prepared.actor_setup[0].techniques = vec![
             crate::tests::technique(ActionKey(0), 40),
             crate::tests::technique(ice, elemental::ICE_HAMMER),
@@ -592,7 +597,7 @@ fn unison_elemental_hammer_rolls_once_and_preserves_lucky_toss() {
             !attack
                 .events
                 .iter()
-                .any(|(_, event)| matches!(event, AttackEvent::ChooseHammer(_)))
+                .any(|(_, event)| matches!(event, AttackEvent::ChooseHammer { .. }))
         );
         assert_eq!(
             battle.technique_uses(ActorId(0), TechniqueId(40)),
@@ -850,6 +855,20 @@ fn opening_combo_handoff_releases_on_miss_and_excludes_finished_or_immune_target
         assert_eq!(battle.actors[2].reaction.combo_damage, 0);
         assert_eq!(battle.activity(target), crate::Activity::Idle);
     }
+}
+
+#[test]
+fn a_party_scene_blocks_a_teammates_unison_opener() {
+    let mut battle = fixture(false);
+    let scene = battle.allocate_action_id().unwrap();
+    battle.begin_action_scene(scene, ActorId(1), 30);
+    battle
+        .step_unison(Some(UnisonInput::Activate(ActorId(0))), &mut vec![])
+        .unwrap();
+    assert!(!battle.unison.active());
+    assert_eq!(battle.unison_gauge(), crate::MAX_UNISON_GAUGE);
+    battle.end_action_scene(scene);
+    opening(&mut battle);
 }
 
 #[test]

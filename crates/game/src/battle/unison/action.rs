@@ -21,9 +21,11 @@ impl FormTrack {
                 event,
                 Event::Pose(_)
                     | Event::Voice(_)
+                    | Event::WeightedVoice(_)
                     | Event::AnimationRate(_)
                     | Event::Trail { .. }
                     | Event::WeaponVisibility { .. }
+                    | Event::ActionWeaponVisibility { .. }
             ) || traverses
                 && matches!(
                     event,
@@ -103,6 +105,18 @@ pub(super) fn prepare(
                 })?;
                 crate::battle::hit::contact(contact.duration, volume, hit)
             }
+            Event::EmitProjectile {
+                definition,
+                hit,
+                feedback,
+            } => AttackEvent::Projectile(crate::battle::martial::projectile_with_local(
+                resources,
+                definition,
+                hit,
+                *feedback,
+                resources.recoil,
+                Some(bank),
+            )?),
             Event::Throw { .. } | Event::Projectile { .. } => {
                 anyhow::bail!("unsupported combination participant emission")
             }
@@ -120,11 +134,11 @@ pub(super) fn prepare(
         };
         events.push((at, event));
     }
-    if let Some(flight) = &source.flight {
+    if let Some(finish_pose) = source.finish_pose {
         events.push((
             source.duration,
             AttackEvent::Land {
-                pose: pose(flight.finish_pose)?,
+                pose: pose(finish_pose)?,
                 effect: None,
                 settle: None,
                 recovery_pose: None,
@@ -182,7 +196,11 @@ pub(super) fn remove_empty_blends(
     for (at, event) in &mut source.events {
         let holds = if matches!(
             event,
-            Event::Pose(_) | Event::AnimationRate(_) | Event::Contact(_) | Event::Projectile { .. }
+            Event::Pose(_)
+                | Event::AnimationRate(_)
+                | Event::Contact(_)
+                | Event::Projectile { .. }
+                | Event::EmitProjectile { .. }
         ) {
             &pose_holds
         } else {
@@ -205,9 +223,6 @@ pub(super) fn remove_empty_blends(
         .context("empty combination duration")?;
     if let Some(at) = &mut source.chain_at {
         *at = remove_holds(*at, &command_holds)?;
-    }
-    if let Some(flight) = &mut source.flight {
-        flight.gravity_at = remove_holds(flight.gravity_at, &command_holds)?;
     }
     source.events.sort_by_key(|(at, _)| *at);
     Ok(())
@@ -333,6 +348,8 @@ mod tests {
             chain_at: None,
             recovery: 20,
             effect: None,
+            skill_effects: false,
+            presentation: None,
             events: vec![
                 (0, Event::Pose(ActionPose { clip: 0, ..pose })),
                 (19, Event::Pose(ActionPose { clip: 61, ..pose })),
@@ -346,7 +363,7 @@ mod tests {
                         ..pose
                     }),
                 ),
-                (32, Event::Sound(60)),
+                (32, Event::sound(60)),
                 (63, Event::Pose(ActionPose { clip: 60, ..pose })),
                 (67, Event::Braking(0.5)),
                 (
@@ -358,13 +375,19 @@ mod tests {
                     }),
                 ),
             ],
-            flight: None,
+            finish_pose: None,
             pose_sequence: None,
+            launches: Vec::new(),
             callback_hits: Default::default(),
             hammer: None,
             steal: None,
             fierce_fang: None,
-            hurricane_hit: None,
+            contact_burst: None,
+            shots: None,
+            chain_delay: None,
+            manual_trails: false,
+            landing: None,
+            seal: None,
         };
         assert_eq!(elapsed(&track, 70)?, 82);
         remove_empty_blends(&mut track, &BTreeSet::from([61]))?;

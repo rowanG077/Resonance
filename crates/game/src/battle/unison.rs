@@ -15,6 +15,7 @@ use resonance_content::{
 use std::{collections::BTreeSet, sync::Arc};
 
 mod action;
+mod authored;
 mod family;
 mod host;
 pub(crate) use host::{HostMember, prepare_host};

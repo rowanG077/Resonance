@@ -74,6 +74,8 @@ pub struct UnisonRecipe {
     pub native_id: UnisonArteId,
     pub duration: u16,
     pub camera_pitch: f32,
+    /// Prelude positions in recipe order, independent of the attack placements.
+    pub prelude_x: [f32; 2],
     /// Alternatives in authored priority order. Ingredients use canonical arte identities.
     pub ingredients: Vec<Vec<UnisonArteId>>,
     /// Prepared character bindings for this recipe's two ordered roles.
@@ -105,8 +107,6 @@ pub struct UnisonCombination {
 
 #[derive(Debug, Clone)]
 pub struct UnisonPrelude {
-    pub first_x: f32,
-    pub spacing: f32,
     pub camera: CameraPose,
     pub color: Option<[u8; 3]>,
     pub effect: EffectAppearance,
@@ -650,14 +650,12 @@ impl Battle {
         }
         if let Some(prelude) = &definition.combination_prelude {
             ensure!(
-                prelude.first_x.is_finite()
-                    && prelude.spacing.is_finite()
-                    && prelude
-                        .camera
-                        .eye
-                        .iter()
-                        .chain(&prelude.camera.focus)
-                        .all(|value| value.is_finite()),
+                prelude
+                    .camera
+                    .eye
+                    .iter()
+                    .chain(&prelude.camera.focus)
+                    .all(|value| value.is_finite()),
                 "invalid Unison prelude placement"
             );
             for &(actor, _) in &prelude.voices {
@@ -675,6 +673,7 @@ impl Battle {
                         && ids.insert(recipe.id)
                         && recipe.duration > 0
                         && recipe.camera_pitch.is_finite()
+                        && recipe.prelude_x.iter().all(|x| x.is_finite())
                         && recipe
                             .ingredients
                             .iter()
@@ -1074,6 +1073,7 @@ impl State {
             || battle.phase() != crate::BattlePhase::Combat
             || battle.enemy_presentation.defeat_started
             || battle.is_paused()
+            || battle.action_scene_blocks(actor)
             || !owner.available()
             || owner.airborne()
             || !matches!(
@@ -1322,7 +1322,7 @@ impl Run {
                         actions: [None; 2],
                     });
                     self.completion = None;
-                    self.combination_pose(battle, definition, cues);
+                    self.combination_pose(battle, definition, recipe.prelude_x, cues);
                     return true;
                 }
             }
@@ -1335,6 +1335,7 @@ impl Run {
         &mut self,
         battle: &mut Battle,
         definition: &UnisonDefinition,
+        prelude_x: [f32; 2],
         cues: &mut Vec<Cue>,
     ) {
         let prelude = definition.combination_prelude.as_ref().unwrap();
@@ -1345,14 +1346,14 @@ impl Run {
         target.position = [0.; 3];
         target.movement.forward = 0.;
         target.movement.vertical = 0.;
-        for (slot, &actor) in combined.actors.iter().enumerate() {
+        for (&actor, x) in combined.actors.iter().zip(prelude_x) {
             let member = definition
                 .members
                 .iter()
                 .find(|member| member.actor == actor)
                 .unwrap();
             let owner = &mut battle.actors[actor.index()];
-            owner.position = [prelude.first_x + prelude.spacing * slot as f32, 0., 0.];
+            owner.position = [x, 0., 0.];
             owner.heading = 0.;
             owner.facing_direction = [0., 0., 1.];
             owner.movement.forward = 0.;
