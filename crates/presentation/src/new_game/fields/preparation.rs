@@ -11,17 +11,15 @@ pub(super) struct Captured {
 }
 
 pub(super) fn capture(
-    mut snapshot: Snapshot,
-    map: u32,
-    common: &crate::loading::startup::Common,
+    snapshot: Snapshot,
+    field: &document::Key,
+    definition: document::Definition,
+    common: Option<&document::Common>,
     audio_cache: &mut crate::field_audio::Cache,
     diagnostics: &Diagnostics,
     cancelled: &(impl Fn() -> bool + Sync),
-    captured: &mut dyn FnMut(&Snapshot, &FieldAssets) -> Result<()>,
+    captured: &mut dyn FnMut(&mut Snapshot, &mut FieldAssets) -> Result<()>,
 ) -> Result<Captured> {
-    let path = snapshot.field(map)?;
-    let definition: document::Definition = snapshot.json(&path, 1024 * 1024)?;
-    definition.validate()?;
     let capture = snapshot.concurrent();
     let mut scene_view = capture.view();
     let (scene, audio, program) = std::thread::scope(|scope| -> Result<_> {
@@ -30,14 +28,12 @@ pub(super) fn capture(
         let audio_definition = &definition.audio;
         let script = &definition.script;
         let audio = scope.spawn(move || -> Result<_> {
-            let mut audio = audio_cache.capture_named(
+            audio_cache.capture_named(
                 audio_definition,
                 &mut audio_view,
                 diagnostics.clone(),
                 cancelled,
-            )?;
-            Arc::make_mut(&mut audio).use_skits(&common.skit_voices);
-            Ok(audio)
+            )
         });
         let screen = scope.spawn(move || -> Result<_> {
             Ok(resonance_game::field::PreparedProgram::new(
@@ -49,13 +45,7 @@ pub(super) fn capture(
                 )?,
             ))
         });
-        let scene = definition.capture_scene(
-            &mut scene_view,
-            map,
-            cancelled,
-            common.field.as_ref(),
-            captured,
-        );
+        let scene = definition.capture_scene(&mut scene_view, field, cancelled, common, captured);
         // All workers retire even on error. Keep the checkpoint's scene/screen/audio error priority.
         let screen = screen
             .join()
