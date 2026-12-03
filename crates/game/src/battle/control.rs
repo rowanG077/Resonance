@@ -1,6 +1,6 @@
 //! Bind prepared normal attacks and player movement before battle entry.
-use super::{model::MotionRole, party::Character};
-use anyhow::{Context, Result, ensure};
+use super::model::MotionRole;
+use anyhow::{Result, ensure};
 use resonance_battle::{ControlDefinition, ControlMotions};
 use resonance_content::{battle_profile::ProfileBody, characters::Key as CharacterKey};
 
@@ -30,31 +30,15 @@ pub fn party(
     }
 }
 
-/// Original special-guard recipes belong to the explicitly declared native role.
-pub(crate) fn native_guard(
-    files: &resonance_content::prepared::Files,
-    role: Option<Character>,
-) -> Result<Option<resonance_content::arte::document::Key>> {
-    role.map(|role| {
-        let original = super::martial::special_guard(role).catalogue;
-        files
-            .library()
-            .context("battle namespace missing")?
-            .native_key::<resonance_content::arte::document::Entry>(u32::from(original))
-    })
-    .transpose()
-}
-
 /// Technique metadata shared by player control, companion policy, learning and commands.
 pub fn techniques(
     files: &resonance_content::prepared::Files,
     catalogue: &resonance_content::arte::Catalogue,
     character: &CharacterKey,
-    role: Option<Character>,
+    guard: Option<&resonance_content::arte::document::Key>,
     actions: &std::collections::BTreeMap<u16, resonance_battle::ActionKey>,
 ) -> Result<Vec<resonance_battle::PreparedTechnique>> {
     let entries = files.catalogue::<resonance_content::arte::document::Entry>()?;
-    let guard = native_guard(files, role)?;
     let mut techniques = Vec::with_capacity(actions.len());
     for key in catalogue.battle_candidates(character)? {
         let id = u16::try_from(entries.resolve(key)?)?;
@@ -66,8 +50,7 @@ pub fn techniques(
             descriptor.capabilities.target != resonance_battle::TechniqueTarget::Unavailable,
             "technique target is unavailable"
         );
-        let special_guard = guard.as_ref() == Some(key);
-        if special_guard {
+        if guard == Some(key) {
             techniques.push(resonance_battle::PreparedTechnique {
                 action,
                 catalogue: resonance_battle::TechniqueId(id),

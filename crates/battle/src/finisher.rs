@@ -1,0 +1,204 @@
+//! Hidden martial commands reuse ordinary attack execution and TP payment.
+use crate::{
+    ActionKey, ActionRequest, ActorId, ActorSetup, Battle, Control, ControlInput, Cue, TechniqueId,
+};
+use anyhow::{Result, ensure};
+use resonance_content::{battle_rules::FinisherCondition, items};
+
+#[derive(Debug, Clone)]
+pub struct MartialFinisher {
+    pub trigger: MartialTrigger,
+    pub output: ActionKey,
+    pub learn_on_victory: Option<TechniqueId>,
+}
+
+#[derive(Debug, Clone)]
+pub enum MartialTrigger {
+    Overlimit {
+        input: TechniqueId,
+        uses: u16,
+        condition: FinisherCondition,
+    },
+    Buttons {
+        hp_below_percent: u8,
+        weapon: Option<items::Key>,
+        unless_equipped: Option<(ActorId, items::Key)>,
+    },
+}
+
+impl MartialFinisher {
+    pub(crate) fn validate(&self, setup: &ActorSetup, actors: usize) -> Result<()> {
+        let has = |id| setup.techniques.iter().any(|row| row.catalogue == id);
+        ensure!(
+            setup.techniques.iter().any(|row| row.action == self.output
+                && !row.capabilities.spell
+                && row.capabilities.family == Some(crate::ArteFamily::Finisher))
+                && self.learn_on_victory.is_none_or(has)
+                && match &self.trigger {
+                    MartialTrigger::Overlimit { input, uses, .. } => has(*input) && *uses > 0,
+                    MartialTrigger::Buttons {
+                        unless_equipped, ..
+                    } => unless_equipped
+                        .as_ref()
+                        .is_none_or(|(actor, _)| actor.index() < actors),
+                },
+            "invalid prepared martial finisher"
+        );
+        Ok(())
+    }
+}
+
+impl Battle {
+    // An opposing stored scene locks party techniques. The button command
+    // additionally checks for the party's own stored spell scene below.
+    pub(crate) fn martial_finisher_blocked(&self) -> bool {
+        self.update < self.finisher_ready_at
+            || self.unison.active()
+            || self.scene_owners().next().is_some()
+            || self.spell_scene_active(crate::Side::Enemy)
+    }
+
+    /// Selection precedes the first use of the command. Each output has its
+    /// own battle-local availability, separate from the automatic-use toggle.
+    pub(crate) fn attack_finisher(&self, actor: ActorId, command: ActionKey) -> Option<ActionKey> {
+        let index = actor.index();
+        let owner = &self.actors[index];
+        let rules = &self.prepared.actor_setup[index].martial_finishers;
+        if rules.is_empty()
+            || !owner.overlimit.is_active()
+            || !matches!(owner.control, Control::Manual | Control::SemiAuto)
+            || self.martial_finisher_blocked()
+        {
+            return None;
+        }
+        let catalogue = self.technique_catalogue_for_action(actor, command)?;
+        let combo = self.runtime[index].combo;
+        for rule in rules {
+            let MartialTrigger::Overlimit {
+                input,
+                uses,
+                condition,
+            } = rule.trigger
+            else {
+                continue;
+            };
+            if input != catalogue || self.technique_uses(actor, input).unwrap_or(0) < uses {
+                continue;
+            }
+            let charged = owner.control_ex_state.charge;
+            let eligible = match condition {
+                FinisherCondition::GroundAntiAirAerialCombo => {
+                    combo.history.ground && combo.history.anti_air && combo.history.aerial
+                }
+                _ if combo.last.is_some() => false,
+                FinisherCondition::Charged => charged.charged(),
+                FinisherCondition::LastSurvivorStrongCharge { maximum_hp_percent } => {
+                    charged == crate::ChargeLevel::Strong
+                        && owner.hp_percent() <= i16::from(maximum_hp_percent)
+                        && self.actors.iter().filter(|a| a.side == owner.side).count() >= 2
+                        && self
+                            .actors
+                            .iter()
+                            .filter(|a| a.side == owner.side && a.available())
+                            .count()
+                            == 1
+                }
+                FinisherCondition::LowHp { maximum_hp_percent } => {
+                    owner.hp_percent() <= i16::from(maximum_hp_percent)
+                        && owner.tp >= self.prepared.actions[rule.output].tp_cost
+                }
+            };
+            if eligible {
+                return (!self.used_finishers.contains(&(actor, rule.output)))
+                    .then_some(rule.output);
+            }
+        }
+        None
+    }
+
+    pub(crate) fn try_button_finisher(
+        &mut self,
+        input: ControlInput,
+        cues: &mut Vec<Cue>,
+    ) -> Result<bool> {
+        let actor = input.actor;
+        let index = actor.index();
+        let owner = &self.actors[index];
+        if !(input.attack.held && input.technique.held && input.guard.held)
+            || input.delay_spell.held
+            || self.phase() != crate::BattlePhase::Combat
+            || self.martial_finisher_blocked()
+            || self.spell_scene_active(crate::Side::Party)
+            || !matches!(
+                self.activity(actor),
+                crate::Activity::Idle | crate::Activity::Guarding
+            )
+            || owner.hit_stop != 0
+            || owner.time_stop != 0
+            || owner.airborne()
+            || !owner.available()
+            || !owner.conditions.arte_queue_allowed()
+        {
+            return Ok(false);
+        }
+        for rule in &self.prepared.actor_setup[index].martial_finishers {
+            let MartialTrigger::Buttons {
+                hp_below_percent,
+                weapon,
+                unless_equipped,
+            } = &rule.trigger
+            else {
+                continue;
+            };
+            if owner.hp_percent() >= i16::from(*hp_below_percent)
+                || weapon
+                    .as_ref()
+                    .is_some_and(|key| owner.equipment.weapon.as_ref() != Some(key))
+                || unless_equipped.as_ref().is_some_and(|(other, key)| {
+                    self.actors[other.index()].equipment.weapon.as_ref() == Some(key)
+                })
+                || self.used_finishers.contains(&(actor, rule.output))
+            {
+                continue;
+            }
+            let action = rule.output;
+            if u32::from(owner.tp) < self.action_quote(actor, action) {
+                cues.push(Cue::Rejected {
+                    actor,
+                    reason: crate::Rejection::InsufficientTp,
+                });
+                return Ok(true);
+            }
+            let request = ActionRequest {
+                actor,
+                action,
+                target: self.runtime[index].target,
+            };
+            if self.activity(actor) == crate::Activity::Guarding {
+                self.reset_idle_state(actor);
+            } else {
+                self.actors[index].input = Default::default();
+                self.actors[index].movement.forward = 0.;
+            }
+            self.start_selected_action(request, Some(action), cues)?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    pub(crate) fn grant_finisher_techniques(&mut self, cues: &mut Vec<Cue>) -> Result<()> {
+        for (actor, action) in std::mem::take(&mut self.used_finishers) {
+            if let Some(id) = self.prepared.actor_setup[actor.index()]
+                .martial_finishers
+                .iter()
+                .find(|rule| rule.output == action)
+                .and_then(|rule| rule.learn_on_victory)
+            {
+                self.with_command_cues(cues, |battle| {
+                    battle.record_technique_acquisition(actor, id)
+                })?;
+            }
+        }
+        Ok(())
+    }
+}

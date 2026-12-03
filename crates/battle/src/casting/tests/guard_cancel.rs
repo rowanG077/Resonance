@@ -58,6 +58,9 @@ fn guard_cancels_unfinished_casts_without_payment_or_release() {
             assert_eq!(frame.actors[0].activity, crate::Activity::Recovering);
             assert_eq!(frame.actors[0].tp, tp);
             assert_eq!(battle.actors[0].casting_state.interrupted, None);
+            let facts = &battle.ledger.achievements[0];
+            assert!(facts.used_arte && !facts.attacked_or_hit);
+            assert_eq!(facts.released_elements, 0);
             assert_eq!(
                 battle.technique_uses(ActorId(0), crate::TechniqueId(66)),
                 Some(49)

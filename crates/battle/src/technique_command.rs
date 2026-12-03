@@ -48,8 +48,9 @@ impl crate::prepare::BattleResources {
     pub(crate) fn elemental_base(&self, variant: TechniqueId) -> Option<TechniqueId> {
         self.elemental_variants
             .iter()
-            .find_map(|(&(base, _), &id)| (id == variant).then_some(base))
+            .find_map(|(&(base, _), &(id, _))| (id == variant).then_some(base))
     }
+
     pub(crate) fn technique(
         &self,
         actor: ActorId,
@@ -66,16 +67,16 @@ impl crate::prepare::BattleResources {
 impl PreparedBattle {
     pub fn with_elemental_variants(
         mut self,
-        variants: impl IntoIterator<Item = (TechniqueId, crate::Element, TechniqueId)>,
+        variants: impl IntoIterator<Item = (TechniqueId, crate::Element, TechniqueId, u16)>,
     ) -> Result<Self> {
-        for (base, element, variant) in variants {
+        for (base, element, variant, minimum) in variants {
             ensure!(
                 base != variant
                     && self.resources.elemental_base(variant).is_none()
                     && self
                         .resources
                         .elemental_variants
-                        .insert((base, element), variant)
+                        .insert((base, element), (variant, minimum))
                         .is_none(),
                 "ambiguous elemental arte relationship"
             );
@@ -83,7 +84,7 @@ impl PreparedBattle {
         Ok(self)
     }
     pub(crate) fn validate_actor_techniques(&self) -> Result<()> {
-        for (&(base, element), &variant) in &self.resources.elemental_variants {
+        for (&(base, element), &(variant, _)) in &self.resources.elemental_variants {
             let mut admitted = false;
             for setup in &self.resources.actor_setup {
                 if let Some(row) = setup.techniques.iter().find(|row| row.catalogue == variant) {
@@ -102,7 +103,7 @@ impl PreparedBattle {
                 setup.techniques.is_empty() || self.actors[index].side == crate::Side::Party,
                 "techniques require a party actor"
             );
-            if let Some(rule) = &setup.cast_replacement {
+            for rule in &setup.cast_replacements {
                 ensure!(
                     rule.input != rule.output
                         && !matches!(
@@ -119,6 +120,9 @@ impl PreparedBattle {
                         }),
                     "invalid prepared cast replacement"
                 );
+            }
+            for rule in &setup.martial_finishers {
+                rule.validate(setup, self.actors.len())?;
             }
             let mut actions = std::collections::BTreeSet::new();
             let mut catalogues = std::collections::BTreeSet::new();
@@ -175,25 +179,20 @@ impl Battle {
     }
 
     /// Project the next use without spending TP, incrementing counts or rolling luck.
-    fn elemental_variant(
-        &self,
-        actor: ActorId,
-        base: TechniqueId,
-    ) -> Option<(PreparedTechnique, u16, crate::Element)> {
-        use resonance_content::arte::elemental;
+    fn elemental_variant(&self, actor: ActorId, base: TechniqueId) -> Option<PreparedTechnique> {
         let uses = self
             .technique_uses(actor, base)
             .unwrap_or(0)
             .saturating_add(1);
-        if uses < elemental::ACTIVATION_USES {
-            return None;
-        }
         let element = crate::damage::resolve_element(
             crate::HitElement::Inherited,
             &self.actors[actor.index()],
         )?;
-        let variant = *self.prepared.elemental_variants.get(&(base, element))?;
-        Some((*self.prepared_technique(actor, variant)?, uses, element))
+        let &(variant, minimum) = self.prepared.elemental_variants.get(&(base, element))?;
+        if uses < minimum {
+            return None;
+        }
+        self.prepared_technique(actor, variant).copied()
     }
 
     /// A form's deterministic substitution sets reach and combo identity.
@@ -204,7 +203,7 @@ impl Battle {
         row: PreparedTechnique,
     ) -> PreparedTechnique {
         if self.prepared.actor_setup[actor.index()].battle_form
-            && let Some((variant, ..)) = self.elemental_variant(actor, row.catalogue)
+            && let Some(variant) = self.elemental_variant(actor, row.catalogue)
         {
             return variant;
         }
@@ -221,7 +220,7 @@ impl Battle {
         crate::ActionKey,
         Option<std::sync::Arc<crate::ActionDefinition>>,
     ) {
-        let Some((variant, uses, element)) = self
+        let Some(variant) = self
             .technique_catalogue_for_action(actor, action)
             .and_then(|base| self.elemental_variant(actor, base))
         else {
@@ -229,29 +228,23 @@ impl Battle {
         };
         // Pow Hammer's lucky Toss Hammer takes precedence over its ice variant.
         // Select its existing inline track here so the luck roll happens once.
-        if element == crate::Element::Ice
-            && let crate::ActionExecution::Attack(attack) = &self.prepared.actions[action].execution
-            && let Some((0, crate::AttackEvent::ChooseHammer(variants))) = attack.events.first()
-        {
-            let choice = crate::attack::hammer_choice(
-                uses,
+        if let crate::ActionExecution::Attack(attack) = &self.prepared.actions[action].execution
+            && let Some((
+                0,
+                crate::AttackEvent::ChooseHammer {
+                    variants,
+                    toss_luck_divisor,
+                },
+            )) = attack.events.first()
+            && crate::attack::toss_hammer(
+                actor,
                 self.actors[actor.index()].equipment.luck,
-                Some(element),
+                *toss_luck_divisor,
                 &mut self.random,
-            );
-            if choice != crate::attack::HammerVariant::Ice {
-                if let Some(text) = choice.notice() {
-                    cues.push(crate::Cue::EffectNotice {
-                        actor,
-                        text: text.into(),
-                        duration: 90,
-                    });
-                }
-                return (
-                    action,
-                    Some(std::sync::Arc::clone(&variants[choice as usize])),
-                );
-            }
+                cues,
+            )
+        {
+            return (action, Some(std::sync::Arc::clone(&variants[1])));
         }
         (variant.action, None)
     }
@@ -501,9 +494,6 @@ impl Battle {
         let Some((actor, binding)) = selected else {
             return Ok(());
         };
-        if actor != owner && !self.actors[actor.index()].available() {
-            self.record_command(owner);
-        }
         if actor == owner
             || self.actors[actor.index()].control != Control::Auto
             || !self.actors[actor.index()].available()
@@ -514,7 +504,7 @@ impl Battle {
             battle.queue_technique_command(actor, binding, None, owner)
         })? {
             let count = &mut self.ledger.achievements[owner.index()].assist_commands;
-            *count = count.saturating_add(1).min(10);
+            *count = count.saturating_add(1);
         }
         Ok(())
     }
@@ -551,7 +541,7 @@ mod elemental_tests {
                         character: crate::tests::learning_owner(),
                         level: 1,
                         balance: 0,
-                        story_unlocked: true,
+                        angel_progress: 1,
                         current: [TechniqueId(0)].into_iter().collect(),
                         counts: [(TechniqueId(0), 199), (TechniqueId(1), 49)]
                             .into_iter()
@@ -576,7 +566,7 @@ mod elemental_tests {
                     vec![definition(7), definition(12)].into(),
                     1,
                 )?
-                .with_elemental_variants([(TechniqueId(0), variant.element, TechniqueId(1))])?
+                .with_elemental_variants([(TechniqueId(0), variant.element, TechniqueId(1), 200)])?
                 .with_technique_learning_members(vec![crate::learning::TechniqueLearningMember {
                     actor: ActorId(0),
                     member,

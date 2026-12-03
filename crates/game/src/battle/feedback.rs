@@ -2,10 +2,11 @@
 use resonance_battle::{
     ActorId, Cue, EffectAppearance, MotionBinding, RescueKind, Sound, TechniqueId,
 };
-use std::collections::BTreeMap;
+use std::{borrow::Cow, collections::BTreeMap};
 
 #[derive(Default, Clone)]
 pub struct Feedback {
+    pub captions: std::sync::Arc<resonance_content::battle_ui::Captions>,
     pub actors: Vec<ActorFeedback>,
     pub casting: BTreeMap<resonance_battle::ActionKey, CastingFeedback>,
     /// Catalogue names for actions outside the party's learned-technique list.
@@ -39,7 +40,10 @@ pub struct Feedback {
 #[derive(Clone)]
 pub struct CastingFeedback {
     pub catalogue: TechniqueId,
+    pub deferred_notice: bool,
     pub chant_voice: Option<Sound>,
+    pub self_chant_voice: Option<Sound>,
+    pub fallback_voice: Option<Sound>,
     pub release_voice: Option<Sound>,
     pub start_sound: Option<Sound>,
     pub release_sound: Option<Sound>,
@@ -70,6 +74,8 @@ pub struct ActorFeedback {
     pub overlimit: Option<OverLimitFeedback>,
     pub overlimit_voice: Option<Sound>,
     pub technique_command: Option<Sound>,
+    pub aid_received: Option<Sound>,
+    pub healing_target_lost: Option<Sound>,
     pub taunt: Option<Sound>,
     pub charge: Option<Sound>,
     pub charge_failed: Option<Sound>,
@@ -100,8 +106,28 @@ pub struct RescueFeedback {
 }
 
 impl Feedback {
-    pub fn notice(&self, cue: &Cue) -> Option<(ActorId, &str)> {
+    pub fn notice(&self, cue: &Cue) -> Option<(ActorId, Cow<'_, str>)> {
+        use resonance_battle::{MartialNotice, item::Stolen};
         let (actor, text) = match *cue {
+            Cue::MartialNotice { actor, ref kind } => {
+                let labels = &self.captions;
+                let title = match kind {
+                    MartialNotice::TossHammer => &labels.toss_hammer,
+                    MartialNotice::Stole(loot) => {
+                        let prefix = &labels.stole;
+                        let currency = &labels.stolen_gald;
+                        let text = match loot {
+                            Stolen::Item(name) => format!("{prefix} {name}"),
+                            Stolen::Gald(amount) => format!("{prefix} {amount} {currency}"),
+                            Stolen::ItemAndGald(name, amount) => {
+                                format!("{prefix} {name} + {amount} {currency}")
+                            }
+                        };
+                        return Some((actor, Cow::Owned(text)));
+                    }
+                };
+                (actor, title.as_str())
+            }
             Cue::SelfCured { actor } => (actor, self.self_cure_notice.as_deref()?),
             Cue::Rescued { actor, kind } => (
                 actor,
@@ -116,6 +142,6 @@ impl Feedback {
             ),
             _ => return None,
         };
-        (!text.is_empty()).then_some((actor, text))
+        (!text.is_empty()).then_some((actor, Cow::Borrowed(text)))
     }
 }

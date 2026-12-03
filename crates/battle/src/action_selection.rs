@@ -305,7 +305,7 @@ impl Battle {
         &self,
         actor: ActorId,
         action: crate::ActionKey,
-        range: [f32; 2],
+        mut range: [f32; 2],
     ) -> Result<ActionCandidate, Rejection> {
         let owner = &self.actors[actor.index()];
         let definition = self
@@ -313,7 +313,7 @@ impl Battle {
             .actions
             .get(action)
             .ok_or(Rejection::Unavailable)?;
-        let technique = self
+        let mut technique = self
             .prepared
             .technique(actor, action)
             .map(|row| row.capabilities);
@@ -339,7 +339,17 @@ impl Battle {
             return Err(Rejection::Unavailable);
         }
         if technique.is_some() {
-            self.technique_readiness(actor, action)?;
+            let selected = self.technique_readiness(actor, action)?;
+            if selected != action {
+                // Keep the learned command for combo and queue checks. Approach
+                // using the same finisher that supplied the TP quote.
+                let finisher = self
+                    .prepared
+                    .technique(actor, selected)
+                    .ok_or(Rejection::Unavailable)?;
+                range = finisher.player_range;
+                technique = Some(finisher.capabilities);
+            }
         } else if u32::from(owner.tp) < self.action_quote(actor, action) {
             return Err(Rejection::InsufficientTp);
         }
