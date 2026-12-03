@@ -120,6 +120,33 @@ fn storing_requires_a_fresh_own_attack_and_commits_payment_and_use_once() {
     }
 }
 
+#[test]
+fn finisher_replacement_releases_despite_hold_and_storage_input() -> Result<()> {
+    let mut prepared = charged_prepared(Control::Manual, 1);
+    prepared.actors[0].overlimit = crate::OverLimit::active(1000)?;
+    let setup = &mut prepared.resources.actor_setup[0];
+    setup.techniques[1].capabilities.family = Some(crate::ArteFamily::Finisher);
+    setup.cast_replacements.push(crate::CastReplacement {
+        input: CAST,
+        output: ALTERNATE,
+        required_uses: vec![(TechniqueId(66), 49)],
+        trigger: crate::CastReplacementTrigger::SpendOverlimit,
+    });
+    let mut battle = prepared.finish()?;
+    battle.step(request())?;
+    battle.step(attack(ActorId(0), false))?;
+    let frame = battle.step(attack(ActorId(0), true))?;
+    assert!(
+        frame
+            .cues
+            .iter()
+            .any(|cue| matches!(cue, Cue::Released { .. }))
+    );
+    assert_eq!(battle.actors[0].stored_spell, None);
+    assert!(!battle.actors[0].overlimit.is_active());
+    Ok(())
+}
+
 fn learnable_charge() -> Battle {
     let mut prepared = charged_prepared(Control::Manual, 0);
     casting_definition(&mut prepared).recovery = 3;
@@ -149,7 +176,7 @@ fn learnable_charge() -> Battle {
             character: crate::tests::learning_owner(),
             level: 1,
             balance: 0,
-            story_unlocked: true,
+            angel_progress: 1,
             current: [TechniqueId(66)].into(),
             counts: [(TechniqueId(66), 49)].into(),
         })

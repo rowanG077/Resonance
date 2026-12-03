@@ -63,6 +63,7 @@ fn casting_modifiers_apply_once_at_entry() {
         ] {
             let mut prepared = prepared_cast(Control::Manual, 120, CASTER_TP);
             let definition = casting_definition(&mut prepared);
+            definition.duration_override = None;
             definition.profile_ticks = 80;
             definition.fixed_timing = fixed_timing;
             let expected = if fixed_timing { 120 } else { expected };
@@ -109,7 +110,7 @@ fn casting_modifiers_apply_once_at_entry() {
 fn duration_accepts_full_tick_range_and_has_a_one_tick_minimum() {
     for duration in [0, 32780, u32::MAX] {
         let mut prepared = prepared_cast(Control::Manual, 0, CASTER_TP);
-        casting_definition(&mut prepared).duration = duration;
+        casting_definition(&mut prepared).duration_override = Some(duration);
         let mut battle = prepared.finish().unwrap();
         let expected = duration.max(1);
         start_cast(&mut battle);
@@ -130,11 +131,16 @@ fn rhythm_uses_the_casters_physical_input_channel() {
     battle.step(BattleInput::from(wrong_channel)).unwrap();
     let mut own = crate::ControlInput::neutral(ActorId(0));
     own.attack.pressed = true;
+    own.attack.held = true;
     let before = cast_remaining(&battle);
-    for _ in 0..5 {
-        battle.step(BattleInput::from(own)).unwrap();
-    }
-    assert_eq!(cast_remaining(&battle), before - 6);
+    battle.step(BattleInput::from(own)).unwrap();
+    let mut held = own;
+    held.attack.pressed = false;
+    battle.step(BattleInput::from(held)).unwrap();
+    assert_eq!(cast_remaining(&battle), before - 2);
+    battle.step(BattleInput::default()).unwrap();
+    battle.step(BattleInput::from(own)).unwrap();
+    assert_eq!(cast_remaining(&battle), before - 5);
 }
 
 #[test]

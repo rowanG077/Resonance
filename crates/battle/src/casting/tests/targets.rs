@@ -17,8 +17,13 @@ fn support_cast() -> Result<PreparedBattle> {
     prepared.resources.actor_setup[0].techniques[0]
         .capabilities
         .target = crate::TechniqueTarget::Ally;
-    let release = Arc::make_mut(&mut casting_definition(&mut prepared).release);
+    let cast = casting_definition(&mut prepared);
+    cast.incantation_lead = Some(4);
+    cast.self_incantation_lead = Some(3);
+    cast.fallback_incantation_lead = Some(2);
+    let release = Arc::make_mut(&mut cast.release);
     release.projectiles.clear();
+    release.aid_response = true;
     release.recovery = vec![crate::SpellRecovery {
         at: 5,
         duration: 1,
@@ -57,6 +62,7 @@ fn support_cursor_rebinds_on_input_and_resolves_the_heal_at_impact() -> Result<(
     let target = |actor, eligible| Some(crate::CastTarget { actor, eligible });
     // The fifth update advances the cast twice, but moves the cursor only once.
     battle.actors[caster.index()].haste = crate::ActionRate::new(20, 5);
+    let mut lines = Vec::new();
     for (step, expected, eligible) in [
         (0, caster, true),
         (-1, first, true),
@@ -66,14 +72,34 @@ fn support_cursor_rebinds_on_input_and_resolves_the_heal_at_impact() -> Result<(
     ] {
         input.cast_target_step = step;
         let frame = battle.step(input.into())?;
+        lines.extend(
+            frame
+                .cues
+                .iter()
+                .filter_map(incantation)
+                .map(|phase| (expected, phase)),
+        );
         assert_eq!(
             frame.actors[caster.index()].cast_target,
             target(expected, eligible)
         );
     }
+    // The initial self chant plays once on its own clock, even after retargeting.
+    assert_eq!(lines, [(ally, CastPhase::SelfIncantation)]);
     let check_heal = |mut battle: Battle, recipient: ActorId| -> Result<()> {
         let hp = battle.actor(recipient)?.hp;
-        crate::tests::step_idle(&mut battle, 10)?;
+        let mut responses = Vec::new();
+        for _ in 0..10 {
+            for cue in battle.step(BattleInput::default())?.cues {
+                if let Cue::AidReceived { actor } = cue {
+                    responses.push(actor);
+                }
+            }
+        }
+        assert_eq!(
+            responses,
+            (recipient != caster).then_some(recipient).as_slice()
+        );
         assert_eq!(battle.actor(recipient)?.hp, hp + 30);
         assert_eq!(battle.snapshot().actors[caster.index()].cast_target, None);
         assert_eq!(battle.target(caster), Some(ActorId(1)));
@@ -151,6 +177,10 @@ fn resurrection_keeps_the_fallen_ally_chosen_when_its_scene_opens() -> Result<()
     let mut input = crate::ControlInput::neutral(caster);
     input.cast_target_step = 1;
     let frame = battle.step(input.into())?;
+    assert_eq!(
+        frame.cues.iter().find_map(incantation),
+        Some(CastPhase::Incantation)
+    );
     assert_eq!(
         frame.actors[caster.index()].cast_target,
         Some(crate::CastTarget {
@@ -268,7 +298,7 @@ fn ordinary_and_stored_casts_keep_support_and_opponent_targets_without_repaying(
 fn special_guard_can_cancel_the_retargeted_partys_unfinished_cast() {
     {
         let mut prepared = spell_charge::charged_prepared(Control::Manual, 0);
-        casting_definition(&mut prepared).duration = 30;
+        casting_definition(&mut prepared).duration_override = Some(30);
         casting_definition(&mut prepared).threat = Some(crate::CastingThreat {
             offensive: true,
             element: Some(crate::Element::Water),
@@ -277,7 +307,7 @@ fn special_guard_can_cancel_the_retargeted_partys_unfinished_cast() {
         prepared.actors[2].control = Control::Enemy;
         let mut enemy_cast = prepared.resources.actions.entries[0].as_ref().clone();
 
-        native_cast(&mut enemy_cast).duration = 1;
+        native_cast(&mut enemy_cast).duration_override = Some(1);
         prepared
             .resources
             .actions

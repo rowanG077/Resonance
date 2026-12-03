@@ -33,6 +33,9 @@ enum Origin {
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Approach {
     action: crate::ActionKey,
+    /// The input tick selects the finisher and its reach, even if Over Limit
+    /// expires before the next actor visit.
+    finisher: Option<crate::ActionKey>,
     target: ActorId,
     action_target: Option<ActorId>,
     parameters: ApproachParameters,
@@ -63,6 +66,15 @@ impl Approach {
 }
 
 impl Battle {
+    pub(crate) fn approach_selection(
+        &self,
+        actor: ActorId,
+        command: crate::ActionKey,
+    ) -> Option<crate::ActionKey> {
+        let approach = self.runtime[actor.index()].task().approach()?;
+        (approach.action == command).then_some(approach.finisher.unwrap_or(command))
+    }
+
     pub(crate) fn player_ground_attack(&self, actor: ActorId, action: crate::ActionKey) -> bool {
         self.prepared.actions[action].normal.is_some()
             || self.prepared.technique(actor, action).is_some()
@@ -261,6 +273,7 @@ impl Battle {
             && owner.control == crate::Control::Enemy
             && self.approach_body_gap(actor, target) < parameters.minimum;
         let index = actor.index();
+        let finisher = self.attack_finisher(actor, action);
         self.select_weapon_trail_palette(actor, action);
         self.runtime[index].combo = Default::default();
         if let Some(control) = &mut self.runtime[index].control {
@@ -279,6 +292,7 @@ impl Battle {
             index,
             ActorTask::Approach(Approach {
                 action,
+                finisher,
                 target,
                 action_target,
                 parameters,
@@ -509,7 +523,7 @@ impl Battle {
         approach.retreating |= approach.range_required
             && self.actors[index].control == crate::Control::Enemy
             && gap < approach.parameters.minimum;
-        let in_range = self.approach_in_range(index, approach);
+        let mut in_range = self.approach_in_range(index, approach);
         let enemy = self.actors[index].control == crate::Control::Enemy;
         let walking = enemy
             && approach.range_required
@@ -551,8 +565,18 @@ impl Battle {
                 || policy.position == crate::companion::PositionStrategy::HoldPosition
                     && self.pending_technique(actor) != Some(approach.action))
         {
-            self.cancel_approach(index);
-            return Ok(false);
+            // A pursuer can keep a caster inside its preferred distance forever.
+            // After a failed retreat, allow the spell within its ordinary reach.
+            let [minimum, maximum] = self.selection_range(actor, approach.action);
+            if policy.position == crate::companion::PositionStrategy::HoldPosition
+                || gap >= approach.parameters.minimum
+                || self.prepared.casting(approach.action).is_none()
+                || !(minimum..=maximum).contains(&gap)
+            {
+                self.cancel_approach(index);
+                return Ok(false);
+            }
+            in_range = true;
         }
 
         if walking {
@@ -781,12 +805,14 @@ impl Battle {
                 };
                 request.target = target;
             }
-            self.set_task(index, ActorTask::None);
-            if let Some(reason) = if escape_jump {
+            // Admission still needs the approach's selected action for its TP check.
+            let rejection = if escape_jump {
                 self.jump_action_rejection(request)?
             } else {
                 self.action_rejection(request)?
-            } {
+            };
+            self.set_task(index, ActorTask::None);
+            if let Some(reason) = rejection {
                 cues.push(Cue::Rejected { actor, reason });
                 self.enter_idle(actor);
                 return Ok(true);
@@ -806,7 +832,7 @@ impl Battle {
                 self.runtime[index].control.as_mut().unwrap().attack_target = approach.target;
                 self.runtime[index].combo = Default::default();
             }
-            self.start_admitted_action(request, cues)?;
+            self.start_selected_action(request, approach.finisher, cues)?;
             // A jump normal holds its first swing at the selected height.
             // Direct aerial artes continue their vertical motion on that visit.
             let jump_normal = matches!(approach.origin, Origin::Jump)

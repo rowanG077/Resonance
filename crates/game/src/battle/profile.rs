@@ -40,6 +40,7 @@ pub fn apply(
     actor.reaction.stagger.threshold = profile.stagger_threshold;
     actor.reaction.stagger.duration = profile.stagger_ticks;
     actor.reaction.stun.resistance = profile.stun_resistance;
+    actor.guard.recovery_rule = recoil.guard_recovery();
     actor.guard.reduction = profile.guard_reduction;
     actor.guard.auto_disabled = profile.traits.auto_guard_disabled;
     actor.guard.allow_airborne = profile.traits.flying;

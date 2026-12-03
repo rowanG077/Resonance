@@ -62,6 +62,78 @@ fn battle(control: Control) -> Battle {
     prepared(control).finish().unwrap()
 }
 
+#[test]
+fn hidden_finisher_replaces_the_trained_command_once_and_teaches_a_spell_on_victory() -> Result<()>
+{
+    let mut prepared = prepared(Control::SemiAuto);
+    prepared.actors[1].position[0] = 900.;
+    let actor = ActorId(0);
+    let owner = &mut prepared.actors[0];
+    owner.hp = 15;
+    owner.equipment.max_tp = 200;
+    owner.tp = 200;
+    owner.overlimit = crate::OverLimit::active(1000)?;
+    let actions = &mut prepared.resources.actions;
+    let base = actions.insert(crate::tests::action(6));
+    let mut attack = crate::tests::action(6);
+    attack.tp_cost = 100;
+    let hidden = actions.insert(attack);
+    let spell = actions.insert(crate::tests::cast(1, 40));
+    let setup = &mut prepared.resources.actor_setup[0];
+    setup.techniques = vec![
+        crate::tests::technique(base, 150),
+        crate::tests::technique(hidden, 153),
+        crate::tests::technique(spell, 124),
+    ];
+    setup.techniques[1].capabilities.family = Some(crate::ArteFamily::Finisher);
+    setup.techniques[1].player_range = [0., 2000.];
+    setup.techniques[2].capabilities.spell = true;
+    setup.martial_finishers.push(crate::MartialFinisher {
+        trigger: crate::MartialTrigger::Overlimit {
+            input: TechniqueId(150),
+            uses: 100,
+            condition: resonance_content::battle_rules::FinisherCondition::LowHp {
+                maximum_hp_percent: 15,
+            },
+        },
+        output: hidden,
+        learn_on_victory: Some(TechniqueId(124)),
+    });
+    let mut battle = prepared
+        .with_technique_learning_members(vec![crate::tests::counted_techniques(
+            actor,
+            &[150],
+            &[(150, 100), (153, 0), (124, 0)],
+        )])?
+        .finish()?;
+    assert!(!battle.technique_ready(actor, hidden));
+    let command = ControlInput {
+        assigned_arte: Some(TechniqueId(150)),
+        ..ControlInput::neutral(actor)
+    };
+    // An input on the last active tick keeps its finisher across the approach handoff.
+    let mut expiring = battle.clone();
+    expiring.actors[0].overlimit = crate::OverLimit::active(2)?;
+    expiring.step(command.into())?;
+    step_idle(&mut expiring, 2)?;
+    assert_eq!(expiring.technique_uses(actor, TechniqueId(153)), Some(1));
+    battle.step(command.into())?;
+    step_idle(&mut battle, 20)?;
+    assert_eq!(battle.actors[0].position[0], 0.);
+    assert_eq!(battle.actors[0].tp, 100);
+    assert!(!battle.actors[0].overlimit.is_active());
+    assert_eq!(battle.technique_uses(actor, TechniqueId(153)), Some(1));
+    assert_eq!(battle.technique_uses(actor, TechniqueId(150)), Some(100));
+    battle.actors[0].overlimit = crate::OverLimit::active(1000)?;
+    assert_eq!(battle.attack_finisher(actor, base), None);
+    assert!(!battle.technique_ready(actor, spell));
+    battle.terminal.result = Some(crate::BattleResult::Victory);
+    battle.retire_combat()?;
+    assert!(battle.technique_ready(actor, spell));
+    assert!(!battle.technique_ready(actor, hidden));
+    Ok(())
+}
+
 fn missing_motions() -> ControlMotions {
     let motion = MotionBinding {
         model: ResourceId(7),

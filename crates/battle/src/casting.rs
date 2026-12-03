@@ -24,8 +24,11 @@ pub struct CastReplacement {
 
 #[derive(Debug, Clone, Copy)]
 pub enum CastReplacementTrigger {
-    Chance { one_in: u16 },
-    Overlimit,
+    Chance {
+        one_in: u16,
+    },
+    /// A stored finisher consumes Over Limit when its release starts.
+    SpendOverlimit,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -34,6 +37,18 @@ pub enum CastPhase {
     Started,
     /// Voice timed to finish shortly before casting completes.
     Incantation,
+    /// An ally spell initially aimed at its caster uses a separate recording.
+    SelfIncantation,
+    /// Try a shorter line only if the caster's voice channel is free.
+    FallbackIncantation {
+        /// The longer chant already requested a line for this cast.
+        retry: bool,
+    },
+    /// While an automatic heal has lost its target, the caster may speak once when idle.
+    HealingTargetLost {
+        /// A simultaneous incantation replaces the response on the same channel.
+        chant_due: bool,
+    },
     Chanting,
     Charged,
     Stored,
@@ -57,6 +72,7 @@ pub(crate) fn step(
 ) -> Result<Option<u32>> {
     match run {
         CastingRun::Starting => {
+            let command = sequence.action;
             battle.replace_cast(sequence);
             let ActionExecution::Casting(prepared) = &sequence.definition.execution else {
                 unreachable!("native cast has a casting definition")
@@ -69,7 +85,7 @@ pub(crate) fn step(
                 armor.threshold = threshold;
                 armor.received = 0;
             }
-            let cast = CastRun::new(battle, sequence, Arc::clone(prepared));
+            let cast = CastRun::new(battle, sequence, command, Arc::clone(prepared));
             if cast.definition.chant.is_empty() {
                 battle.model_requests.push(crate::ModelRequest::Common {
                     actor,
@@ -121,6 +137,8 @@ pub struct CastingState {
     pub(crate) previous_spell: Option<crate::ActionKey>,
     /// Prepared action and remaining ticks retained for Spell Save.
     pub(crate) interrupted: Option<(crate::ActionKey, u32)>,
+    /// An unmatched Rhythm press carries over to the caster's next chant.
+    rhythm_presses: u8,
 }
 
 /// The global input visit precedes every actor callback. In particular, an
@@ -148,9 +166,12 @@ pub struct CastingDefinition {
     pub release_voice: Option<crate::Sound>,
     /// Replace the actor's idle hit armor when this cast begins.
     pub armor: Option<u8>,
-    pub duration: u32,
+    /// An authored duration or enemy action time takes precedence over profile + spell.
+    pub duration_override: Option<u32>,
     /// Remaining cast ticks when the incantation begins, including its quiet tail.
     pub incantation_lead: Option<u32>,
+    pub self_incantation_lead: Option<u32>,
+    pub fallback_incantation_lead: Option<u32>,
     /// Ignore casting accelerators and saved progress for an authored fixed clock.
     pub fixed_timing: bool,
     /// Actor timing used by casting skills and Over Limit.
@@ -165,6 +186,14 @@ pub struct CastingDefinition {
     pub hide_primary_weapons: bool,
     pub release: Arc<crate::PreparedSpell>,
     pub threat: Option<CastingThreat>,
+}
+
+impl CastingDefinition {
+    fn duration(&self, profile_ticks: i16) -> u32 {
+        self.duration_override.unwrap_or_else(|| {
+            (i32::from(profile_ticks) + i32::from(self.spell_ticks)).max(0) as u32
+        })
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -189,45 +218,44 @@ pub enum CastReleasePose {
 
 impl Battle {
     fn replace_cast(&mut self, sequence: &mut crate::action::Sequence) {
+        if sequence.unison || self.unison.active() || self.update < self.finisher_ready_at {
+            return;
+        }
         let actor = sequence.actor;
-        let Some(rule) = self.prepared.actor_setup[actor.index()]
-            .cast_replacement
-            .clone()
-        else {
-            return;
-        };
-        if sequence.unison
-            || self.unison.active()
-            || sequence.action != rule.input
-            || self.actors[actor.index()].tp < self.prepared.actions[rule.output].tp_cost
-            || rule
-                .required_uses
-                .iter()
-                .any(|&(arte, minimum)| self.technique_uses(actor, arte).unwrap_or(0) < minimum)
-        {
-            return;
-        }
-        let triggered = match rule.trigger {
-            CastReplacementTrigger::Chance { one_in } => {
-                self.random.next_u16().is_multiple_of(one_in)
+        let owner = &self.actors[actor.index()];
+        for rule in &self.prepared.actor_setup[actor.index()].cast_replacements {
+            if rule.input != sequence.action
+                || owner.tp < self.prepared.actions[rule.output].tp_cost
+                || rule
+                    .required_uses
+                    .iter()
+                    .any(|&(arte, minimum)| self.technique_uses(actor, arte).unwrap_or(0) < minimum)
+            {
+                continue;
             }
-            CastReplacementTrigger::Overlimit => self.actors[actor.index()].overlimit.is_active(),
-        };
-        if !triggered {
-            return;
+            let triggered = match rule.trigger {
+                CastReplacementTrigger::Chance { one_in } => {
+                    self.random.next_u16().is_multiple_of(one_in)
+                }
+                CastReplacementTrigger::SpendOverlimit => owner.overlimit.is_active(),
+            };
+            if !triggered {
+                continue;
+            }
+            sequence.action = rule.output;
+            sequence.tp_action = rule.output;
+            sequence.definition = Arc::clone(&self.prepared.actions[rule.output]);
+            // Admission recorded the base spell. Lock the combo only once it becomes a finisher.
+            if let Some(row) = self.prepared.technique(actor, rule.output)
+                && row.capabilities.family == Some(crate::ArteFamily::Finisher)
+            {
+                self.runtime[actor.index()]
+                    .combo
+                    .record(rule.output, Some(row.capabilities));
+            }
+            self.snapshot_technique_proficiency(actor, rule.output);
+            break;
         }
-        if let Some(pending) = self.runtime[actor.index()]
-            .control
-            .as_mut()
-            .and_then(|control| control.queued_technique.as_mut())
-            .filter(|pending| pending.action == rule.input)
-        {
-            pending.action = rule.output;
-        }
-        sequence.action = rule.output;
-        sequence.tp_action = rule.output;
-        sequence.definition = Arc::clone(&self.prepared.actions[rule.output]);
-        self.snapshot_technique_proficiency(actor, rule.output);
     }
 
     pub(crate) fn advance_cast_recovery_pose(&mut self, actor: ActorId, remaining: u32) {
@@ -395,12 +423,15 @@ enum CastStage {
 /// resident, so interrupting its caster never cancels an already released spell.
 #[derive(Clone)]
 pub(crate) struct CastRun {
+    /// Keep a retryable command in the queue even when the cast becomes a hidden arte.
+    command: crate::ActionKey,
     pub(crate) held: bool,
     pub(crate) remaining: u32,
     support_cursor: Option<crate::ControllerPort>,
-    rhythm_presses: u8,
     feedback_age: u32,
-    incantation_pending: bool,
+    previous_remaining: u32,
+    self_incantation_lead: Option<u32>,
+    chant_requested: bool,
     stage: CastStage,
     definition: Arc<CastingDefinition>,
 }
@@ -469,19 +500,54 @@ impl CastRun {
         }
     }
 
-    fn feedback(&mut self, sequence: &crate::action::Sequence, cues: &mut Vec<Cue>) {
-        if self.incantation_pending
-            && self
-                .definition
-                .incantation_lead
-                .is_some_and(|lead| self.remaining < lead)
+    fn feedback(
+        &mut self,
+        battle: &Battle,
+        sequence: &crate::action::Sequence,
+        cues: &mut Vec<Cue>,
+    ) {
+        // A resumed or accelerated cast may begin after the long line's
+        // lead. Each threshold can trigger once, including across haste steps.
+        let previous = std::mem::replace(&mut self.previous_remaining, self.remaining);
+        let crossed = |lead| self.remaining < lead && lead <= previous;
+        let phase = if let Some(lead) = self.self_incantation_lead {
+            crossed(lead).then_some(CastPhase::SelfIncantation)
+        } else if self.definition.incantation_lead.is_some_and(crossed) {
+            self.chant_requested = true;
+            Some(CastPhase::Incantation)
+        } else if self
+            .definition
+            .fallback_incantation_lead
+            .is_some_and(crossed)
         {
-            self.incantation_pending = false;
+            Some(CastPhase::FallbackIncantation {
+                retry: self.chant_requested,
+            })
+        } else {
+            None
+        };
+        // Observe the selected ally until release, when the spell can
+        // choose a fallback recipient. A due chant supersedes the response.
+        let actor = sequence.actor;
+        let owner = &battle.actors[actor.index()];
+        let target = battle.runtime[actor.index()].support_target;
+        let lost = (!sequence.unison
+            && owner.side == crate::Side::Party
+            && owner.control == crate::Control::Auto
+            && !battle.actors[target.index()].available()
+            && battle
+                .prepared
+                .technique(actor, sequence.action)
+                .is_some_and(|row| row.capabilities.healing))
+        .then_some(CastPhase::HealingTargetLost {
+            chant_due: phase.is_some(),
+        });
+        for phase in lost.into_iter().chain(phase) {
             cues.push(Cue::Casting {
                 source: None,
-                actor: sequence.actor,
+                actor,
                 action: sequence.action,
-                phase: CastPhase::Incantation,
+                phase,
             });
         }
         self.chant_effects(sequence, cues);
@@ -512,18 +578,18 @@ impl CastRun {
         }
     }
 
-    /// Every five physical Attack presses shorten this cast by one update.
-    fn rhythm(&mut self, battle: &Battle, actor: ActorId) {
-        let owner = &battle.actors[actor.index()];
+    /// Every two Attack presses remove one cast tick.
+    fn rhythm(&mut self, battle: &mut Battle, actor: ActorId) {
+        let owner = &mut battle.actors[actor.index()];
         if self.remaining > 0
             && self.definition.release.summon.is_none()
             && owner.side == crate::Side::Party
             && owner.equipment.casting.rhythm
             && battle.cast_inputs[owner.control_slot.index()].attack
         {
-            self.rhythm_presses += 1;
-            if self.rhythm_presses == 5 {
-                self.rhythm_presses = 0;
+            owner.casting_state.rhythm_presses += 1;
+            if owner.casting_state.rhythm_presses == 2 {
+                owner.casting_state.rhythm_presses = 0;
                 self.remaining -= 1;
             }
         }
@@ -532,17 +598,18 @@ impl CastRun {
     pub(crate) fn new(
         battle: &mut Battle,
         sequence: &crate::action::Sequence,
+        command: crate::ActionKey,
         definition: Arc<CastingDefinition>,
     ) -> Self {
+        let actor = sequence.actor;
         let remaining =
             if sequence.unison || definition.fixed_timing || definition.release.summon.is_some() {
                 if sequence.unison {
                     UNISON_CHANT_TICKS
                 } else {
-                    definition.duration.max(1)
+                    definition.duration(definition.profile_ticks).max(1)
                 }
             } else {
-                let actor = sequence.actor;
                 let owner = &battle.actors[actor.index()];
                 let traits = if owner.side == crate::Side::Party {
                     owner.equipment.casting
@@ -553,8 +620,11 @@ impl CastRun {
                 let resumed = memory.interrupted.filter(|&(action, remaining)| {
                     traits.spell_save && action == sequence.action && remaining > 0
                 });
-                let cast_base = battle.runtime[actor.index()].enemy_cast_base_ticks;
-                let profile_ticks = i64::from(cast_base.unwrap_or(definition.profile_ticks));
+                let profile_ticks = battle.runtime[actor.index()]
+                    .enemy_cast_base_ticks
+                    .unwrap_or(definition.profile_ticks);
+                let duration = i64::from(definition.duration(profile_ticks));
+                let profile_ticks = i64::from(profile_ticks);
                 let mut reduction = 0;
                 if owner.overlimit.is_active() {
                     reduction += profile_ticks.div_euclid(2);
@@ -568,9 +638,6 @@ impl CastRun {
                 if traits.reprise && memory.previous_spell == Some(sequence.action) {
                     reduction += profile_ticks.div_euclid(2);
                 }
-                let duration = cast_base.map_or(i64::from(definition.duration), |base| {
-                    (i64::from(base) + i64::from(definition.spell_ticks)).max(0)
-                });
                 let mut duration = duration - reduction;
                 if duration != 0
                     && owner
@@ -589,22 +656,23 @@ impl CastRun {
                 })
                 .max(1)
             };
+        let support_target = (!sequence.unison
+            && battle
+                .prepared
+                .technique(actor, sequence.action)
+                .is_some_and(|row| row.capabilities.target == crate::TechniqueTarget::Ally))
+        .then(|| battle.runtime[actor.index()].support_target);
         Self {
+            command,
             held: false,
             remaining,
-            incantation_pending: definition
-                .incantation_lead
-                .is_some_and(|lead| remaining >= lead),
-            support_cursor: (!sequence.unison
-                && battle
-                    .prepared
-                    .technique(sequence.actor, sequence.action)
-                    .is_some_and(|row| row.capabilities.target == crate::TechniqueTarget::Ally))
-            .then(|| {
-                let target = battle.runtime[sequence.actor.index()].support_target;
-                battle.actors[target.index()].control_slot
-            }),
-            rhythm_presses: 0,
+            previous_remaining: remaining,
+            chant_requested: false,
+            // Moving the cursor later does not change the selected line.
+            self_incantation_lead: definition
+                .self_incantation_lead
+                .filter(|_| support_target == Some(actor)),
+            support_cursor: support_target.map(|target| battle.actors[target.index()].control_slot),
             feedback_age: 0,
             stage: CastStage::Chanting,
             definition,
@@ -667,7 +735,7 @@ impl CastRun {
                 lucky
             }
         };
-        battle.clear_matching_technique_command(actor, requested);
+        battle.clear_matching_technique_command(actor, self.command);
         let owner = &mut battle.actors[actor.index()];
         if lucky && !store {
             cues.push(Cue::ExSkillLabel {
@@ -709,6 +777,8 @@ impl CastRun {
         cues: &mut Vec<Cue>,
     ) -> Result<Progress> {
         let actor = sequence.actor;
+        // An interrupted chant or a stored spell never enters the release pose.
+        battle.ledger.achievements[actor.index()].attacked_or_hit = true;
         match self.release_gesture(battle, actor, sequence.unison) {
             CastReleasePose::Authored(Some(pose)) => {
                 battle.request_pose(actor, Some(pose.motion), pose.playback());
@@ -801,6 +871,9 @@ impl CastRun {
     ) -> Result<Progress> {
         let actor = sequence.actor;
         sequence.target = battle.spell_target(actor, &self.definition.release);
+        if let Some(technique) = battle.prepared.technique(actor, sequence.action) {
+            battle.ledger.achievements[actor.index()].release_spell(technique.element);
+        }
         battle.dispatch_spell(
             actor,
             sequence.action,
@@ -854,10 +927,15 @@ impl CastRun {
             battle.cancel_cast(actor, cues);
             return Ok(Progress::Cancelled);
         }
+        let awaiting_scene = self.remaining == 0
+            && !sequence.unison
+            && self.definition.release.transition_ticks != 0
+            && battle.stored_cast_blocked();
         // A long release pose can outlast scene framing. Finish its first
         // cycle before recovery, without waiting for the independent spell.
         match self.stage {
             CastStage::Chanting => {}
+            CastStage::Learning if awaiting_scene => return Ok(Progress::Casting),
             CastStage::Learning => {
                 self.stage = CastStage::Chanting;
                 return self.begin_release(battle, id, sequence, cues);
@@ -947,7 +1025,7 @@ impl CastRun {
             if !occupied {
                 self.remaining = self.remaining.saturating_sub(1);
             }
-            self.feedback(sequence, cues);
+            self.feedback(battle, sequence, cues);
             return Ok(Progress::Casting);
         }
         let step = battle.cast_inputs[battle.actors[index].control_slot.index()].support_step;
@@ -961,19 +1039,23 @@ impl CastRun {
         }
         let remaining = self.remaining;
         let guard = battle.cast_guard_requested(actor);
-        let delay = battle.cast_delay_requested(actor);
-        let was_held = self.held;
-        self.held = remaining == 0 && (delay || guard && was_held);
-        if remaining == 0 && battle.store_cast_requested(actor, sequence.action)? {
+        // A replacement finisher bypasses both Delay Spell and Spell Charge.
+        let can_charge = remaining == 0
+            && battle
+                .prepared
+                .technique(actor, sequence.action)
+                .is_none_or(|row| row.capabilities.family != Some(crate::ArteFamily::Finisher));
+        self.held = can_charge && (battle.cast_delay_requested(actor) || guard && self.held);
+        if can_charge && battle.store_cast_requested(actor, sequence.action)? {
             return self.commit(battle, id, sequence, true, cues);
         }
-        if remaining == 0 && !self.held && !occupied {
+        if remaining == 0 && !self.held && !occupied && !awaiting_scene {
             return self.commit(battle, id, sequence, false, cues);
         }
         if remaining > 0
             && (guard
                 || battle.has_pending_item(actor)
-                || battle.cast_command_changed(actor, sequence.action)
+                || battle.cast_command_changed(actor, self.command)
                 || battle.special_guard_threat_pending(actor))
         {
             // A circle due on this update outlives the interrupted cast.
@@ -994,7 +1076,7 @@ impl CastRun {
             battle.actors[index].casting_state.power_percent += 1;
         }
         if battle.action_substep.is_none() {
-            self.feedback(sequence, cues);
+            self.feedback(battle, sequence, cues);
         }
         Ok(Progress::Casting)
     }
