@@ -6,7 +6,7 @@ fn offline_restore_preserves_artes_while_user_config_applies_explicit_preference
     let root = asset_root();
     let package = Arc::new(FieldPackage::prepare(
         &root,
-        332,
+        &native_field(&root, 332),
         &mut Default::default(),
         || false,
     )?);
@@ -17,19 +17,23 @@ fn offline_restore_preserves_artes_while_user_config_applies_explicit_preference
     party.settings.preferences.learn_both_arte_paths = true;
     party.settings.preferences.learn_elemental_artes = true;
     party.settings.preferences.battle_rank = 2;
-    party.members[0]
-        .techniques
-        .extend(&data.characters[0].allowed_techniques);
+    let allowed = data.characters[&party.members[0].character]
+        .allowed_techniques
+        .clone();
+    party.members[0].techniques.extend(allowed);
     let mut pruned = party.clone();
     pruned.forget_opposite_path_artes();
-    let opposite = *party.members[0]
+    let opposite = party.members[0]
         .techniques
         .difference(&pruned.members[0].techniques)
         .next()
-        .context("fixture has no opposite-path arte")?;
-    party.members[0].shortcuts[0] = opposite;
-    party.members[0].disabled_techniques.insert(opposite);
-    party.members[0].technique_uses.insert(opposite, 37);
+        .context("fixture has no opposite-path arte")?
+        .clone();
+    party.members[0].shortcuts[0] = Some(opposite.clone());
+    party.members[0]
+        .disabled_techniques
+        .insert(opposite.clone());
+    party.members[0].technique_uses.insert(opposite.clone(), 37);
 
     let mut session = Session::load_prepared(package, Some(checkpoint.clone()), None)?;
     session.field_mut().menu = Some(resonance_game::menu::Menu::new(
@@ -74,7 +78,7 @@ fn offline_restore_preserves_artes_while_user_config_applies_explicit_preference
         assert_eq!(party.settings.preferences.battle_rank, 2);
         assert!(!party.members[0].techniques.contains(&opposite));
         assert!(!party.members[0].disabled_techniques.contains(&opposite));
-        assert_eq!(party.members[0].shortcuts[0], 0);
+        assert_eq!(party.members[0].shortcuts[0], None);
         assert_eq!(party.members[0].technique_uses[&opposite], 37);
     }
     Ok(())
