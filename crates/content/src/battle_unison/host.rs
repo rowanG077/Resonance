@@ -18,7 +18,11 @@ pub struct Host {
 #[serde(deny_unknown_fields)]
 pub struct Prelude {
     pub first_x: f32,
+    /// Signed offset from the first performer to the second.
     pub spacing: f32,
+    /// Reflect only the prelude positions, preserving the two attack roles.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mirrored_scenes: Vec<crate::battle_scene::document::Key>,
     pub camera_eye: [f32; 3],
     pub camera_target: [f32; 3],
     pub color: [u8; 3],
@@ -46,7 +50,7 @@ impl Host {
                 && self.short_weapon_penalty >= 0.
                 && self.restore_height >= 0.
                 && self.windup_rate > 0.
-                && prelude.spacing > 0.
+                && prelude.spacing != 0.
                 && prelude.camera_eye != prelude.camera_target,
             "invalid Unison host metadata"
         );

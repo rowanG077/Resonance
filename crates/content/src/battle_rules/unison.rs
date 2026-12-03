@@ -55,6 +55,9 @@ pub struct Combination {
     pub camera_pitch: f32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub native: Option<NativeFamily>,
+    /// Native participant callbacks when the imported choreography supplies them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution: Option<crate::battle_unison::Execution>,
 }
 impl Unison {
     /// Elemental variants inherit their base arte's placement and recipe identity.
@@ -112,6 +115,13 @@ impl Unison {
                     native.scene != 0 && native.recipe != 0,
                     "invalid native Unison provenance"
                 );
+            }
+            if let Some(execution) = &row.execution {
+                ensure!(
+                    row.native.is_some() && row.participants == 2,
+                    "native Unison callbacks require two participants and a native family"
+                );
+                execution.validate()?;
             }
         }
         Ok(())

@@ -347,7 +347,7 @@ fn decorate(
         }
         attack.events.push((
             attack.end_at,
-            AttackEvent::Sound((resources.sound)(Sound::from(BattleCue::IceImpact))?),
+            AttackEvent::sound((resources.sound)(Sound::from(BattleCue::IceImpact))?),
         ));
         let release = actor.track.and_then(|track| track.release_bone.as_deref());
         let bones = if actor.track.is_some() {
@@ -540,7 +540,7 @@ fn decorate(
     Ok(())
 }
 
-fn projectile(
+pub(super) fn projectile(
     scene: &Scene,
     member: usize,
     rule: usize,
