@@ -124,7 +124,7 @@ pub(super) fn predict(
             .flatten()
             .map(Box::new),
             event: lifecycle.into_event().map(Box::new),
-            cover: battle_cover(&frame, core.transition()),
+            cover: scene_cover(&frame).or_else(|| core.transition().cloned()),
             frame,
             particles,
         }),

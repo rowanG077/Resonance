@@ -759,6 +759,7 @@ impl Artwork {
     pub fn render_transition(
         &mut self,
         frame: Option<&resonance_battle::TransitionFrame>,
+        victory_fade: bool,
         letterbox: u16,
         prediction: Option<TransitionPrediction<'_>>,
         commands: &mut Commands,
@@ -825,6 +826,13 @@ impl Artwork {
             letterbox += (f32::from(next.letterbox) - letterbox) * next.alpha;
         }
         let layer = &mut self.ui.transition;
+        // Technical Smash keeps its own fade over the white victory transition.
+        let depth = if victory_fade {
+            Depth::VictoryFade
+        } else {
+            Depth::Transition
+        };
+        layer.set_depth(depth.value(), commands);
         let mut batch = Batch::default();
         if letterbox != 0. {
             let [left, top, right, bottom] = self.resolution.ui_rect();

@@ -478,7 +478,6 @@ mod tests {
         );
         assert!(batches[COMBO_TEXT].indices.is_empty());
         let smash_depth = hud.combat.layers[TECHNICAL_SMASH].definition.depth;
-        // Technical Smash is drawn above everything up to the victory results.
         assert!(smash_depth > Depth::Results.value());
 
         let mut world = World::new();
@@ -488,6 +487,34 @@ mod tests {
             crate::Resolution::default(),
         );
         queue.apply(&mut world);
+        let cover = resonance_battle::TransitionFrame {
+            color: [255; 3],
+            alpha: 255,
+            wipe: None,
+        };
+        for victory_fade in [false, true, false] {
+            hud.render_transition(
+                Some(&cover),
+                victory_fade,
+                0,
+                None,
+                &mut Commands::new(&mut queue, &world),
+            )?;
+            queue.apply(&mut world);
+            let entity = hud.ui.transition.rendered.as_ref().unwrap().entity;
+            let depth = world
+                .get::<GlobalTransform>(entity)
+                .unwrap()
+                .translation()
+                .z;
+            assert_eq!(depth < smash_depth, victory_fade);
+            assert!(
+                hud.ui
+                    .results
+                    .iter()
+                    .all(|layer| layer.definition.depth < depth)
+            );
+        }
         let party = PartyHudInput {
             characters: &[Character::Lloyd],
             queued_techniques: &[false],
