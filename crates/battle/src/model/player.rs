@@ -340,6 +340,18 @@ impl Models {
         }
     }
 
+    pub(crate) fn entrance_idle(&self, actor: ActorId) -> Option<MotionBinding> {
+        let model = self.models.get(actor.index())?.as_ref()?;
+        let clip = model.definition.idle_motions[0]?;
+        (!model.animation.clock.repeat
+            && model.clip != clip
+            && self.motion_finished_this_update(actor, true))
+        .then_some(MotionBinding {
+            model: model.definition.resource,
+            clip,
+        })
+    }
+
     /// Return control runs before the current update's pose visit.
     pub(crate) fn stop_finished_this_update(&self, actor: ActorId, advance: bool) -> bool {
         let Some(model) = self.models.get(actor.index()).and_then(Option::as_ref) else {
