@@ -660,6 +660,51 @@ fn rheairds_require_ownership_and_permission_and_land_only_on_clear_ground() -> 
 }
 
 #[test]
+fn shoulder_controls_bank_vehicles_when_the_steering_stick_is_centered() -> Result<()> {
+    let terrain = terrain(TerrainSurface::Water);
+    let rules = rules();
+    let context = Context {
+        event_flags: &Default::default(),
+        rheairds_owned: true,
+        landing_clear: true,
+    };
+    let p = parameters();
+    for (mount, step) in [
+        (Mount::Rheairds, p.flight_turn_step),
+        (Mount::Ship, p.ship_turn_step),
+    ] {
+        let mut start = state(mount);
+        start.camera_yaw = PI; // Leave room to turn in either direction without wrapping.
+        for (stick, shoulder, direction) in [
+            ([0., 0.], -1., -1.),
+            ([0., 0.5], 1., 1.),
+            ([-0.5, 0.], 1., -1.),
+        ] {
+            let mut travel = Travel::new(start.clone(), p.clone())?;
+            let input = Input {
+                stick,
+                rotate_camera: shoulder,
+                ..Default::default()
+            };
+            for _ in 0..2 {
+                travel.step(input, &context, &terrain, &rules)?;
+            }
+            assert_eq!(travel.bank(), direction * 2. * step);
+            assert_eq!(travel.camera_turn_input(), travel.bank().trunc());
+            assert!((travel.state.camera_yaw - start.camera_yaw) * direction > 0.);
+            assert_eq!(travel.state.position, start.position);
+
+            for _ in 0..2 {
+                travel.step(Input::default(), &context, &terrain, &rules)?;
+            }
+            assert_eq!(travel.bank(), 0.);
+            assert_eq!(travel.camera_turn_input(), 0.);
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn flight_inertia_is_separate_from_direct_motion_and_turning_caps_speed() -> Result<()> {
     let mut travel = Travel::new(state(Mount::Rheairds), parameters())?;
     let terrain = terrain(TerrainSurface::Water); // Flight can traverse ocean, without a landing response.
