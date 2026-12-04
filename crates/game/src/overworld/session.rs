@@ -65,14 +65,14 @@ struct PendingBattle {
     special: Option<SpecialEncounter>,
 }
 
-struct NoisheDeparture {
+struct FieldDeparture {
     destination: Option<resonance_events::FieldTransition>,
     ticks: u8,
 }
 
-const NOISHE_FADE_STEP: u8 = 8;
+const FIELD_FADE_STEP: u8 = 8;
 // Keep the world black for three updates after the rider fades out.
-const NOISHE_DEPARTURE_TICKS: u8 = u8::MAX.div_ceil(NOISHE_FADE_STEP) + 3;
+const FIELD_DEPARTURE_TICKS: u8 = u8::MAX.div_ceil(FIELD_FADE_STEP) + 3;
 
 const PORTAL_DEPARTURE_SOUND: i16 = 26;
 
@@ -102,7 +102,8 @@ pub struct Session {
     battle: Option<PendingBattle>,
     portal: Option<super::Portal>,
     portal_contact: bool,
-    noishe_departure: Option<NoisheDeparture>,
+    landing_requested: bool,
+    field_departure: Option<FieldDeparture>,
 }
 impl Session {
     pub fn fork_for_prediction(&self, fork: &mut resonance_events::OperationFork) -> Self {
@@ -133,10 +134,11 @@ impl Session {
             }),
             portal: self.portal,
             portal_contact: self.portal_contact,
-            noishe_departure: self
-                .noishe_departure
+            landing_requested: self.landing_requested,
+            field_departure: self
+                .field_departure
                 .as_ref()
-                .map(|departure| NoisheDeparture {
+                .map(|departure| FieldDeparture {
                     destination: departure.destination.as_ref().map(|destination| {
                         resonance_events::FieldTransition {
                             operation: fork.fork(&destination.operation),
@@ -227,7 +229,8 @@ impl Session {
             discovery: None,
             battle: None,
             portal: None,
-            noishe_departure: None,
+            landing_requested: false,
+            field_departure: None,
             portal_contact: false,
         };
         session.refresh_locations()?;
@@ -500,10 +503,10 @@ impl Session {
         session.portal = Some(super::Portal::Arrival { ticks: 0 });
         Ok(session)
     }
-    pub fn noishe_departure_fade(&self) -> Option<u8> {
-        self.noishe_departure
+    pub fn field_departure_fade(&self) -> Option<u8> {
+        self.field_departure
             .as_ref()
-            .map(|departure| departure.ticks.saturating_mul(NOISHE_FADE_STEP))
+            .map(|departure| departure.ticks.saturating_mul(FIELD_FADE_STEP))
     }
 
     pub fn player_has_control(&self) -> bool {
@@ -513,7 +516,7 @@ impl Session {
             && self.active_skit.is_none()
             && self.battle.is_none()
             && self.portal.is_none()
-            && self.noishe_departure.is_none()
+            && self.field_departure.is_none()
             && self.events.world.skit_request.is_none()
             && self.events.world.field_transition.is_none()
             && self.events.world.world_transition.is_none()
@@ -630,12 +633,12 @@ impl Session {
         let mut persistent = self.events.persistent_state()?;
         if self.cinematic.is_none() {
             // The rider is on foot when the blackout interrupts the dismount animation.
-            let mut return_state = if self.noishe_departure.is_some() {
+            let mut return_state = if self.field_departure.is_some() {
                 self.travel.state().clone()
             } else {
                 self.travel.checkpoint()?
             };
-            if return_state.mount.airborne() {
+            if self.field_departure.is_some() || return_state.mount.airborne() {
                 return_state.mount = Mount::Foot;
                 return_state.altitude = return_state.position.map()[2];
             }
@@ -677,7 +680,7 @@ impl Session {
         }
         self.play_time.advance();
         self.events.world.played_ticks = self.play_time.total();
-        if let Some(departure) = &mut self.noishe_departure {
+        if let Some(departure) = &mut self.field_departure {
             self.events.world.tick = self
                 .events
                 .world
@@ -685,7 +688,7 @@ impl Session {
                 .checked_add(1)
                 .context("clock overflow")?;
             departure.ticks += 1;
-            if departure.ticks == NOISHE_DEPARTURE_TICKS {
+            if departure.ticks == FIELD_DEPARTURE_TICKS {
                 self.events.world.field_transition = departure.destination.take();
             }
             // Sample the entrance surface once. The rider stays on that spot
@@ -798,11 +801,20 @@ impl Session {
                             location,
                             direction,
                             ..
-                        } => self.start_event(Contact {
-                            id: location,
-                            direction,
-                            blocked: false,
-                        })?,
+                        } => {
+                            self.start_event(Contact {
+                                id: location,
+                                direction,
+                                blocked: false,
+                            })?;
+                            let landmark = self.locations.definition(location).unwrap();
+                            // A floating destination keeps the party on its Rheairds.
+                            self.landing_requested = self.travel.state().mount == Mount::Rheairds
+                                && !landmark.entry_overrides.iter().any(|entry| {
+                                    entry.direction.is_none()
+                                        && entry.mount == Some(Mount::Rheairds)
+                                });
+                        }
                         Prompt::ChangeWorld { destination } => {
                             self.portal = Some(super::Portal::Departure {
                                 destination,
@@ -928,14 +940,21 @@ impl Session {
         }
         if self.battle.is_none() {
             self.events.step()?;
-            if self.travel.state().mount == Mount::Noishe
-                && self.events.world.field_transition.is_some()
+            if self.events.world.field_transition.is_some()
+                && self.travel.dismount_at_field(
+                    self.landing_requested,
+                    &self.assets.terrain,
+                    &mut cues,
+                )?
             {
-                self.travel.dismount_noishe(&mut cues)?;
-                self.noishe_departure = Some(NoisheDeparture {
+                self.field_departure = Some(FieldDeparture {
                     destination: self.events.world.field_transition.take(),
                     ticks: 0,
                 });
+            }
+            if self.events.player_has_control() {
+                // A landmark's story condition can return without entering a field.
+                self.landing_requested = false;
             }
         }
         Ok(cues)
