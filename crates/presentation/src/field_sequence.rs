@@ -620,7 +620,7 @@ mod tests {
             // The right window pane should show greenery throughout the light animation.
             // Check its area, allowing smoke and small shading differences.
             let green = (125..155)
-                .flat_map(|y| (300..330).map(move |x| (x, y)))
+                .flat_map(|y| (190..220).map(move |x| (x, y)))
                 .filter(|&(x, y)| {
                     let index = (y * image.width as usize + x) * 4;
                     let [r, g, b] = image.rgba[index..index + 3]
