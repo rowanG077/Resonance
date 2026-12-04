@@ -27,7 +27,7 @@ use resonance_content::{
     session::SessionData,
     titles::Key as TitleKey,
 };
-use resonance_events::party::Party;
+use resonance_events::{battle::HuntingSymbol, party::Party};
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::Arc,
@@ -86,7 +86,7 @@ pub struct PreparedGroup {
     pub leader: CharacterKey,
     pub participants: Vec<CharacterKey>,
     pub required_leader: Option<CharacterKey>,
-    pub condition: resonance_content::battle_victory::Condition,
+    pub requirements: resonance_content::battle_victory::Requirements,
     pub selection: resonance_content::battle_victory::SelectionRule,
     pub voice: Sound,
 }
@@ -113,7 +113,7 @@ pub struct Setup {
     pub formation: resonance_content::battle_rules::FormationKey,
     pub formation_count: usize,
     pub formation_drops: Vec<resonance_content::monster::BonusDrops>,
-    pub hunting_symbol: Option<resonance_content::field::document::ModelKey>,
+    pub hunting_symbol: Option<HuntingSymbol>,
     pub style: ResultStyle,
     pub lineups: Option<resonance_content::battle_victory::Lineups>,
     pub fixed_result_view: bool,
@@ -205,6 +205,8 @@ pub struct Results {
     pub grade: i32,
     pub maximum_combo: u16,
     pub combat_ticks: u32,
+    /// Some result translations include the recipient's current name.
+    pub names: BTreeMap<CharacterKey, String>,
     pub notices: Vec<ResultNotice>,
     /// Selected persistent chef while result cooking is available.
     pub cook_prompt: Option<CookPrompt>,
@@ -422,10 +424,18 @@ impl Candidate {
         }
     }
 
+    fn dialogue_font(&self) -> Option<&resonance_content::font::BitmapFont> {
+        self.session
+            .namespace
+            .as_ref()
+            .and_then(resonance_content::font::DialogueArt::active_font)
+    }
+
     pub fn items(&self) -> super::items::Inventory<'_> {
         super::items::Inventory {
             party: &self.party,
             menus: &self.menus,
+            font: self.dialogue_font(),
             roster: &self.menu_actors,
         }
     }
@@ -861,13 +871,17 @@ impl Candidate {
         for enemy in &self.setup.enemies {
             let weakness = battle.ledger().discovered_weaknesses.contains(enemy.actor);
             let resistance = battle.ledger().discovered_resistances.contains(enemy.actor);
-            if weakness || resistance {
+            let scanned = battle.ledger().discovered_scans.contains(enemy.actor);
+            let location = battle.ledger().discovered_locations.contains(enemy.actor);
+            if weakness || resistance || scanned || location {
                 let knowledge = party
                     .monsters
                     .entry(enemy.reward.monster.clone())
                     .or_default();
                 knowledge.weakness_known |= weakness;
                 knowledge.resistance_known |= resistance;
+                knowledge.scanned |= scanned;
+                knowledge.location |= location;
             }
         }
         Ok(party)
@@ -979,11 +993,21 @@ impl Candidate {
                 })
                 .chain(happiness_notices(happiness)),
         );
+        let font = self.dialogue_font();
+        let names = party
+            .members
+            .iter()
+            .map(|member| {
+                Ok((
+                    member.character.clone(),
+                    member.rendered_name(&self.menus, font)?.into_owned(),
+                ))
+            })
+            .collect::<Result<BTreeMap<_, _>>>()?;
         for row in advancement.iter().filter(|row| !row.notices.is_empty()) {
-            let name = party
-                .member(&row.character)
-                .and_then(|member| member.display_name(&self.menus))
-                .unwrap_or(row.character.as_str());
+            let name = names
+                .get(&row.character)
+                .map_or(row.character.as_str(), String::as_str);
             notices.extend(row.notices.iter().map(|technique| ResultNotice::Technique {
                 character: row.character.clone(),
                 name: name.to_owned(),
@@ -1001,6 +1025,7 @@ impl Candidate {
                 });
             }
         }
+        let hard_victories_at_entry = party.battles.hard_victories;
         if party.settings.preferences.battle_rank >= 1 {
             party.battles.hard_victories =
                 party.battles.hard_victories.saturating_add(1).min(9_999);
@@ -1011,7 +1036,8 @@ impl Candidate {
             .first()
             .map(|(id, character)| -> Result<bool> {
                 Ok(self.native_role(character)? == Some(Character::Presea)
-                    && battle.actors()[id.index()].control != resonance_battle::Control::Auto)
+                    && (matches!(self.setup.hunting_symbol, Some(HuntingSymbol::Group(_)))
+                        || battle.actors()[id.index()].control != Control::Auto))
             })
             .transpose()?
             .unwrap_or(false);
@@ -1022,11 +1048,11 @@ impl Candidate {
             &self.menus.title_awards,
             &mut party,
             titles::CompletedBattle {
+                hard_victories_at_entry,
                 roster: &self.setup.actors,
                 actors: battle.actors(),
                 ledger: battle.ledger(),
             },
-            &self.session,
             &self.setup.formation,
             self.setup.level_difference,
         )?);
@@ -1052,16 +1078,14 @@ impl Candidate {
             cook_prompt: match party.cooking_chef_index(&self.menus) {
                 Ok(index) => {
                     let member = &party.members[index];
-                    let name = member
-                        .display_name(&self.menus)
-                        .context("missing result chef name")?;
                     Some(CookPrompt {
                         character: member.character.clone(),
-                        name: name.to_owned(),
+                        name: names[&member.character].clone(),
                     })
                 }
                 Err(_) => None,
             },
+            names,
         };
         self.party = party;
         self.gameplay_random = random;
@@ -1254,7 +1278,11 @@ impl Candidate {
 }
 
 impl resonance_battle::item::Provider for Candidate {
-    fn steal(&mut self, request: resonance_battle::item::StealRequest) -> Result<Option<String>> {
+    fn steal(
+        &mut self,
+        request: resonance_battle::item::StealRequest,
+    ) -> Result<Option<resonance_battle::item::Stolen>> {
+        use resonance_battle::item::Stolen;
         self.item_character(request.user)?;
         let enemy = self
             .setup
@@ -1277,10 +1305,10 @@ impl resonance_battle::item::Provider for Candidate {
             .map(|item| self.menus.item_text(item).map(|text| text.name.clone()))
             .transpose()?;
         let gald = request.gald.then_some(enemy.reward.gald / 10);
-        let description = match (name, gald) {
-            (Some(name), Some(gald)) => format!("{name} + {gald} Gald"),
-            (Some(name), None) => name,
-            (None, Some(gald)) => format!("{gald} Gald"),
+        let stolen = match (name, gald) {
+            (Some(name), Some(gald)) => Stolen::ItemAndGald(name, gald),
+            (Some(name), None) => Stolen::Item(name),
+            (None, Some(gald)) => Stolen::Gald(gald),
             (None, None) => unreachable!(),
         };
         // Capacity affects acquisition, not the successful attempt or depletion.
@@ -1298,7 +1326,7 @@ impl resonance_battle::item::Provider for Candidate {
             .entry(enemy.reward.monster.clone())
             .or_default()
             .steal = true;
-        Ok(Some(description))
+        Ok(Some(stolen))
     }
 
     fn acquire_item(
@@ -1409,7 +1437,7 @@ impl Candidate {
     pub fn victory_context(&self, battle: &Battle) -> Result<victory_selection::Context<'_>> {
         use victory_selection::{Context, Participant};
         let candidate = self;
-        let affinity = affinity_order(&candidate.party, &candidate.session)?;
+        let (affinity, exchange) = affinity_orders(&candidate.party, &candidate.session)?;
         let party = candidate
             .setup
             .actors
@@ -1417,7 +1445,9 @@ impl Candidate {
             .filter(|(id, _)| battle.actors()[id.index()].availability != ActorAvailability::Absent)
             .map(|&(id, ref character)| {
                 let actor = &battle.actors()[id.index()];
-                let rank = affinity.iter().position(|id| id == character).unwrap_or(8);
+                let rank = |order: &[CharacterKey]| {
+                    order.iter().position(|id| id == character).unwrap_or(8) as u8
+                };
                 Ok(Participant {
                     character: character.clone(),
                     native_role: self.native_role(character)?.filter(|_| {
@@ -1428,8 +1458,8 @@ impl Candidate {
                     available: actor.available(),
                     dead: actor.availability == ActorAvailability::Dead,
                     hp_percent: actor.hp_percent() as u8,
-                    close_to_lloyd: rank == 0,
-                    distant_from_lloyd: rank >= 3,
+                    affinity_rank: rank(&affinity),
+                    exchange_rank: rank(&exchange),
                     participation: u32::from(
                         candidate
                             .party
@@ -1449,6 +1479,8 @@ impl Candidate {
             leader: candidate.leader(battle)?.1,
             formation: candidate.setup.formation.clone(),
             party,
+            story: candidate.setup.story,
+            seen: candidate.party.battles.victory_groups,
             colette: candidate.setup.colette_state,
             presea_recovered: candidate.setup.victory_story_flags[1],
             regal_recovered: candidate.setup.victory_story_flags[0],
@@ -1700,25 +1732,69 @@ impl Candidate {
     }
 }
 
-/// Original narrative conditions rank declared native companions; owner keys remain stable.
-fn affinity_order(party: &Party, session: &SessionData) -> Result<Vec<CharacterKey>> {
+/// Both orders start in native role order, independent of formation or catalogue order.
+fn affinity_orders(
+    party: &Party,
+    session: &SessionData,
+) -> Result<(Vec<CharacterKey>, Vec<CharacterKey>)> {
     let catalogue = session.catalogue::<CharacterEntry>()?;
-    let mut order = party
-        .members
-        .iter()
-        .map(|member| Ok((member, catalogue.get(&member.character)?.native_role)))
-        .collect::<Result<Vec<_>>>()?;
-    order.retain(|(_, role)| role.is_some_and(|role| role != Character::Lloyd));
-    order.sort_by_key(|(member, role)| (std::cmp::Reverse(member.affinity), role.map(u8::from)));
-    Ok(order
-        .into_iter()
-        .map(|(member, _)| member.character.clone())
-        .collect())
+    let mut exchange = Vec::new();
+    for member in &party.members {
+        if let Some(role) = catalogue.get(&member.character)?.native_role {
+            exchange.push((role, member));
+        }
+    }
+    exchange.sort_by_key(|&(role, _)| u8::from(role));
+    let mut stable = exchange.clone();
+    stable.sort_by_key(|(_, member)| std::cmp::Reverse(member.affinity));
+
+    // Swap each higher score into place immediately. Lloyd can affect
+    // ties during these swaps, so exclude him only after sorting.
+    for i in 0..exchange.len() {
+        for j in i + 1..exchange.len() {
+            if exchange[i].1.affinity < exchange[j].1.affinity {
+                exchange.swap(i, j);
+            }
+        }
+    }
+    let companions = |order: Vec<(Character, &resonance_events::party::Member)>| {
+        order
+            .into_iter()
+            .filter(|(role, _)| *role != Character::Lloyd)
+            .map(|(_, member)| member.character.clone())
+            .collect()
+    };
+    Ok((companions(stable), companions(exchange)))
 }
 
 #[cfg(test)]
 mod return_tests {
     use super::*;
+
+    #[test]
+    fn victory_affinity_ties_depend_on_exchange_order_before_skipping_lloyd() -> Result<()> {
+        let session = test_support::native_session();
+        let mut party = Party::new(session, Default::default())?;
+        party.members.reverse();
+        let catalogue = session.catalogue::<CharacterEntry>()?;
+        for member in &mut party.members {
+            member.affinity = match catalogue.get(&member.character)?.native_role {
+                Some(Character::Regal | Character::Kratos) => 2,
+                Some(Character::Lloyd | Character::Zelos | Character::Presea) => 1,
+                _ => 0,
+            };
+        }
+        let (stable, exchange) = affinity_orders(&party, session)?;
+        assert_eq!(
+            stable,
+            test_support::formation_keys(session, &[8, 9, 6, 7, 2, 3, 4, 5])?
+        );
+        assert_eq!(
+            exchange,
+            test_support::formation_keys(session, &[8, 9, 7, 6, 2, 3, 4, 5])?
+        );
+        Ok(())
+    }
 
     #[test]
     fn successful_return_fades_on_field_visits_and_preserves_requested_fades() {
