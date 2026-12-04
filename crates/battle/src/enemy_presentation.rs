@@ -416,6 +416,9 @@ impl Battle {
             match event {
                 EntranceCue::Height(height) => actor.position[1] = height,
                 EntranceCue::Vertical(vertical) => actor.movement.vertical = vertical,
+                EntranceCue::AnimationRate(rate) => self
+                    .model_requests
+                    .push(crate::ModelRequest::AnimationRate { actor: id, rate }),
                 EntranceCue::Pose {
                     clip,
                     rate,

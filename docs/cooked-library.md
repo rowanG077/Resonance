@@ -2595,6 +2595,8 @@ update that shows the entering enemy and its equipment. Omitting it shows the
 enemy from the start. Movement and entrance effects continue before the reveal.
 When an entrance shows the HUD, `hide_combat_indicators` hides the target markers
 and Unison gauge until the entrance ends. It defaults to false.
+An `animation_rate` cue changes the speed of the enemy’s current pose. A rate of
+zero holds the pose while the camera and other actors continue moving.
 
 ## Empty assets
 
