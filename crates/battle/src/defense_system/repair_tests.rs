@@ -17,6 +17,8 @@ fn prepared() -> Result<(PreparedBattle, DefenseSystemDefinition)> {
         .collect();
     let definition = DefenseSystemDefinition {
         core: CORE,
+        core_position: [-400., 0., 0.],
+        core_heading: -90.,
         repair: (REPAIR, [200., 0., 0.]),
         repair_heading: -90.,
         orbits: ORBITS.into(),

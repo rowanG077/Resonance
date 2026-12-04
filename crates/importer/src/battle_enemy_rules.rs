@@ -1831,7 +1831,7 @@ fn enemy_entrance(
             }
             entrance["staging"] = json!({"character":1,
                 "party_positions":if duel {vec![[-300.,0.,0.]]} else {vec![[-300.,0.,0.],[-450.,0.,200.],[-450.,0.,100.],[-600.,0.,-200.]]},
-                "enemy_position":[300.,0.,0.],"hide_party_at":if duel {Value::Null} else {json!(330)},
+                "enemy_position":[300.,0.,0.],"enemy_heading":(!duel).then_some(-90.),"hide_party_at":if duel {Value::Null} else {json!(330)},
                 "fallback":(!duel).then_some(fallback),"shots":shots
             });
         }

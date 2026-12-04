@@ -104,20 +104,23 @@ impl PreparedBattle {
         for index in 0..self.actors.len() {
             let target = self.actors[self.targets[index].index()].position;
             let owner = &mut self.actors[index];
-            let direction = crate::distance::normalize(std::array::from_fn(|axis| {
-                target[axis] - owner.position[axis]
-            }));
-            owner.movement.direction = direction;
-            owner.facing_direction = direction;
-            owner.reaction.direction = direction.map(|axis| -axis);
+            face_entry_target(owner, target);
             if let Some(station) = self.resources.actor_setup[index].initial_station() {
                 owner.heading = station.heading;
-            } else {
-                crate::control::face(owner, direction, 0.);
             }
         }
         Ok(self)
     }
+}
+
+fn face_entry_target(owner: &mut crate::Actor, target: [f32; 3]) {
+    let direction = crate::distance::normalize(std::array::from_fn(|axis| {
+        target[axis] - owner.position[axis]
+    }));
+    owner.movement.direction = direction;
+    owner.facing_direction = direction;
+    owner.reaction.direction = direction.map(|axis| -axis);
+    crate::control::snap_heading(owner, direction);
 }
 
 impl Battle {
@@ -144,7 +147,22 @@ impl Battle {
     pub(crate) fn initialize_entry_state(&mut self) -> Result<()> {
         for index in 0..self.actors.len() {
             if self.prepared.actor_setup[index].enemy_decision.is_some() {
-                self.choose_enemy_action(ActorId(index as u8))?;
+                let id = ActorId(index as u8);
+                let previous = self.runtime[index].target;
+                self.choose_enemy_action(id)?;
+                let target = self.runtime[index].target;
+                if self.entry_remaining != 0
+                    && target != previous
+                    && self.prepared.actor_setup[index].initial_station().is_none()
+                    && !self.prepared.defense_system.as_ref().is_some_and(|group| {
+                        id == group.core
+                            || id == group.repair.0
+                            || group.arms.iter().any(|arm| arm.actor == id)
+                    })
+                {
+                    let position = self.actors[target.index()].position;
+                    face_entry_target(&mut self.actors[index], position);
+                }
             }
         }
         for (runtime, setup) in self.runtime.iter_mut().zip(&self.prepared.actor_setup) {

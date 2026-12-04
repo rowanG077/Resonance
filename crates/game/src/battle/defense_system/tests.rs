@@ -173,6 +173,7 @@ fn prepared_defense_system_follows_content_and_rejects_missing_bindings() -> Res
         recipe.repair_sound = 77;
         recipe.messages.automatic = "Prepared repair".into();
         recipe.repair.heading = 27.;
+        recipe.core.heading = -75.;
         recipe.camera_yaw_limits = [145., 190.];
         assets.defense_system = recipe.clone();
         let catalogue = resonance_content::battle_audio::document::Catalogue::capture(
@@ -197,6 +198,16 @@ fn prepared_defense_system_follows_content_and_rejects_missing_bindings() -> Res
                 Ok(())
             },
         )?;
+        assert_eq!(
+            live.core.actors()[core.index()].heading,
+            recipe.core.heading
+        );
+        for arm in native.arms {
+            assert_eq!(
+                live.core.actors()[arm.actor.index()].heading,
+                recipe.core.heading
+            );
+        }
         assert!(selected.sounds.contains(&77));
         assert!(live.feedback.recovery_tint.is_some());
         live.core.suppress_automatic_decisions();
