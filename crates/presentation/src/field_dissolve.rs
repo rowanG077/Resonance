@@ -303,11 +303,13 @@ pub(super) fn field_settings(
 pub(crate) struct Pipeline {
     layout: BindGroupLayoutDescriptor,
     sampler: Sampler,
-    id: CachedRenderPipelineId,
+    dissolve: CachedRenderPipelineId,
+    battle_trail: CachedRenderPipelineId,
 }
 impl Pipeline {
     pub(crate) fn ready(&self, cache: &PipelineCache) -> bool {
-        cache.get_render_pipeline(self.id).is_some()
+        cache.get_render_pipeline(self.dissolve).is_some()
+            && cache.get_render_pipeline(self.battle_trail).is_some()
     }
 }
 fn prepare(
@@ -328,24 +330,38 @@ fn prepare(
             ),
         ),
     );
-    let id = cache.queue_render_pipeline(RenderPipelineDescriptor {
-        label: Some("resonance/dissolve".into()),
-        layout: vec![layout.clone()],
-        vertex: fullscreen.to_vertex_state(),
-        fragment: Some(FragmentState {
-            shader: server.load("embedded://resonance_presentation/field_dissolve.wesl"),
-            targets: vec![Some(ColorTargetState {
-                format: crate::renderer::SCENE_COLOR_FORMAT,
-                blend: Some(BlendState::ALPHA_BLENDING),
-                write_mask: ColorWrites::ALL,
-            })],
+    let shader = server.load("embedded://resonance_presentation/field_dissolve.wesl");
+    let queue = |entry: &'static str, blend| {
+        cache.queue_render_pipeline(RenderPipelineDescriptor {
+            label: Some(entry.into()),
+            layout: vec![layout.clone()],
+            vertex: fullscreen.to_vertex_state(),
+            fragment: Some(FragmentState {
+                shader: shader.clone(),
+                entry_point: Some(entry.into()),
+                targets: vec![Some(ColorTargetState {
+                    format: crate::renderer::SCENE_COLOR_FORMAT,
+                    blend: Some(blend),
+                    write_mask: ColorWrites::ALL,
+                })],
+                ..default()
+            }),
             ..default()
-        }),
-        ..default()
-    });
+        })
+    };
+    let dissolve = queue("dissolve", BlendState::ALPHA_BLENDING);
+    // The next trail sample reads the blended alpha as well as the color.
+    let battle_trail = queue(
+        "battle_trail",
+        BlendState {
+            alpha: BlendState::ALPHA_BLENDING.color,
+            ..BlendState::ALPHA_BLENDING
+        },
+    );
     commands.insert_resource(Pipeline {
         layout,
-        id,
+        dissolve,
+        battle_trail,
         sampler: device.create_sampler(&SamplerDescriptor {
             mag_filter: FilterMode::Linear,
             min_filter: FilterMode::Linear,
@@ -607,7 +623,12 @@ impl SceneHistory {
             }
             return scene.view.clone();
         }
-        let Some(gpu_pipeline) = cache.get_render_pipeline(pipeline.id) else {
+        let id = if feedback.is_some() && !field_feedback {
+            pipeline.battle_trail
+        } else {
+            pipeline.dissolve
+        };
+        let Some(gpu_pipeline) = cache.get_render_pipeline(id) else {
             return if field_feedback {
                 keep(history, scene)
             } else {
