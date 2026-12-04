@@ -208,15 +208,15 @@ fn changed_enemy_families_prepare_their_linked_models_and_actions() -> Result<()
 
 #[test]
 #[ignore = "requires cooked Celsius, Gnome and Sword Dancer encounters; CPU only"]
-fn boss_entrances_show_their_models_on_cue() -> Result<()> {
+fn boss_entrances_show_their_models_and_combat_indicators_on_cue() -> Result<()> {
     use symphonia_constants::MonsterId;
 
     let mut fixture = ColdEncounter::load()?;
     let party = Party::new(&fixture.session, Default::default())?;
-    for (formation, boss, reveal, end) in [
-        (50, MonsterId::Celsius, 240, 570),
-        (49, MonsterId::Gnome, 0, 300),
-        (87, MonsterId::SwordDancer, 0, 360),
+    for (formation, boss, reveal, end, hide_indicators) in [
+        (50, MonsterId::Celsius, 240, 570, true),
+        (49, MonsterId::Gnome, 0, 300, true),
+        (87, MonsterId::SwordDancer, 0, 360, false),
     ] {
         let (_, prepared) = fixture.prepare_formation(&party, formation)?;
         let owner = prepared.results.enemies[0].actor;
@@ -235,6 +235,10 @@ fn boss_entrances_show_their_models_on_cue() -> Result<()> {
                 frame.combat_active,
                 update > end,
                 "{boss:?} update {update}"
+            );
+            assert_eq!(
+                scene.hide_combat_indicators,
+                hide_indicators && update <= end
             );
             assert_eq!(frame.models.len(), frame.actors.len());
             for model in &frame.models {

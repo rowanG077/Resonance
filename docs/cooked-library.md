@@ -2593,6 +2593,8 @@ line; longer numeric arrays wrap across lines.
 For a scripted entrance, `presentation.opening.entrance.reveal_at` sets the first
 update that shows the entering enemy and its equipment. Omitting it shows the
 enemy from the start. Movement and entrance effects continue before the reveal.
+When an entrance shows the HUD, `hide_combat_indicators` hides the target markers
+and Unison gauge until the entrance ends. It defaults to false.
 
 ## Empty assets
 

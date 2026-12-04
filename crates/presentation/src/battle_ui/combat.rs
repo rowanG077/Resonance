@@ -952,6 +952,7 @@ mod tests {
             "canceled escape retains its remaining progress"
         );
         frame.unison_gauge = MAX_UNISON_GAUGE;
+        frame.enemy_presentation = Some(Default::default());
         let ready = draw(&frame)?;
         assert!(ready[0] != charging[0], "meter follows live progress");
         assert!(
@@ -967,6 +968,12 @@ mod tests {
         frame.unison_available = false;
         assert!(draw(&frame)?.iter().all(|batch| batch.indices.is_empty()));
         frame.unison_available = true;
+        frame.enemy_presentation = Some(resonance_battle::EnemyPresentationFrame {
+            hide_combat_indicators: true,
+            ..Default::default()
+        });
+        assert!(draw(&frame)?.iter().all(|batch| batch.indices.is_empty()));
+        frame.enemy_presentation = None;
         frame.enemy_defeat_started = true;
         assert!(
             draw(&frame)?.iter().all(|batch| batch.indices.is_empty()),

@@ -15,6 +15,7 @@ const DISSOLVE_STEP: u8 = 8;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct EnemyPresentationFrame {
+    pub hide_combat_indicators: bool,
     pub hide_party: bool,
     pub hidden_enemy: Option<ActorId>,
     pub hide_hud: bool,
@@ -259,6 +260,7 @@ impl State {
                         .is_some_and(|at| opening.age < at)
                         .then_some(opening.actor);
                     frame.hide_hud = !entrance.show_hud;
+                    frame.hide_combat_indicators = entrance.hide_combat_indicators;
                     frame.letterbox = entrance.letterbox.min(opening.age);
                     frame.flash = opening.flash();
                 }
@@ -686,6 +688,7 @@ mod tests {
             letterbox: 0,
             show_party: false,
             show_hud: false,
+            hide_combat_indicators: false,
             flash: None,
             reveal_at: None,
             launches: vec![],
@@ -962,6 +965,7 @@ mod tests {
             letterbox: 0,
             show_party: true,
             show_hud: true,
+            hide_combat_indicators: true,
             flash: None,
             reveal_at: None,
             launches: vec![(0, 18.), (15, 18.)],
@@ -991,6 +995,7 @@ mod tests {
             let frame = battle.step(BattleInput::default())?;
             let presentation = frame.enemy_presentation.as_ref().unwrap();
             assert!(!presentation.hide_party && !presentation.hide_hud);
+            assert_eq!(presentation.hide_combat_indicators, update <= 300);
             let expected = match update {
                 1 => Some(1000.),
                 41 => Some(1290.),

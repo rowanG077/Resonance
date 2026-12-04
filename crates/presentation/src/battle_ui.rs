@@ -5,6 +5,14 @@ use resonance_battle::{Activity, ActorId, BattleFrame, Character, Side};
 use resonance_content::battle_ui::Art;
 use std::collections::BTreeMap;
 
+fn show_combat_indicators(frame: &BattleFrame) -> bool {
+    frame.recognized_result.is_none()
+        && frame
+            .enemy_presentation
+            .as_ref()
+            .is_none_or(|scene| !scene.hide_combat_indicators)
+}
+
 const CONTROLLER_COLORS: [[u8; 4]; 4] = [
     [128, 64, 64, 255],
     [64, 64, 128, 255],

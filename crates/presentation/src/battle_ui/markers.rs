@@ -170,7 +170,7 @@ impl Markers {
                     );
                 }
             }
-            if frame.recognized_result.is_some() {
+            if !super::show_combat_indicators(frame) {
                 continue;
             }
             let Some(anchor) = markers.target else {
@@ -304,6 +304,16 @@ mod tests {
         let draw = |frame: &BattleFrame, selection, anchors: &[ActorMarkers]| {
             Markers::default().draw(frame, selection, anchors, 0, 0.)
         };
+        frame.enemy_presentation = Some(resonance_battle::EnemyPresentationFrame {
+            hide_combat_indicators: true,
+            ..Default::default()
+        });
+        assert!(
+            draw(&frame, None, &anchors)?
+                .iter()
+                .all(|batch| batch.indices.is_empty())
+        );
+        frame.enemy_presentation = Some(Default::default());
         let all = draw(&frame, None, &anchors)?;
         assert!(
             draw(&frame, None, &[])?
