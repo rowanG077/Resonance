@@ -80,7 +80,7 @@ pub(crate) struct Camera {
     pending_radius: f32,
     /// The last ordinary view used the leader's horizontal zoom and elevated eye.
     tracking_leader: bool,
-    result_tick: u32,
+    result: Option<result::ResultShot>,
     spell: Option<spell::Shot>,
     scene: Option<SpellCamera>,
     distance_override: Option<DistanceOverride>,
@@ -155,7 +155,7 @@ impl crate::Battle {
                 && camera.scene.is_none()
                 && camera.distance_override.is_none()
                 && camera.summon_focus.is_none()
-                && camera.result_tick == 0,
+                && camera.result.is_none(),
             "fixture camera overlaps an active shot"
         );
         ensure!(
@@ -300,7 +300,7 @@ impl Camera {
             base_radius,
             pending_radius: radius,
             tracking_leader,
-            result_tick: 0,
+            result: None,
             spell: None,
             scene: None,
             distance_override: None,

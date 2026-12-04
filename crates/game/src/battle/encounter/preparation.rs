@@ -2449,6 +2449,8 @@ impl Assets {
             formation_count: self.setup.formations()?.len(),
             hunting_symbol: options.hunting_symbol,
             style,
+            lineups: self.lineups.clone(),
+            fixed_result_view: self.stage.fixed_result_view,
             story: options
                 .story
                 .try_into()

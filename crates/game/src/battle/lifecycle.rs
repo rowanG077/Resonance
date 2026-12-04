@@ -512,7 +512,7 @@ impl Lifecycle {
                     Phase::Results { age: 0 }
                 }
                 Phase::Results { age } => {
-                    cues.extend(candidate.result_advancement(age));
+                    cues.extend(candidate.result_advancement(battle, age));
                     let visible = age >= RESULT_FADE_HOLD && battle.advance_transition()?;
                     let next = Phase::Results {
                         age: age.saturating_add(1),

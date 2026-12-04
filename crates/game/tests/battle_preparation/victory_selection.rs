@@ -125,6 +125,8 @@ fn fallen_companion_results_place_speak_and_preserve_party_state() -> Result<()>
     );
     live.retire_combat()?;
     candidate.prepare_results(&mut live)?;
+    assert_eq!(live.actors()[0].position, [70., 0., 0.]);
+    assert_eq!(live.actors()[1].position, [-70., 0., 0.]);
     let leader = &live.actors()[expected_actor.index()];
     assert_eq!(leader.hp, 0);
     assert_eq!(leader.availability, ActorAvailability::Active);
