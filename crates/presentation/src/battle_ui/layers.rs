@@ -13,13 +13,14 @@ pub(super) enum Depth {
     Cutin = 60,
     Notice = 70,
     Recovery = 80,
-    TechnicalSmash = 320,
     Enemies = 90,
     Scan = 232,
     Unison = 140,
     Commands = 190,
     Menus = 200,
     Results = 310,
+    VictoryFade = 315,
+    TechnicalSmash = 320,
     GameOver = 800,
     Transition = 900,
 }
@@ -155,6 +156,18 @@ impl HudLayer {
     pub(super) fn show(&mut self, visible: bool, commands: &mut Commands) {
         if let Some(layer) = &mut self.rendered {
             layer.show(visible, commands);
+        }
+    }
+    pub(super) fn set_depth(&mut self, depth: f32, commands: &mut Commands) {
+        if self.definition.depth != depth {
+            self.definition.depth = depth;
+            if let Some(layer) = &self.rendered {
+                // Battle publication follows transform propagation.
+                let transform = Transform::from_xyz(0., 0., depth);
+                commands
+                    .entity(layer.entity)
+                    .insert((transform, GlobalTransform::from(transform)));
+            }
         }
     }
 }
