@@ -102,6 +102,8 @@ pub struct Setup {
     pub formation_count: usize,
     pub hunting_symbol: Option<u32>,
     pub style: ResultStyle,
+    pub lineups: resonance_content::battle_victory::Lineups,
+    pub fixed_result_view: bool,
     pub story: u32,
     /// Colette's character state, independent of main story progression.
     pub colette_state: ColetteState,
@@ -795,7 +797,7 @@ impl Candidate {
         }
         Ok(party)
     }
-    fn construct_rewards(&mut self, battle: &mut Battle) -> Result<()> {
+    pub(super) fn construct_rewards(&mut self, battle: &mut Battle) -> Result<()> {
         ensure!(
             self.results.is_none()
                 && self.selection.is_some()
@@ -1276,6 +1278,7 @@ impl Candidate {
             .setup
             .actors
             .iter()
+            .filter(|(id, _)| battle.actors()[id.index()].availability != ActorAvailability::Absent)
             .map(|&(id, character)| {
                 let actor = &battle.actors()[id.index()];
                 let rank = affinity.iter().position(|&id| id == character).unwrap_or(8);
@@ -1386,13 +1389,69 @@ impl Candidate {
         Ok(())
     }
 
+    fn result_foreground(&self, battle: &Battle, selection: Selection) -> Result<Vec<ActorId>> {
+        if let Some(id) = selection.group {
+            let group = self
+                .setup
+                .groups
+                .iter()
+                .find(|row| row.id == id)
+                .context("missing selected victory group")?;
+            return group
+                .participants
+                .iter()
+                .map(|character| {
+                    self.setup
+                        .actors
+                        .iter()
+                        .find(|(_, member)| member == character)
+                        .map(|&(actor, _)| actor)
+                        .context("missing victory participant")
+                })
+                .collect();
+        }
+        let results = self.results.as_ref().context("missing victory rewards")?;
+        let mut foreground = vec![selection.actor];
+        for &(actor, character) in &self.setup.actors {
+            let leveled_up = results.notices.iter().any(|notice| match notice {
+                ResultNotice::Level {
+                    character: recipient,
+                    ..
+                } => *recipient == character,
+                _ => false,
+            });
+            if leveled_up
+                && actor != selection.actor
+                && battle.actors()[actor.index()].availability != ActorAvailability::Absent
+            {
+                foreground.push(actor);
+            }
+        }
+        Ok(foreground)
+    }
+
     pub fn prepare_results(&mut self, battle: &mut Battle) -> Result<Vec<Cue>> {
-        let mut cues = Vec::new();
         self.construct_rewards(battle)?;
+        self.stage_results(battle)
+    }
+
+    pub(super) fn stage_results(&mut self, battle: &mut Battle) -> Result<Vec<Cue>> {
+        let mut cues = Vec::new();
         // Award titles before hiding enemies and arranging the result scene.
         battle.hide_result_enemies()?;
         let selection = self.selection.context("unselected result construction")?;
-        battle.arrange_result_actors(selection.actor)?;
+        let foreground = self.result_foreground(battle, selection)?;
+        let solo_variation = if foreground.len() == 1 {
+            self.cosmetic_random.next_u16()
+        } else {
+            0
+        };
+        battle.arrange_result_actors(
+            &foreground,
+            &self.setup.lineups,
+            solo_variation,
+            self.setup.fixed_result_view,
+        )?;
         cues.extend(super::victory::construct_result_actors(
             battle,
             selection.actor,
