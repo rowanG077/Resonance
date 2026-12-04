@@ -797,7 +797,7 @@ impl Candidate {
         }
         Ok(party)
     }
-    pub(super) fn construct_rewards(&mut self, battle: &mut Battle) -> Result<()> {
+    fn construct_rewards(&mut self, battle: &mut Battle) -> Result<()> {
         ensure!(
             self.results.is_none()
                 && self.selection.is_some()
@@ -1432,10 +1432,6 @@ impl Candidate {
 
     pub fn prepare_results(&mut self, battle: &mut Battle) -> Result<Vec<Cue>> {
         self.construct_rewards(battle)?;
-        self.stage_results(battle)
-    }
-
-    pub(super) fn stage_results(&mut self, battle: &mut Battle) -> Result<Vec<Cue>> {
         let mut cues = Vec::new();
         // Award titles before hiding enemies and arranging the result scene.
         battle.hide_result_enemies()?;

@@ -400,7 +400,7 @@ fn result_advancement_stages_level_up_recipients_and_times_their_feedback() -> R
             &mut fixture.candidate,
             &mut display,
         )?;
-        if fixture.battle.phase() == BattlePhase::Results {
+        if fixture.candidate.pending_results().is_some() {
             break;
         }
     }

@@ -364,6 +364,10 @@ fn victory_fades_and_confirmation_keep_the_result_opening_readable() -> Result<(
         )?;
         assert_eq!(frame.outcome.is_some(), visit == 233);
         assert_eq!(fixture.candidate.pending_results().is_some(), visit >= 45);
+        assert_eq!(
+            frame.cues.contains(&resonance_battle::Cue::CombatRetired),
+            visit == 44,
+        );
         if let Some(alpha) = match visit {
             0 => Some(0),
             1 => Some(6),
