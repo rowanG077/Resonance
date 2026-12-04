@@ -181,6 +181,18 @@ impl Scene {
                 .field_leader,
         )
     }
+    fn player_input(
+        &self,
+        mut input: game::Input,
+        menu: resonance_game::field::FieldInput,
+    ) -> game::Input {
+        input.menu = menu;
+        // A skit may start or end between two ticks that share one input sample.
+        if self.session.active_skit.is_some() && self.session.travel.state().mount.airborne() {
+            input.travel.stick = menu.direction;
+        }
+        input
+    }
     fn step(&mut self, input: game::Input) -> Result<()> {
         let previous_tick = self.session.events.tick();
         if let Some(animation) = &self.animation
@@ -340,15 +352,7 @@ pub(super) fn controls(
         physical.merge(&crate::input::PhysicalState::gamepad(pad));
     }
     physical.track_edges(&mut previous_inputs);
-    let direction = physical.movement(map)
-        + Vec2::new(
-            f32::from(physical.down(map, A::OrderRight))
-                - f32::from(physical.down(map, A::OrderLeft)),
-            f32::from(physical.down(map, A::OrderUp))
-                - f32::from(physical.down(map, A::OrderCancel)),
-        );
     let input = &mut controls.0;
-    input.travel.stick = direction.clamp_length_max(1.).to_array();
     input.travel.walk = physical.down(map, A::Walk);
     input.travel.secondary = physical.camera(map).to_array();
     input.travel.throttle = physical.down(map, A::Confirm);
@@ -362,6 +366,20 @@ pub(super) fn controls(
     input.skit |= physical.edge(map, A::Skit);
     input.skip_skit |= physical.edge(map, A::Start);
     input.accelerate_dialogue = input.travel.throttle;
+    let orders = Vec2::new(
+        f32::from(physical.down(map, A::OrderRight)) - f32::from(physical.down(map, A::OrderLeft)),
+        f32::from(physical.down(map, A::OrderUp)) - f32::from(physical.down(map, A::OrderCancel)),
+    );
+    let movement = if session
+        .as_deref()
+        .and_then(|owner| owner.overworld())
+        .is_some_and(|scene| scene.session.travel.state().mount.airborne())
+    {
+        physical.flight_movement(map, &pads)
+    } else {
+        physical.movement(map)
+    };
+    input.travel.stick = (movement + orders).clamp_length_max(1.).to_array();
 }
 #[allow(clippy::too_many_arguments)] // Acknowledge replay input only after the world can consume it.
 fn advance(
@@ -375,8 +393,8 @@ fn advance(
     mut exit: Failures,
 ) {
     let mut input = controls.consume();
-    if owner.as_ref().is_some_and(|s| s.overworld().is_some()) {
-        input.menu = menu_controls.consume();
+    if let Some(scene) = owner.as_ref().and_then(|s| s.overworld()) {
+        input = scene.player_input(input, menu_controls.consume());
     }
     if owner.as_ref().is_some_and(|s| s.audio.is_some()) {
         return;
