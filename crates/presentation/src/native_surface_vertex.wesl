@@ -2,7 +2,7 @@
 // title_surface_vertex.wesl statement for statement, reading the draw record
 // and joint palette of the frame blob instead of Bevy's mesh bindings.
 import resonance_presentation::native_frame::{
-    draws, joints, get_world_from_local, position_world_to_clip, position_world_to_view,
+    view, draws, joints, get_world_from_local, position_world_to_clip, position_world_to_view,
 };
 import resonance_presentation::surface_bindings::surface_data;
 import resonance_presentation::surface_vertex::VertexOutput;
@@ -106,7 +106,15 @@ fn vertex(vertex: Vertex) -> VertexOutput {
     out.world_position = world_from_local * vec4<f32>(vertex.position, 1.0);
     out.position = position_world_to_clip(out.world_position.xyz);
     @if(WORLD_SURFACE)
-    out.world_position.w = -position_world_to_view(out.world_position.xyz).z;
+    {
+        let depth = -position_world_to_view(out.world_position.xyz).z;
+        var shadow_uv = vec2<f32>(-1.0);
+        if (vertex_material.flags & 32u) != 0u && view.shadow_clip_from_world[3].w != 0.0 {
+            let projected = view.shadow_clip_from_world * out.world_position;
+            shadow_uv = projected.xy * vec2<f32>(0.5, -0.5) + vec2<f32>(0.5);
+        }
+        out.world_position = vec4<f32>(shadow_uv, 0.0, depth);
+    }
 
     @if(VERTEX_UVS_A) {
         @if(!WORLD_SURFACE || CLAMP_COLOR) out.uv = vertex.uv;

@@ -105,6 +105,10 @@ impl Default for DistanceFog {
 #[derive(Component, Default)]
 pub(crate) struct Offscreen;
 
+/// An orthographic offscreen camera whose image alpha shadows world terrain.
+#[derive(Component)]
+pub(crate) struct ShadowCamera;
+
 /// A CPU-drawn panel shown over the window (the performance panel, the
 /// developer overlay): the window's output pass draws its image at this
 /// rectangle in physical pixels (x, y, width, height); an empty one hides it.
@@ -391,6 +395,7 @@ pub(crate) struct Frame {
     pub coverage: Vec<u8>,
     pub title_states: Option<Buffer>,
     pub world_states: Option<Buffer>,
+    shadow: Option<(AssetId<Image>, Mat4)>,
     /// Panels and their window rectangles in physical pixels, drawn last in
     /// the window's output pass.
     pub panels: Vec<Panel>,
@@ -404,6 +409,7 @@ impl Frame {
         self.panels.clear();
         self.capture = None;
         self.scene_capture = None;
+        self.shadow = None;
         self.passes.clear();
         self.views.clear();
         self.draws.clear();
@@ -619,6 +625,7 @@ type SceneCamera = (
     &'static Msaa,
     Option<&'static Frustum>,
     Option<&'static crate::anti_aliasing::Smaa>,
+    Has<ShadowCamera>,
 );
 type Draw3d = (
     Entity,
@@ -787,7 +794,10 @@ fn collect_3d(
                             surface.color.as_ref().map(Handle::id),
                             surface.color.as_ref().map(Handle::id),
                             surface.multiply.as_ref().map(Handle::id),
-                            None,
+                            frame
+                                .shadow
+                                .filter(|_| surface.receives_shadow)
+                                .map(|s| s.0),
                         ],
                     },
                     surface.row?,
@@ -1144,7 +1154,7 @@ fn compile(
     let mut refracted = None;
     for index in 0..state.candidates.len() {
         let candidate = state.candidates[index];
-        let Ok((camera, transform, layers, three_d, fog, msaa, frustum, smaa)) =
+        let Ok((camera, transform, layers, three_d, fog, msaa, frustum, smaa, shadow)) =
             cameras.get(candidate.entity)
         else {
             continue;
@@ -1161,6 +1171,9 @@ fn compile(
         let world_from_view = transform.to_matrix();
         let view_from_world = world_from_view.inverse();
         let clip_from_world = camera.clip_from_view() * view_from_world;
+        if shadow && let Some(image) = candidate.offscreen {
+            frame.shadow = Some((image, clip_from_world));
+        }
         state.pending.clear();
         let visible = compiled.views.entry(candidate.entity).or_default();
         if three_d {
