@@ -3,6 +3,7 @@
 struct NativeView {
     clip_from_world: mat4x4<f32>,
     view_from_world: mat4x4<f32>,
+    shadow_clip_from_world: mat4x4<f32>,
 };
 struct NativeFog {
     base_color: vec4<f32>,

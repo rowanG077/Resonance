@@ -14,6 +14,7 @@ mod interpolation;
 mod particles;
 mod preparation;
 mod residency;
+mod shadows;
 pub(crate) use preparation::Inputs;
 pub(crate) use residency::Stats as ResidencyStats;
 pub(crate) mod warm;
@@ -234,6 +235,7 @@ pub(super) fn destination(
 
 pub(super) struct OverworldPlugin;
 pub(super) fn init_renderer_resources(app: &mut App) {
+    shadows::install(app);
     app.init_resource::<Retained>()
         .init_resource::<ResidencyStats>()
         .init_resource::<crate::field_view::Prediction>();
@@ -685,7 +687,9 @@ fn instances(
                             &mut s,
                         );
                     }
-                    records.add(WorldSurface::from(s), &mut materials)
+                    let mut surface = WorldSurface::from(s);
+                    surface.receives_shadow = matches!(model, Model::Tile(..));
+                    records.add(surface, &mut materials)
                 })
                 .collect();
             let root = commands
@@ -711,6 +715,9 @@ fn instances(
                     },
                 ))
                 .id();
+            if model == Model::Actor(200) && flight == Some(0) && index == 0 {
+                commands.entity(root).insert(shadows::LeadCraft);
+            }
             crate::model_asset::instantiate(&mut commands, root, part.scene.clone());
         }
     };
@@ -855,6 +862,9 @@ fn bind(
                             order,
                             bevy::mesh::MeshTag::with_type::<Instance>(0),
                         ));
+                    if matches!(instance.model, Model::Actor(200 | 204..=212)) {
+                        commands.entity(entity).insert(shadows::caster_layers());
+                    }
                     if let Model::Tile(tile, _) = instance.model {
                         let material = part.spec.materials[slot].draw_order;
                         anyhow::ensure!(material < 4096, "world tile draw order exceeds its span");

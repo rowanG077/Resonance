@@ -15,6 +15,7 @@ pub(crate) struct WorldSurface {
     pub fog_color: Vec4,
     pub fog_range: Vec4,
     pub world_fog: bool,
+    pub receives_shadow: bool,
     pub vertex_color: bool,
     pub constant_color: bool,
     pub clamp_color: bool,
@@ -60,6 +61,7 @@ impl From<TitleSurface> for WorldSurface {
             fog_color: surface.fog_color,
             fog_range: surface.fog_range,
             world_fog: false,
+            receives_shadow: false,
             vertex_color: surface.vertex_color,
             constant_color: surface.constant_color,
             clamp_color: surface.clamp_color,
@@ -107,6 +109,7 @@ impl From<&WorldSurface> for WorldUniform {
             alpha_cutoff: f32::from(surface.alpha_cutoff) / 255.,
             flags: u32::from(surface.red_channel)
                 | (u32::from(surface.vertex_color) << 2)
+                | (u32::from(surface.receives_shadow) << 5)
                 | (u32::from(surface.uv_motion != Vec4::ZERO || surface.tint_motion != Vec4::ZERO)
                     << 4),
         }

@@ -2,7 +2,7 @@
 // retain their original shader semantics; padding does not create texture inputs.
 struct VertexOutput {
     @builtin(position) position: vec4<f32>,
-    // XYZ is world position; world surfaces retain view depth in W for fog.
+    // Field surfaces carry world XYZ. World surfaces carry shadow UV in XY and view depth in W.
     @location(0) world_position: vec4<f32>,
     @if(!WORLD_SURFACE)
     @location(1) world_normal: vec3<f32>,

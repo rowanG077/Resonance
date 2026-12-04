@@ -34,6 +34,10 @@ struct SurfaceUniform {
 @group(constants::MATERIAL_BIND_GROUP) @binding(1) var color_sampler: sampler;
 @group(constants::MATERIAL_BIND_GROUP) @binding(2) var multiply_texture: texture_2d<f32>;
 @group(constants::MATERIAL_BIND_GROUP) @binding(3) var multiply_sampler: sampler;
+@if(WORLD_SURFACE)
+@group(constants::MATERIAL_BIND_GROUP) @binding(6) var shadow_texture: texture_2d<f32>;
+@if(WORLD_SURFACE)
+@group(constants::MATERIAL_BIND_GROUP) @binding(7) var shadow_sampler: sampler;
 // The native frame binds both record tables once per frame; draws select a row.
 @if(!WORLD_SURFACE)
 @group(0) @binding(4) var<storage, read> native_title_states: array<SurfaceUniform>;
