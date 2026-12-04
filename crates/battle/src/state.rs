@@ -824,7 +824,8 @@ pub struct BattleFrame {
     /// Captured outgoing scene blended over an event camera/formation change.
     pub event_dissolve: u8,
     pub cues: Vec<Cue>,
-    /// Recognition precedes the shared world visit; results still keep stepping.
+    /// Result presented by the HUD. A victory cover remains provisional
+    /// during the final enemy performance.
     pub recognized_result: Option<BattleResult>,
     /// The party has entered the victory results scene.
     pub victory_results_active: bool,
@@ -1754,6 +1755,9 @@ impl Battle {
                 )
             })
             .collect::<Vec<_>>();
+        // A performance that ends on this visit still allows its released attacks to land.
+        let awaiting_boss =
+            self.victory_pending() && self.enemy_presentation.delays_departure(&self.actors);
         let opening = self.enemy_presentation.opening();
         if self.advance_enemy_presentation(&mut cues)? {
             self.paused_actors.clear();
@@ -1784,7 +1788,9 @@ impl Battle {
         if !self.clock.paused() && !self.unison.active() {
             self.retarget_selected_opponent()?;
         }
-        self.with_command_cues(&mut cues, Self::recognize_update);
+        if !awaiting_boss {
+            self.with_command_cues(&mut cues, Self::recognize_update);
+        }
         self.ledger
             .advance(self.phase() == crate::BattlePhase::Combat);
         if !opening
@@ -1823,6 +1829,7 @@ impl Battle {
             self.advance_timed_hold();
         } else {
             self.advance_gameplay(input, &mut cues, items)?;
+            self.recheck_pending_victory();
         }
         if self.phase() == crate::BattlePhase::Results
             && let Some(camera) = &mut self.camera

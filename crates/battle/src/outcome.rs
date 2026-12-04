@@ -57,6 +57,8 @@ pub(crate) struct Terminal {
     // Complete one camera update when recognizing results. Later ending updates only rebuild
     // matrices.
     pub ordinary_camera_finished: bool,
+    victory_pending: bool,
+    victory_feedback: Option<u64>,
     retired: bool,
     departure: Option<DepartureReason>,
     transition: Option<Transition>,
@@ -64,6 +66,38 @@ pub(crate) struct Terminal {
 }
 
 impl Battle {
+    /// Released attacks and recovery spells can still change the outcome
+    /// during the final enemy's performance.
+    pub fn victory_pending(&self) -> bool {
+        self.terminal.victory_pending
+    }
+
+    fn side_unavailable(&self, side: Side) -> bool {
+        self.actors.iter().any(|actor| actor.side == side)
+            && !self
+                .actors
+                .iter()
+                .any(|actor| actor.side == side && actor.available())
+    }
+
+    pub(crate) fn recheck_pending_victory(&mut self) {
+        if !self.terminal.victory_pending {
+            return;
+        }
+        if !self.side_unavailable(Side::Enemy) {
+            self.enemy_presentation.continue_combat(&self.actors);
+        } else if !self.side_unavailable(Side::Party) {
+            return;
+        }
+        self.terminal.victory_pending = false;
+        self.terminal.result = None;
+        self.terminal.transition = None;
+        self.terminal.ordinary_camera_finished = false;
+        if let Some(generation) = self.terminal.victory_feedback.take() {
+            self.enemy_presentation.cancel_feedback(generation);
+        }
+    }
+
     pub(crate) fn victory_results_active(&self) -> bool {
         self.terminal.retired && self.terminal.result == Some(BattleResult::Victory)
     }
@@ -85,6 +119,13 @@ impl Battle {
     /// Availability determines result eligibility independently of HP and motion completion.
     /// Check before the world update.
     pub fn recognize_result(&mut self) -> Option<BattleResult> {
+        self.recheck_pending_victory();
+        if self.terminal.victory_pending {
+            if self.enemy_presentation.delays_departure(&self.actors) {
+                return None;
+            }
+            self.terminal.victory_pending = false;
+        }
         if self.phase() == crate::BattlePhase::Entry {
             return None;
         }
@@ -94,9 +135,6 @@ impl Battle {
         // Only an active spell transition postpones recognition; a released spell slot alone
         // does not.
         if self.target_selector_active() || self.unison.active() {
-            return None;
-        }
-        if self.enemy_presentation.delays_result(&self.actors) {
             return None;
         }
         if self.terminal.departure.is_none()
@@ -120,28 +158,26 @@ impl Battle {
         {
             self.terminal.departure = Some(DepartureReason::EnemyRetreat);
         }
-        let unavailable = |side| {
-            self.actors.iter().any(|actor| actor.side == side)
-                && self
-                    .actors
-                    .iter()
-                    .filter(|actor| actor.side == side)
-                    .all(|actor| !actor.available())
-        };
-        self.terminal.result = if matches!(
+        let result = if matches!(
             self.terminal.departure,
             Some(DepartureReason::ForcedEscape | DepartureReason::EnemyRetreat)
         ) {
             Some(BattleResult::Escaped)
-        } else if unavailable(Side::Party) {
+        } else if self.side_unavailable(Side::Party) {
             Some(BattleResult::Defeat)
-        } else if unavailable(Side::Enemy) {
+        } else if self.side_unavailable(Side::Enemy) {
             Some(BattleResult::Victory)
         } else if self.terminal.departure == Some(DepartureReason::Escape) {
             Some(BattleResult::Escaped)
         } else {
             None
         };
+        if matches!(result, Some(BattleResult::Defeat | BattleResult::Escaped))
+            && self.enemy_presentation.delays_departure(&self.actors)
+        {
+            return None;
+        }
+        self.terminal.result = result;
         if self.terminal.result.is_some() {
             self.enemy_conversations
                 .finish(&mut self.actors, &mut self.pending_cues);
@@ -161,9 +197,14 @@ impl Battle {
             self.enter_escape();
         }
         if self.terminal.result == Some(BattleResult::Victory) {
-            self.enemy_presentation.victory();
+            self.terminal.victory_pending = self.enemy_presentation.delays_departure(&self.actors);
+            if self.victory_animation_finished() {
+                self.terminal.victory_feedback = Some(self.enemy_presentation.victory());
+            }
         }
-        self.terminal.result
+        self.terminal
+            .result
+            .filter(|_| !self.terminal.victory_pending)
     }
 
     /// Each survivor finishes its own action and returns to idle before celebrating.
@@ -233,14 +274,39 @@ impl Battle {
             })
     }
 
-    /// Retire combat effects and released spells while retaining actor commands, models, voices,
-    /// and random state.
+    /// The white cover pauses for the final enemy's performance. Results take
+    /// ownership on the update following the first fully covered frame.
+    pub fn advance_victory_fade(&mut self) -> Result<bool> {
+        if self.terminal.result != Some(BattleResult::Victory)
+            || self.enemy_presentation.holding()
+            || !self.victory_animation_finished()
+        {
+            return Ok(false);
+        }
+        if self.terminal.victory_feedback.is_none() {
+            self.terminal.victory_feedback = Some(self.enemy_presentation.victory());
+        }
+        Ok(self.advance_transition()? && !self.terminal.victory_pending)
+    }
+
+    /// Retire released combat work and its surviving command owners before
+    /// staging the party. Current poses, velocities and voices continue.
     pub fn retire_combat(&mut self) -> Result<Vec<Cue>> {
         ensure!(
-            self.phase() == BattlePhase::Ending,
+            self.phase() == BattlePhase::Ending && !self.terminal.victory_pending,
             "combat retirement is not pending"
         );
         let mut cues = Vec::new();
+        if self.terminal.result == Some(BattleResult::Victory) {
+            for index in 0..self.actors.len() {
+                if matches!(
+                    self.runtime[index].task(),
+                    ActorTask::Action { .. } | ActorTask::Item(_)
+                ) {
+                    self.interrupt_actor(ActorId(index as u8), &mut cues);
+                }
+            }
+        }
         for (action, _) in std::mem::take(&mut self.volleys) {
             cues.push(Cue::Interrupted { action });
         }
@@ -505,6 +571,7 @@ impl Battle {
     /// Retire live task and weapon ownership before issuing the completed result.
     pub fn finish_result(&mut self) -> Result<BattleFrame> {
         ensure!(!self.ended, "battle outcome was already consumed");
+        ensure!(!self.terminal.victory_pending, "victory is still pending");
         let result = self
             .terminal
             .result
@@ -588,6 +655,7 @@ mod tests {
         )?);
         assert_eq!(battle.recognize_result(), Some(BattleResult::Victory));
         assert!(!battle.victory_animation_finished());
+        battle.begin_transition(TransitionKind::FadeOut, [255; 3], 6)?;
         for _ in 0..40 {
             let mut frame = battle.step(BattleInput::default())?;
             battle.advance_models(&mut frame, BattleClock::Running, true)?;
@@ -597,8 +665,21 @@ mod tests {
                 assert_eq!(defeated.clip, 1);
                 assert!(defeated.finished);
                 assert!(!models.main_motion_observation(ActorId(2)).unwrap().finished);
+                assert!(!battle.advance_victory_fade()?);
+                assert_eq!(battle.transition().unwrap().alpha, 6);
+                assert!(
+                    battle
+                        .snapshot()
+                        .enemy_presentation
+                        .unwrap()
+                        .feedback
+                        .is_some()
+                );
                 return Ok(());
             }
+            assert!(!battle.advance_victory_fade()?);
+            assert_eq!(battle.transition().unwrap().alpha, 0);
+            assert!(battle.snapshot().enemy_presentation.is_none());
         }
         anyhow::bail!("authored defeat performance did not finish")
     }
