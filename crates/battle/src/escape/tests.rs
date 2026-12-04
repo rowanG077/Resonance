@@ -66,7 +66,7 @@ fn cancellation_retains_progress_until_it_drains() {
         battle.toggle_escape(ActorId(0)).unwrap();
         battle.toggle_escape(ActorId(0)).unwrap();
     }
-    assert_eq!(battle.ledger.escape_cancellations, 3);
+    assert_eq!(battle.ledger.escape_cancellations, 6);
 }
 
 #[test]

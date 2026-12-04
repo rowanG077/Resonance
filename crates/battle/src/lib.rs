@@ -1,6 +1,9 @@
 /// Maximum active party size.
 pub const PARTY_CAPACITY: usize = 4;
 
+mod action_scene;
+mod finisher;
+pub use finisher::{MartialFinisher, MartialTrigger};
 mod character;
 pub use character::Character;
 mod difficulty;
@@ -95,9 +98,9 @@ mod prepare;
 mod projectile;
 mod release;
 pub use release::{
-    PreparedSpell, RecoveryEffectPlacement, RecoveryTargets, SpellBenefit, SpellCamera,
-    SpellEffect, SpellEffectPlacement, SpellLaunch, SpellLift, SpellOrigin, SpellPolicy,
-    SpellProjectile, SpellRecovery, SpellStartup, StageTint,
+    PreparedSpell, RecoveryEffectPlacement, RecoveryTargets, SpellBenefit, SpellCamera, SpellCutin,
+    SpellEffect, SpellEffectPath, SpellEffectPlacement, SpellLaunch, SpellLift, SpellOrigin,
+    SpellPolicy, SpellProjectile, SpellRecovery, SpellStartup, StageTint,
 };
 mod action;
 #[cfg(any(test, feature = "test-support"))]
@@ -155,7 +158,7 @@ pub use enemy_decision::{
 pub use geometry::{Body, Collider, HitShape};
 pub use guard::{Activity, Control, Guard, GuardKind, GuardResult, GuardRule};
 pub use knockdown::{HitProtection, Protection, ProtectionMode, Stagger};
-pub use ledger::Ledger;
+pub use ledger::{Ledger, TitleMilestone};
 pub use melee::{MeleeAnchor, MeleeDefinition, MeleeVolume};
 pub use model::{
     ActorShadowFrame, BodySphere, CommonPose, DefeatAppearance, EffectModelAttachment,
@@ -175,7 +178,7 @@ pub use particle::{
 };
 pub use prepare::{
     ActionDefinition, ActionDefinitions, ActionExecution, ActionKey, ActorSetup, OverlimitLink,
-    PreparedBattle, ResourceId, Sound,
+    PeriodicSpell, PreparedBattle, ResourceId, Sound,
 };
 pub use projectile::{
     EffectAppearance, ProjectileBoneDirection, ProjectileContact, ProjectileContactFeedback,

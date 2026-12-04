@@ -39,6 +39,14 @@ pub(crate) fn enemy_choice(action: ActionKey) -> EnemyChoice {
 pub(crate) fn enemy_decision(choices: Vec<EnemyChoice>) -> EnemyDecisionDefinition {
     EnemyDecisionDefinition {
         enemy_id: EnemyId(0),
+        engagement: resonance_content::battle_action::Engagement {
+            nearby: 300.,
+            small_party_limit: 2,
+            normal_capacity: 3,
+            unrestricted_difficulty: 2,
+            unrestricted_capacity: 8,
+            back_row_roll: 100.try_into().unwrap(),
+        },
         disabled_choices: Vec::new(),
         strategy: TargetPolicy::Nearest,
         difficulty: Difficulty::Normal,
@@ -46,6 +54,7 @@ pub(crate) fn enemy_decision(choices: Vec<EnemyChoice>) -> EnemyDecisionDefiniti
         back_row: vec![],
         walk_speed: 2.,
         walk_override: None,
+        cast_override: None,
         behavior: None,
         walk_motion: None,
         run_motion: None,
@@ -340,8 +349,10 @@ pub(crate) fn cast(duration: u32, cost: u16) -> ActionDefinition {
             release_voice: None,
             armor: None,
             incantation_lead: None,
+            self_incantation_lead: None,
+            fallback_incantation_lead: None,
             chant: vec![],
-            duration,
+            duration_override: Some(duration),
             profile_ticks: i16::try_from(duration).unwrap(),
             spell_ticks: 0,
             fixed_timing: false,
@@ -516,7 +527,7 @@ fn native_sounds_follow_action_pauses_and_interruption_without_consuming_rng() {
     let mut prepared = prepared(vec![actor(Side::Party)], 10);
     let sound = Sound::Cue(60);
     attack_mut(Arc::make_mut(&mut prepared.resources.actions.entries[0])).events = [0, 2, 4]
-        .map(|at| (at, AttackEvent::Sound(Some(sound))))
+        .map(|at| (at, AttackEvent::sound(Some(sound))))
         .into();
     let mut battle = prepared.finish().unwrap();
     let random = battle.random.state();
@@ -1430,7 +1441,7 @@ pub(crate) fn counted_techniques(
                 character: learning_owner(),
                 level: 1,
                 balance: 0,
-                story_unlocked: true,
+                angel_progress: 1,
                 current: current.iter().copied().map(crate::TechniqueId).collect(),
                 counts: counts
                     .iter()

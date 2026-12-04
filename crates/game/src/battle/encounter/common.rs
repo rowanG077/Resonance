@@ -414,12 +414,14 @@ impl Common {
         let learned = assets::learned_actions(
             snapshot.library(),
             &rules.techniques,
+            &rules.party,
             owners.iter().map(|(key, _)| key),
         )?;
-        let mut native_scenes: BTreeSet<_> = assets::choreography_keys(snapshot, learned)?
-            .into_iter()
-            .flat_map(BTreeMap::into_values)
-            .collect();
+        let mut native_scenes: BTreeSet<_> =
+            assets::choreography_keys(snapshot, learned.spells, learned.skills, &BTreeMap::new())?
+                .into_iter()
+                .flat_map(BTreeMap::into_values)
+                .collect();
         let mut scene_keys = native_scenes.clone();
         for row in &rules.unison.combinations {
             scene_keys.insert(row.scene.clone());
