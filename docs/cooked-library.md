@@ -2590,6 +2590,10 @@ shadow, effect and overlimit scales default to 1. Timing, damage and other requi
 values remain explicit. Short numeric arrays and timeline entries stay on one
 line; longer numeric arrays wrap across lines.
 
+For a scripted entrance, `presentation.opening.entrance.reveal_at` sets the first
+update that shows the entering enemy and its equipment. Omitting it shows the
+enemy from the start. Movement and entrance effects continue before the reveal.
+
 ## Empty assets
 
 A speech mapping may contain a named silence clock, for example:

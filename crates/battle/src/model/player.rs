@@ -781,11 +781,10 @@ impl Models {
                 continue;
             }
             let visible = actor.availability != crate::ActorAvailability::Absent
-                && !(actor.side == crate::Side::Party
-                    && frame
-                        .enemy_presentation
-                        .as_ref()
-                        .is_some_and(|scene| scene.hide_party))
+                && frame.enemy_presentation.as_ref().is_none_or(|scene| {
+                    scene.hidden_enemy != Some(model.shown.actor)
+                        && !(actor.side == crate::Side::Party && scene.hide_party)
+                })
                 && model.shown.tint[3] != 0
                 && frame
                     .summon

@@ -1699,7 +1699,8 @@ fn enemy_entrance(
             entrance["ticks"] = json!(570);
             entrance["show_party"] = json!(true);
             entrance["show_hud"] = json!(true);
-            entrance["flash"] = json!({"tick":220,"color":[128,128,128],"step":16,"hold":4});
+            entrance["reveal_at"] = json!(240);
+            entrance["flash"] = json!({"tick":220,"color":[255,255,255],"step":16,"hold":4});
             entrance["cues"] = json!([
                 [1,{"height":100.}],[10,{"stage_tint":{"color":[28,28,28],"duration":540,"step":2}}],
                 [10,{"effect":1}],[220,{"shake":{"duration":30,"amplitude":24}}],
