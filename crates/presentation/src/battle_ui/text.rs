@@ -75,6 +75,18 @@ pub(super) fn fit(
     [x, y, width, height]: [f32; 4],
     color: [u8; 4],
 ) -> Result<()> {
+    fit_aspect(batch, font, text, [x, y, width, height], color, 1.)
+}
+
+/// Fit glyphs whose displayed cell width differs from the font's native aspect.
+pub(super) fn fit_aspect(
+    batch: &mut Batch,
+    font: &BitmapFont,
+    text: &str,
+    [x, y, width, height]: [f32; 4],
+    color: [u8; 4],
+    aspect: f32,
+) -> Result<()> {
     let glyphs = text
         .chars()
         .map(|ch| font.glyphs.get(&ch).context("missing HUD glyph"))
@@ -86,15 +98,15 @@ pub(super) fn fit(
         bounds[1] = bounds[1].max(glyph.rect[3] as f32);
         advance += glyph.advance as f32;
     }
-    let scale = (width / bounds[0].max(1.)).min(height / bounds[1]);
+    let scale = (width / (bounds[0] * aspect).max(1.)).min(height / bounds[1]);
     advance = 0.;
     for glyph in glyphs {
         let [u, v, w, h] = glyph.rect.map(|v| v as f32);
         batch.quad(
             [
-                x + advance * scale,
+                x + advance * scale * aspect,
                 y,
-                x + (advance + w) * scale,
+                x + (advance + w) * scale * aspect,
                 y + h * scale,
             ],
             [u, v, u + w, v + h],
