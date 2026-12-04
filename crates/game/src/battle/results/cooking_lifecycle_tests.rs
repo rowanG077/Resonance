@@ -148,6 +148,7 @@ fn result_meal_publishes_once_after_all_recipients_are_ready() -> Result<()> {
                     actor.availability = ActorAvailability::Dead;
                 }
             }
+            actors[2].availability = ActorAvailability::Absent;
             // Combat-only conditions must not become persistent meal effects.
             actors[0].conditions = resonance_battle::conditions::Conditions::new(
                 resonance_battle::conditions::Layers {
@@ -169,7 +170,7 @@ fn result_meal_publishes_once_after_all_recipients_are_ready() -> Result<()> {
         group: None,
         voice: None,
     });
-    candidate.construct_rewards(&mut battle)?;
+    candidate.prepare_results(&mut battle)?;
     assert_eq!(candidate.party.members[0].tp, 20);
     assert_eq!(battle.actors()[chef.index()].tp, 20);
     assert_eq!(
@@ -221,7 +222,14 @@ fn result_meal_publishes_once_after_all_recipients_are_ready() -> Result<()> {
         assert_eq!(actor.hp, i32::from(member.hp));
         assert_eq!(actor.tp, member.tp);
         assert!(actor.hp > 0);
-        assert_eq!(actor.availability, ActorAvailability::Active);
+        assert_eq!(
+            actor.availability,
+            if character == Character::Genis {
+                ActorAvailability::Absent
+            } else {
+                ActorAvailability::Active
+            }
+        );
         assert_eq!(member.ailments, Default::default());
         assert!(member.queued_buffs.contains(&StatBuff::AttackUp));
     }

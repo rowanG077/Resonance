@@ -459,6 +459,7 @@ fn convert(root: &Path, id: u16, name: &str) -> Result<Vec<(String, Vec<u8>)>> {
         yaw_degrees: number(40)?,
         color: color(0x2f8)?,
         camera_pitch_offset: number(0x314)?,
+        fixed_result_view: id == ArenaId::ToizeValleyMine2 as u16,
         layers,
         fade_step: if data[0x2d6] == 0 { 24 } else { data[0x2d6] },
         fog,

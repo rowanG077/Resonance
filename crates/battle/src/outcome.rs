@@ -380,7 +380,9 @@ impl Battle {
             actor.elements.enchantment = None;
         }
         actor.overlimit = overlimit;
-        actor.availability = if hp == 0 {
+        actor.availability = if actor.availability == crate::ActorAvailability::Absent {
+            crate::ActorAvailability::Absent
+        } else if hp == 0 {
             crate::ActorAvailability::Dead
         } else if petrified {
             crate::ActorAvailability::Petrified

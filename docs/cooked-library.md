@@ -2978,6 +2978,16 @@ specifies random sample bits: `{"set":[0]}` requires bit 0 to be one;
 sample tests and correlations, not just the nominal probability. Voice bindings
 are unchanged.
 
+`battle/victory/lineups.json` contains the ground-plane `[x, z]` positions for
+the `two`, `three` and `four` featured characters. Each row has four slots.
+Dialogue participants take the first slots in their listed order. For an ordinary
+celebration the winner goes first, followed by active party members who gained a
+level, in party order. Spectators fill the remaining slots. A single featured
+character stands at the center of a party arc. A missing or malformed lineup
+file uses this arc with the selected speaker at its center in tolerant mode.
+Set `fixed_result_view` in an
+arena's `arena.json` to hold the camera directly in front throughout its zoom.
+
 `battle/defense-system.json` names its four component enemies through the existing
 enemy mapping. `arm_joints` lists the core GLB's four exact joint names in formation
 arm order. A model edit can rename these joints by updating the bindings too;
