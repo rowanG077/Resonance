@@ -126,7 +126,11 @@ impl State {
                         actor.position = *positions.next().expect("prepared entrance positions");
                     }
                 }
-                actors[prepared.actor.index()].position = staging.enemy_position;
+                let enemy = &mut actors[prepared.actor.index()];
+                enemy.position = staging.enemy_position;
+                if let Some(heading) = staging.enemy_heading {
+                    enemy.heading = heading;
+                }
                 anchor = staging.enemy_position;
             }
             Some(Opening {
@@ -361,6 +365,7 @@ impl crate::PreparedBattle {
                             .flatten()
                             .chain(staging.enemy_position.iter())
                             .all(|coordinate| coordinate.is_finite())
+                        && staging.enemy_heading.is_none_or(f32::is_finite)
                         && staging.shots.first().is_some_and(|(at, _)| *at == 0)
                         && staging
                             .shots
@@ -741,6 +746,7 @@ mod tests {
                 character: 1,
                 party_positions: vec![[-300., 0., 0.], [-450., 0., 200.]],
                 enemy_position: [300., 0., 0.],
+                enemy_heading: None,
                 hide_party_at: Some(550),
                 fallback: None,
                 shots: vec![

@@ -53,6 +53,26 @@ fn followers_observe_the_leaders_actual_target() -> Result<()> {
 }
 
 #[test]
+fn enemy_faces_the_party_member_selected_by_its_opening_action() -> Result<()> {
+    let mut second = actor(Side::Party, -400.);
+    second.position[2] = 250.;
+    let mut prepared = crate::tests::prepared(
+        vec![actor(Side::Party, -300.), second, actor(Side::Enemy, 350.)],
+        1,
+    );
+    let mut action = crate::tests::enemy_choice(crate::ActionKey(0));
+    action.target_policy = Some(TargetPolicy::Farthest);
+    prepared.resources.actor_setup[2].enemy_decision =
+        Some(crate::tests::enemy_decision(vec![action]));
+    let prepared = prepared.with_entry_choices(choices(&[TargetPolicy::Nearest; 3]))?;
+    assert_eq!(prepared.targets[2], ActorId(0));
+    let battle = prepared.with_entry().finish()?;
+    assert_eq!(battle.target(ActorId(2)), Some(ActorId(1)));
+    assert!((battle.actors[2].heading + 71.565).abs() < 0.001);
+    Ok(())
+}
+
+#[test]
 fn entry_spread_uses_distinct_opponents() -> Result<()> {
     let actors: Vec<_> = [0., 10., 20., 100., 200., 300.]
         .into_iter()
