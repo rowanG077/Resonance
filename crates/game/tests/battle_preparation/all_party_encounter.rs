@@ -249,6 +249,14 @@ fn boss_entrances_show_their_models_and_combat_indicators_on_cue() -> Result<()>
                     "{boss:?} update {update}, actor {:?}",
                     model.actor
                 );
+                if boss == MonsterId::Gnome && model.actor == owner {
+                    match update {
+                        12..=85 => assert_eq!((model.clip, model.frame), (36, 3.)),
+                        121..=133 => assert_eq!((model.clip, model.frame), (37, 12.)),
+                        134 => assert_eq!(model.clip, 27),
+                        _ => {}
+                    }
+                }
                 if boss == MonsterId::SwordDancer && model.actor == owner {
                     let expected = match update {
                         1..=62 => (24, 1.0),

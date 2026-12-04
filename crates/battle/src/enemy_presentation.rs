@@ -409,6 +409,12 @@ impl Battle {
         let actor = &mut self.actors[id.index()];
         if opening.age == 0 {
             actor.movement.gravity = entrance.gravity;
+            // The movement sequence owns the body pose until its entrance ends.
+            if !entrance.launches.is_empty()
+                && let Some(models) = &mut self.models
+            {
+                models.preserve_pose_through(id, self.update + u64::from(entrance.ticks));
+            }
         }
         for &(age, vertical) in &entrance.launches {
             if age == opening.age {
