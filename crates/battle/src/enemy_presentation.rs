@@ -13,9 +13,10 @@ const DEFEAT_DELAY: u8 = 10;
 const DEFEAT_FEEDBACK_TAIL: u16 = 60;
 const DISSOLVE_STEP: u8 = 8;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct EnemyPresentationFrame {
     pub hide_party: bool,
+    pub hidden_enemy: Option<ActorId>,
     pub hide_hud: bool,
     pub dissolve: u8,
     pub flash: Option<crate::TransitionFrame>,
@@ -236,30 +237,38 @@ impl State {
     }
 
     pub(crate) fn frame(&self) -> Option<EnemyPresentationFrame> {
-        let (hide_party, hide_hud, letterbox) =
-            self.opening
-                .as_ref()
-                .map_or((false, false, 0), |opening| match &opening.definition {
-                    OpeningDefinition::Entrance(entrance) => (
-                        entrance
-                            .staging
-                            .as_ref()
-                            .map_or(!entrance.show_party, |staging| {
-                                staging.hide_party_at.is_some_and(|at| opening.age >= at)
-                            }),
-                        !entrance.show_hud,
-                        entrance.letterbox.min(opening.age),
-                    ),
-                    OpeningDefinition::Voice(_) => (true, true, 0),
-                });
-        (!self.enemies.is_empty()).then_some(EnemyPresentationFrame {
-            hide_party,
-            hide_hud,
+        if self.enemies.is_empty() {
+            return None;
+        }
+        let mut frame = EnemyPresentationFrame {
             dissolve: self.dissolve,
-            flash: self.opening.as_ref().and_then(Opening::flash),
             feedback: self.feedback,
-            letterbox,
-        })
+            ..Default::default()
+        };
+        if let Some(opening) = &self.opening {
+            match &opening.definition {
+                OpeningDefinition::Entrance(entrance) => {
+                    frame.hide_party = entrance
+                        .staging
+                        .as_ref()
+                        .map_or(!entrance.show_party, |staging| {
+                            staging.hide_party_at.is_some_and(|at| opening.age >= at)
+                        });
+                    frame.hidden_enemy = entrance
+                        .reveal_at
+                        .is_some_and(|at| opening.age < at)
+                        .then_some(opening.actor);
+                    frame.hide_hud = !entrance.show_hud;
+                    frame.letterbox = entrance.letterbox.min(opening.age);
+                    frame.flash = opening.flash();
+                }
+                OpeningDefinition::Voice(_) => {
+                    frame.hide_party = true;
+                    frame.hide_hud = true;
+                }
+            }
+        }
+        Some(frame)
     }
 
     fn feedback(&mut self, remaining: u16, limit: u8, alpha: u8) {
@@ -321,6 +330,7 @@ impl crate::PreparedBattle {
                             OpeningDefinition::Entrance(entrance) =>
                                 entrance.ticks > 0
                                     && entrance.ticks < u16::MAX
+                                    && entrance.reveal_at.is_none_or(|at| at <= entrance.ticks)
                                     && entrance.gravity.is_finite()
                                     && entrance.flash.is_none_or(|flash| flash.step != 0),
                         }),
@@ -677,6 +687,7 @@ mod tests {
             show_party: false,
             show_hud: false,
             flash: None,
+            reveal_at: None,
             launches: vec![],
             cues: vec![
                 (25, EntranceCue::Voice(Sound::Stream(2047))),
@@ -952,6 +963,7 @@ mod tests {
             show_party: true,
             show_hud: true,
             flash: None,
+            reveal_at: None,
             launches: vec![(0, 18.), (15, 18.)],
             cues: vec![
                 (1, EntranceCue::Height(1000.)),

@@ -754,14 +754,7 @@ mod tests {
         let mut world = World::new();
         let camera = world.spawn_empty().id();
         let mut queue = bevy::ecs::world::CommandQueue::default();
-        frame.enemy_presentation = Some(resonance_battle::EnemyPresentationFrame {
-            hide_party: false,
-            hide_hud: false,
-            dissolve: 0,
-            flash: None,
-            feedback: None,
-            letterbox: 0,
-        });
+        frame.enemy_presentation = Some(resonance_battle::EnemyPresentationFrame::default());
         frame.summon = Some(resonance_battle::SummonFrame {
             owner: Some(actor),
             age: Some(0),
