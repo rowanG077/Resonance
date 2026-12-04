@@ -794,37 +794,73 @@ fn rheaird_portals_require_progress_and_latch_until_leaving_the_gate() -> Result
 }
 
 #[test]
-fn landing_at_a_field_can_be_cancelled_and_only_grounds_the_return_pose() -> Result<()> {
+fn rheairds_descend_and_zoom_during_field_entry_and_save_a_grounded_return() -> Result<()> {
     let mut session = start(definitions(), vec![])?;
-    let on_foot = session.travel.state().clone();
+    let mut on_foot = session.travel.state().clone();
+    on_foot.altitude = 128.;
+    on_foot.position = on_foot.position.translated([0., 0., on_foot.altitude])?;
+    let mut slope =
+        collision::tests::rectangle(TerrainSurface::Grassland, [-500.; 2], [500.; 2], 0.);
+    for vertex in &mut slope.vertices {
+        vertex[2] = vertex[0] + on_foot.altitude;
+    }
+    Arc::make_mut(&mut session.assets).terrain = Arc::new(collision::Terrain::new(
+        [(on_foot.position.tile(), collision::Mesh::new(&[slope])?)],
+        collision::tests::tables(),
+    )?);
     let mut flight = on_foot.clone();
     flight.mount = Mount::Rheairds;
+    flight.position = on_foot.position.translated([0., 0., 500.])?;
     flight.altitude = 1500.;
     session.travel = Travel::new(flight.clone(), session.assets.movement.clone())?;
-    let landing = Input {
+    let vehicle = Input {
+        cancel: true,
         travel: travel::Input {
             vehicle: true,
             ..Default::default()
         },
         ..Default::default()
     };
-    session.step(landing)?;
+    session.step(vehicle)?;
     assert!(matches!(
         session.prompt(),
         Some(Prompt::Enter { location: 1, .. })
     ));
     assert!(session.checkpoint().is_err());
-    session.step(Input {
-        cancel: true,
-        ..Default::default()
-    })?;
+    session.step(vehicle)?;
     assert!(session.prompt().is_none());
     assert!(session.events.world.field_transition.is_none());
-    session.step(landing)?;
+    assert_eq!(session.travel.state(), &flight);
+    assert_eq!(session.field_departure_fade(), None);
+    session.step(vehicle)?;
+    let throttle = travel::Input {
+        throttle: true,
+        ..Default::default()
+    };
     session.step(Input {
+        travel: throttle,
         confirm: true,
         ..Default::default()
     })?;
+    let mut previous_altitude = flight.altitude;
+    let mounted_distance = session.travel.camera_distance();
+    for tick in 1..=FIELD_DEPARTURE_TICKS {
+        assert!(session.events.world.field_transition.is_none());
+        assert!(!session.player_has_control());
+        session.step(Input {
+            travel: throttle,
+            ..Default::default()
+        })?;
+        assert_eq!(session.travel.state().position, on_foot.position);
+        assert_eq!(session.travel.displayed_mount(), Mount::Rheairds);
+        assert!(session.travel.state().altitude < previous_altitude);
+        previous_altitude = session.travel.state().altitude;
+        assert!(session.travel.camera_distance() < mounted_distance);
+        assert_eq!(
+            session.field_departure_fade(),
+            Some(tick.saturating_mul(FIELD_FADE_STEP))
+        );
+    }
     let request = session
         .events
         .world
@@ -844,8 +880,55 @@ fn landing_at_a_field_can_be_cancelled_and_only_grounds_the_return_pose() -> Res
         );
         assert!(request.operation.is_pending());
     }
-    assert_eq!(session.travel.state(), &flight);
+    // High flight can still be descending when the field takes over.
+    assert!(session.travel.state().altitude > on_foot.altitude);
     assert!(!session.player_has_control());
+    Ok(())
+}
+
+#[test]
+fn rheairds_stay_aloft_at_floating_and_automatic_field_entrances() -> Result<()> {
+    use resonance_content::overworld::{EntryOverride, EntryPlacement};
+
+    for automatic in [false, true] {
+        let mut landmarks = definitions();
+        let landmark = &mut landmarks.worlds[0][0];
+        landmark.automatic = automatic;
+        if !automatic {
+            landmark.entry_overrides.push(EntryOverride {
+                direction: None,
+                mount: Some(Mount::Rheairds),
+                placement: EntryPlacement::LandmarkCenter { height: 500. },
+                heading: None,
+                camera_yaw: None,
+            });
+        }
+        let mut session = start(landmarks, vec![])?;
+        session.travel = Travel::new(state(Mount::Rheairds), parameters())?;
+        let altitude = session.travel.state().altitude;
+        session.step(Input {
+            travel: travel::Input {
+                vehicle: true,
+                ..Default::default()
+            },
+            cancel: true,
+            ..Default::default()
+        })?;
+        if !automatic {
+            assert!(matches!(session.prompt(), Some(Prompt::Enter { .. })));
+            session.step(Input {
+                confirm: true,
+                ..Default::default()
+            })?;
+        }
+        assert_eq!(
+            session.events.world.field_transition.as_ref().unwrap().map,
+            100
+        );
+        assert!(session.field_departure_fade().is_none());
+        assert_eq!(session.travel.state().mount, Mount::Rheairds);
+        assert_eq!(session.travel.state().altitude, altitude);
+    }
     Ok(())
 }
 
@@ -872,7 +955,7 @@ fn entering_a_field_on_noishe_dismounts_during_the_fade_and_returns_on_foot() ->
         ..Default::default()
     })?;
     assert_eq!(session.travel.state().mount, Mount::Noishe);
-    assert_eq!(session.noishe_departure_fade(), None);
+    assert_eq!(session.field_departure_fade(), None);
 
     session.step(Input::default())?;
     let cues = session.step(Input {
@@ -891,7 +974,7 @@ fn entering_a_field_on_noishe_dismounts_during_the_fade_and_returns_on_foot() ->
     let initial_angle = session.camera.angle();
     let on_foot = session.travel.state().clone();
     for fade in (0..=248).step_by(8) {
-        assert_eq!(session.noishe_departure_fade(), Some(fade));
+        assert_eq!(session.field_departure_fade(), Some(fade));
         assert!(session.events.world.field_transition.is_none());
         assert!(!session.player_has_control());
         assert_eq!(session.travel.displayed_mount(), Mount::Noishe);
@@ -916,7 +999,7 @@ fn entering_a_field_on_noishe_dismounts_during_the_fade_and_returns_on_foot() ->
             .for_view(on_foot.alternate_perspective)[0],
     );
     for _ in 0..3 {
-        assert_eq!(session.noishe_departure_fade(), Some(255));
+        assert_eq!(session.field_departure_fade(), Some(255));
         assert!(session.events.world.field_transition.is_none());
         session.step(Input::default())?;
     }
