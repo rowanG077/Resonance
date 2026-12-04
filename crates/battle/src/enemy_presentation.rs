@@ -400,12 +400,29 @@ impl Battle {
         let actor = &mut self.actors[id.index()];
         if opening.age == 0 {
             actor.movement.gravity = entrance.gravity;
-            // The movement sequence owns the body pose until its entrance ends.
-            if !entrance.launches.is_empty()
-                && let Some(models) = &mut self.models
-            {
+            // Entrance cues and motion completion select the pose throughout the shot.
+            if let Some(models) = &mut self.models {
                 models.preserve_pose_through(id, self.update + u64::from(entrance.ticks));
             }
+        }
+        // A movement sequence owns the pose until another cue replaces it.
+        // Otherwise a finished, grounded entrance pose blends back into idle.
+        if entrance.launches.is_empty()
+            && !actor.airborne()
+            && let Some(motion) = self
+                .models
+                .as_ref()
+                .and_then(|models| models.entrance_idle(id))
+        {
+            self.model_requests.push(crate::ModelRequest::Play {
+                actor: id,
+                motion,
+                pose: crate::Pose {
+                    repeat: true,
+                    blend: 15,
+                    ..Default::default()
+                },
+            });
         }
         for &(age, vertical) in &entrance.launches {
             if age == opening.age {
@@ -703,6 +720,15 @@ mod tests {
             launches: vec![],
             cues: vec![
                 (25, EntranceCue::Voice(Sound::Stream(2047))),
+                (
+                    40,
+                    EntranceCue::Pose {
+                        clip: 27,
+                        rate: 0.2,
+                        repeat: false,
+                        blend: 10,
+                    },
+                ),
                 (300, EntranceCue::Dissolve),
                 (320, EntranceCue::PartyVoice(Sound::Stream(2048))),
                 (320, EntranceCue::PartyActiveExpression),
@@ -781,13 +807,18 @@ mod tests {
         }])?
         .with_entry()
         .finish()?;
-        let definitions = [[7, 9, 0, 0], [4, 6, 0, 0], [8, 5, 0, 0]]
-            .map(|expression| {
-                let mut model = crate::tests::model_definition(0, [(0, 60.)]);
-                model.active_expression = expression;
-                Some(std::sync::Arc::new(model))
-            })
-            .into();
+        let definitions = [
+            ([7, 9, 0, 0], None),
+            ([4, 6, 0, 0], None),
+            ([8, 5, 0, 0], Some(0)),
+        ]
+        .map(|(expression, idle)| {
+            let mut model = crate::tests::model_definition(0, [(0, 60.), (27, 60.)]);
+            model.idle_motions[0] = idle;
+            model.active_expression = expression;
+            Some(std::sync::Arc::new(model))
+        })
+        .into();
         battle.set_models(crate::Models::new(
             battle.actors(),
             definitions,
@@ -803,6 +834,12 @@ mod tests {
         for update in 1..=716 {
             let mut frame = battle.step(BattleInput::default())?;
             battle.advance_models(&mut frame, crate::BattleClock::Running, true)?;
+            match update {
+                349 => assert_eq!(frame.models[2].clip, 27),
+                350..=365 => assert_eq!((frame.models[2].clip, frame.models[2].frame), (0, 0.)),
+                366 => assert_eq!((frame.models[2].clip, frame.models[2].frame), (0, 0.5)),
+                _ => {}
+            }
             if update == 320 || update == 530 {
                 assert_eq!(frame.models[0].texture_layers, [0; 4]);
                 assert_eq!(frame.models[1].texture_layers, [4, 6, 0, 0]);
