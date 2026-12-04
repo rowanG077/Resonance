@@ -383,10 +383,13 @@ impl EventRuntime {
         Ok(())
     }
     pub fn player_has_control(&self) -> bool {
+        self.field_is_interactive() && !self.world.ring.blocks_control()
+    }
+
+    fn field_is_interactive(&self) -> bool {
         // The field supervisor keeps running during exploration. Free control
         // depends on event ownership, not whether the VM has any live stacks.
         !self.failed
-            && !self.world.ring.blocks_control()
             && self.world.input_enabled
             && !self.world.mapped_input_disabled
             && self.world.battle_request.is_none()
@@ -525,7 +528,12 @@ impl EventRuntime {
 
     /// Enemy contact invokes its configured interaction and supplies the symbol ID.
     pub fn contact_enemy(&mut self, actor: i32) -> Result<bool> {
-        if self.world.enemy_encounter_cooldown != 0 {
+        // A ring cast can own the player's pose while the field still accepts encounters.
+        if self.world.enemy_encounter_cooldown != 0
+            || self.world.blocked_by_movie()
+            || !self.field_is_interactive()
+            || self.field_control_in_transition()
+        {
             return Ok(false);
         }
         let Some(enemy) = self.world.actors.get(&actor).and_then(|a| a.enemy.as_ref()) else {
