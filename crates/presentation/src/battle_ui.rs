@@ -362,6 +362,7 @@ impl Artwork {
                     LayerDefinition::new(prompt_image, input_atlas.size, Depth::Results)
                         .offset_depth(2.),
                 ),
+                make(solid(Depth::Results).offset_depth(2.)),
             ],
             portraits: palette.layers(portraits, materials),
             petrified_portraits: palette.layers(petrified_portraits, materials),

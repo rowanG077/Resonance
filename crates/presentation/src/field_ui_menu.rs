@@ -1058,15 +1058,15 @@ impl MenuArtwork {
 
     pub(crate) fn render_battle_results_panel(
         &mut self,
-        offsets: impl Iterator<Item = f32>,
+        panels: impl Iterator<Item = [f32; 4]>,
         font: &BitmapFont,
         dialogue: &DialogueArt,
         preferences: &resonance_content::menu_data::CustomizeSettings,
         commands: &mut Commands,
     ) -> Result<()> {
         let mut draw = self.begin_drawing(font, dialogue, Some(preferences), 0)?;
-        for offset in offsets {
-            draw.colored_frame([96. + offset, 351., 520., 39.], false, draw.popup_color())?;
+        for panel in panels {
+            draw.colored_frame(panel, false, draw.popup_color())?;
         }
         let mut batches = draw.batches;
         // Results already use the 480-row overlay canvas. Undo the menu's
