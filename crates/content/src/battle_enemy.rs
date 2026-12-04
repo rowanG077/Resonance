@@ -106,6 +106,9 @@ pub struct Entrance {
     pub ticks: u16,
     pub gravity: f32,
     pub flash: Option<EntranceFlash>,
+    /// Displayed update when the entering enemy first becomes visible.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reveal_at: Option<u16>,
     /// Vertical impulses applied before movement, indexed by actor age.
     pub launches: Vec<(u16, f32)>,
     /// Presentation cues run after movement, indexed by the displayed update.

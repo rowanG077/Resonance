@@ -207,6 +207,54 @@ fn changed_enemy_families_prepare_their_linked_models_and_actions() -> Result<()
 }
 
 #[test]
+#[ignore = "requires cooked Celsius, Gnome and Sword Dancer encounters; CPU only"]
+fn boss_entrances_show_their_models_on_cue() -> Result<()> {
+    use symphonia_constants::MonsterId;
+
+    let mut fixture = ColdEncounter::load()?;
+    let party = Party::new(&fixture.session, Default::default())?;
+    for (formation, boss, reveal, end) in [
+        (50, MonsterId::Celsius, 240, 570),
+        (49, MonsterId::Gnome, 0, 300),
+        (87, MonsterId::SwordDancer, 0, 360),
+    ] {
+        let (_, prepared) = fixture.prepare_formation(&party, formation)?;
+        let owner = prepared.results.enemies[0].actor;
+        assert_eq!(prepared.results.enemies[0].reward.monster, boss.raw());
+        let mut battle = prepared.core;
+        let mut frame = battle.publish(Vec::new());
+        for update in 0..=end + 1 {
+            if update > 0 {
+                frame = battle.step(BattleInput::default())?;
+            }
+            let clock = frame.clock;
+            battle.advance_models(&mut frame, clock, false)?;
+            let scene = frame.enemy_presentation.as_ref().unwrap();
+            assert!(!scene.hide_party && !scene.hide_hud);
+            assert_eq!(
+                frame.combat_active,
+                update > end,
+                "{boss:?} update {update}"
+            );
+            assert_eq!(frame.models.len(), frame.actors.len());
+            for model in &frame.models {
+                assert_eq!(
+                    model.visible,
+                    model.actor != owner || update >= reveal,
+                    "{boss:?} update {update}, actor {:?}",
+                    model.actor
+                );
+            }
+            if boss == MonsterId::Celsius && update == reveal {
+                let flash = scene.flash.as_ref().unwrap();
+                assert_eq!((flash.color, flash.alpha), ([255; 3], 255));
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
 #[ignore = "requires current Volt body and carried-model publications; CPU only"]
 fn volt_body_and_corona_animate_in_prepared_encounter() -> Result<()> {
     let mut fixture = ColdEncounter::load()?;
