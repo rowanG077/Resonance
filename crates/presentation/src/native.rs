@@ -457,6 +457,7 @@ struct State {
     order: Vec<u32>,
     /// This frame's visible draw entities, in query order.
     visible3d: Vec<Entity>,
+    shadow3d: Vec<Entity>,
     visible2d: Vec<Entity>,
 }
 /// The entities visible to each compiled camera, including draws whose
@@ -632,7 +633,6 @@ type Draw3d = (
     Entity,
     &'static Mesh3d,
     &'static GlobalTransform,
-    &'static InheritedVisibility,
     Option<&'static RenderLayers>,
     Option<&'static DrawOrder>,
     (
@@ -695,6 +695,8 @@ struct Content<'w, 's> {
     /// Narrow views of the same entities, to find the few visible ones without
     /// fetching every draw's components once per camera.
     visible3d: Query<'w, 's, (Entity, &'static InheritedVisibility), With<Mesh3d>>,
+    layered3d:
+        Query<'w, 's, (Entity, &'static InheritedVisibility, &'static RenderLayers), With<Mesh3d>>,
     visible2d: Query<'w, 's, (Entity, &'static InheritedVisibility), Draw2dFilter>,
     skins: Query<'w, 's, Ref<'static, SkinnedMesh>>,
     geometry: Query<'w, 's, &'static GeometryData>,
@@ -728,22 +730,39 @@ fn intern(materials: &mut HashMap<Material, u32>, frame: &mut Frame, material: M
     index
 }
 
+struct View3d<'a> {
+    layers: &'a RenderLayers,
+    frustum: Option<&'a Frustum>,
+    depth_origin: f32,
+    shadow: bool,
+}
+
 /// Collect and order visible scene draws; mesh-center depths are resolved later.
 fn collect_3d(
     state: &mut State,
     frame: &mut Frame,
     content: &mut Content,
-    layers: &RenderLayers,
-    frustum: Option<&Frustum>,
-    origin: f32,
+    view: View3d<'_>,
     visible: &mut Vec<Entity>,
 ) -> &'static str {
     let mut unsupported = "";
+    // Terrain has no explicit layers. Skip its mesh draws when collecting the
+    // handful of actors on the shadow camera's private layer.
+    let candidates = if view.shadow && !view.layers.intersects(&RenderLayers::default()) {
+        state.shadow3d.clear();
+        state.shadow3d.extend(content.layered3d.iter().filter_map(
+            |(entity, visibility, layers)| {
+                (visibility.get() && view.layers.intersects(layers)).then_some(entity)
+            },
+        ));
+        &state.shadow3d
+    } else {
+        &state.visible3d
+    };
     for (
         entity,
         mesh,
         transform,
-        inherited,
         draw_layers,
         order,
         (title, world, glow, water, sample),
@@ -752,16 +771,16 @@ fn collect_3d(
         tag,
         aabb,
         (no_culling, morphed),
-    ) in content
-        .draws3d
-        .iter_many(&state.visible3d)
-        .filter_map(Result::ok)
+    ) in content.draws3d.iter_many(candidates).filter_map(Result::ok)
     {
-        if !inherited.get() || !layers.intersects(draw_layers.unwrap_or(&RenderLayers::layer(0))) {
+        if !view
+            .layers
+            .intersects(draw_layers.unwrap_or(&RenderLayers::layer(0)))
+        {
             continue;
         }
         let model = transform.affine();
-        if let (false, Some(aabb), Some(frustum)) = (no_culling, aabb, frustum) {
+        if let (false, Some(aabb), Some(frustum)) = (no_culling, aabb, view.frustum) {
             let sphere = Sphere {
                 center: model.transform_point3a(aabb.center),
                 radius: transform.radius_vec3a(aabb.half_extents),
@@ -877,7 +896,7 @@ fn collect_3d(
         if pending.order.is_some()
             || frame.materials[pending.material as usize].phase() != Phase::Scene
         {
-            pending.depth = origin + rank as f32;
+            pending.depth = view.depth_origin + rank as f32;
         }
     }
     unsupported
@@ -1182,9 +1201,12 @@ fn compile(
                 state,
                 &mut frame,
                 &mut content,
-                &layers,
-                frustum,
-                view_from_world.row(2).w,
+                View3d {
+                    layers: &layers,
+                    frustum,
+                    depth_origin: view_from_world.row(2).w,
+                    shadow,
+                },
                 visible,
             );
             if !issue.is_empty() {
