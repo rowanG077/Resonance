@@ -135,6 +135,9 @@ pub struct EntranceStaging {
     /// The speaker, followed by the remaining party members in formation order.
     pub party_positions: Vec<[f32; 3]>,
     pub enemy_position: [f32; 3],
+    /// Override the enemy's combat heading for this dialogue setup.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enemy_heading: Option<f32>,
     pub hide_party_at: Option<u16>,
     /// A short introduction when the conversation's party speaker is absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
