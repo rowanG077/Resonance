@@ -495,16 +495,7 @@ impl Artwork {
         let batches = self.draw_notices(frame, party, fraction)?;
         for (index, (layer, batch)) in self.ui.notice.iter_mut().zip(batches).enumerate() {
             let depth = layer_depth(index, self.notices.newest, self.results.is_some());
-            if layer.definition.depth != depth {
-                layer.definition.depth = depth;
-                if let Some(rendered) = &layer.rendered {
-                    // Battle publication follows transform propagation.
-                    let transform = Transform::from_xyz(0., 0., depth);
-                    commands
-                        .entity(rendered.entity)
-                        .insert((transform, GlobalTransform::from(transform)));
-                }
-            }
+            layer.set_depth(depth, commands);
             layer.upload(batch, commands)?;
         }
         Ok(())
