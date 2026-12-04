@@ -1,7 +1,10 @@
 //! Weak voice views; active scenes, recent encounters and startup own the PCM.
 use super::Clip;
-use anyhow::Result;
-use resonance_content::field_audio::{Voice as Metadata, document::Voice, speech::Source};
+use anyhow::{Context, Result};
+use resonance_content::{
+    field_audio::{Voice as Metadata, speech::Source},
+    sound::Definition as Sound,
+};
 use std::{
     collections::BTreeMap,
     sync::{Arc, Weak},
@@ -23,19 +26,20 @@ pub(super) struct Cache {
 impl Cache {
     pub(super) fn prepare(
         &mut self,
-        voice: &Voice,
+        voice: &Sound,
         read: &mut impl FnMut(&str, usize) -> Result<Arc<[u8]>>,
     ) -> Result<Arc<Clip>> {
-        let path = match &voice.source {
+        let (source, sample_rate) = voice.voice().context("sound is not a recorded voice")?;
+        let path = match source {
             Source::Silence { silence, .. } => {
-                return Ok(Arc::new(Clip::silence(*silence, voice.sample_rate)?));
+                return Ok(Arc::new(Clip::silence(*silence, sample_rate)?));
             }
             Source::Wave(path) => path,
         };
         // Inspect the current source before reapplying the old, tighter bound:
         // replacing a short recording with a longer valid FLAC must stay valid.
         let bytes = read(path, 129 * 1024 * 1024)?;
-        let key = (path.clone(), voice.sample_rate);
+        let key = (path.clone(), sample_rate);
         if let Some(entry) = self.entries.get(&key)
             && let Some(clip) = entry.clip.upgrade()
             && resonance_content::same_bytes(&clip.bytes, &bytes)
@@ -47,7 +51,7 @@ impl Cache {
             }
             return Ok(clip);
         }
-        let metadata = Metadata::from_wave(path, voice.sample_rate, &bytes)?;
+        let metadata = Metadata::from_wave(path, sample_rate, &bytes)?;
         let limit = metadata.frames as usize * usize::from(metadata.channels) * 2 + 1024 * 1024;
         let clip = Clip::capture(&metadata, read)?;
         {
@@ -90,7 +94,7 @@ mod tests {
     ) -> Result<(Arc<Clip>, Files)> {
         let mut snapshot = library.snapshot();
         let clip = cache.prepare(
-            &Voice {
+            &Sound::Voice {
                 source: Source::Wave(PATH.into()),
                 sample_rate: rate,
             },

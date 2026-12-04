@@ -50,13 +50,13 @@ impl MusicPlayer {
 
 #[cfg(test)]
 mod tests {
-    use super::super::named_tests::{fixture, flac, looped_flac, write};
+    use super::super::named_tests::{fixture, flac, looped_flac, music_key, write};
     use super::*;
     use resonance_content::library::Library;
 
     fn prepare(root: &Path) -> Result<Arc<Assets>> {
         Cache::default().capture_test_field(
-            "fields/iselia/field.json",
+            "fields/iselia/field.jsonc",
             &mut Library::open(root, &[])?.snapshot(),
             Diagnostics::new(true),
             || false,
@@ -66,10 +66,14 @@ mod tests {
     #[test]
     fn prepared_recordings_survive_cache_adoption_but_not_unrelated_inputs() -> Result<()> {
         let root = fixture()?;
+        let music = music_key();
         let library = Library::open(root.path(), &[])?;
-        let capture = |cache: &mut Cache| {
+        let capture = |cache: &mut Cache| -> Result<_> {
+            // Admitted metadata is immutable. Keep the playback cache while
+            // reopening the namespace so edits become a new source generation.
+            let library = Library::open(root.path(), &[])?;
             cache.capture_test_field(
-                "fields/iselia/field.json",
+                "fields/iselia/field.jsonc",
                 &mut library.snapshot(),
                 Diagnostics::new(true),
                 || false,
@@ -77,10 +81,14 @@ mod tests {
         };
         let mut startup = Cache::default();
         let first = capture(&mut startup)?;
+        let first_recording = &first.named_recordings[&music];
         let mut cache = Cache::default();
         cache.adopt_prepared(startup);
         let second = capture(&mut cache)?;
-        assert!(Arc::ptr_eq(&first.recordings[&7], &second.recordings[&7]));
+        assert!(Arc::ptr_eq(
+            first_recording,
+            &second.named_recordings[&music]
+        ));
         let mut snapshot = library.snapshot();
         cache
             .recordings
@@ -89,8 +97,8 @@ mod tests {
             !snapshot.contains_key("audio/music/test-song.flac"),
             "a shared stream must not cache the whole FLAC"
         );
-        let mut a = first.recordings[&7].start()?;
-        let mut b = second.recordings[&7].start()?;
+        let mut a = first_recording.start()?;
+        let mut b = second.named_recordings[&music].start()?;
         let expected = a.next_frame()?;
         a.next_frame()?;
         assert_eq!(
@@ -105,8 +113,11 @@ mod tests {
         tables["mix"]["volume"][64] = 0.125.into();
         write(root.path(), tables_path, &serde_json::to_vec(&tables)?)?;
         let changed = capture(&mut cache)?;
-        assert!(!Arc::ptr_eq(&first.recordings[&7], &changed.recordings[&7]));
-        assert_eq!(changed.recordings[&7].gains[64], 0.125);
+        assert!(!Arc::ptr_eq(
+            first_recording,
+            &changed.named_recordings[&music]
+        ));
+        assert_eq!(changed.named_recordings[&music].gains[64], 0.125);
         write(root.path(), tables_path, b"invalid volume table")?;
         assert!(
             capture(&mut cache).is_err(),
@@ -125,17 +136,20 @@ mod tests {
         )?;
         let replacement = capture(&mut cache)?;
         assert!(!Arc::ptr_eq(
-            &first.recordings[&7],
-            &replacement.recordings[&7]
+            first_recording,
+            &replacement.named_recordings[&music]
         ));
-        assert_ne!(replacement.recordings[&7].start()?.next_frame()?, expected);
+        assert_ne!(
+            replacement.named_recordings[&music].start()?.next_frame()?,
+            expected
+        );
         assert_eq!(
-            first.recordings[&7].start()?.next_frame()?,
+            first_recording.start()?.next_frame()?,
             expected,
             "existing playback keeps the selected file"
         );
-        let old_owner = Arc::downgrade(&first.recordings[&7]);
-        let new_owner = Arc::downgrade(&replacement.recordings[&7]);
+        let old_owner = Arc::downgrade(first_recording);
+        let new_owner = Arc::downgrade(&replacement.named_recordings[&music]);
         drop((first, second, changed, replacement));
         assert!(old_owner.upgrade().is_none());
         assert!(
@@ -221,8 +235,8 @@ mod tests {
         let root = fixture()?;
         write(
             root.path(),
-            "audio/music/mappings.json",
-            br#"{"7":"test-song.flac","8":"jingle.flac"}"#,
+            resonance_content::field_audio::document::MUSIC,
+            br#"{"7":"audio/music/test-song","8":"audio/music/jingle"}"#,
         )?;
         write(
             root.path(),
@@ -230,15 +244,13 @@ mod tests {
             &flac(&[-5000; 240], RATE)?,
         )?;
         let mut definition = crate::field_audio::named_tests::read_choices(root.path())?;
-        definition.music.insert(8);
-        let mut mix: resonance_content::field_audio::mix::Mix = serde_json::from_slice(&fs::read(
-            root.path().join(resonance_content::field_audio::mix::PATH),
-        )?)?;
-        mix.music_reverbs.selectors.push(0);
+        definition
+            .music
+            .insert(resonance_content::music::Key::new("audio/music/jingle")?);
         write(
             root.path(),
-            resonance_content::field_audio::mix::PATH,
-            &serde_json::to_vec(&mix)?,
+            "audio/music/jingle/music.jsonc",
+            br#"{"file":"audio/music/jingle.flac"}"#,
         )?;
         crate::field_audio::named_tests::write_choices(root.path(), &definition)?;
         let (source, mut control) = prepare(root.path())?.session();
@@ -263,6 +275,15 @@ mod tests {
             4320 % 128,
             "movie muting must leave the FLAC clock running"
         );
+        frames.command(AudioCommand::Named(NamedAudioCommand::Music {
+            music: music_key(),
+            mode: MusicMode::Background,
+        }))?;
+        assert_eq!(
+            frames.music.as_ref().unwrap().player.player.position(),
+            4320 % 128,
+            "the named request for the playing native track restarted its clock"
+        );
         control.movie(false)?;
         for _ in 0..RATE * 2 + BLOCK_FRAMES as u32 {
             frames.frame()?;
@@ -271,6 +292,7 @@ mod tests {
         while !frames.frame.is_multiple_of(BLOCK_FRAMES as u64) {
             frames.frame()?;
         }
+        let background = Some(music_key());
         frames.command(AudioCommand::Music(MusicCommand::PlayJingle(8)))?;
         full_volume(&mut frames)?;
         for _ in 0..240 {
@@ -278,7 +300,7 @@ mod tests {
         }
         assert_eq!(frames.frame()?.unwrap(), [0.; 2]);
         assert!(frames.music.is_none());
-        assert_eq!(frames.background_music, Some(7));
+        assert_eq!(frames.background_music, background);
         frames.command(AudioCommand::Music(MusicCommand::Resume))?;
         full_volume(&mut frames)?;
         while !frames.frame.is_multiple_of(BLOCK_FRAMES as u64) {
@@ -290,7 +312,7 @@ mod tests {
             frames.frame()?;
         }
         assert_eq!(frames.frame()?.unwrap(), [0.; 2]);
-        assert_eq!(frames.background_music, Some(7));
+        assert_eq!(frames.background_music, background);
         control.check()?;
         Ok(())
     }
