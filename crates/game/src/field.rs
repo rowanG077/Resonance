@@ -774,7 +774,8 @@ impl FieldSession {
                             );
                         }
                         let speed = if sliding {
-                            stick = stick.map(|v| if v == 0. { 0. } else { v.signum() });
+                            // Select pressed stick directions before rotating into the ice grid.
+                            stick = stick.map(|v| if v.abs() > 0.5 { v.signum() } else { 0. });
                             movement::SLIDING_SPEED
                         } else if tilt > 0. {
                             pace / tilt
@@ -2668,12 +2669,27 @@ mod tests {
             session.step(input([0.; 2])).unwrap();
         }
         assert_eq!(session.events.world.actors[&player].position, [-2., 0., 0.]);
-        session.step(input([0., 1.])).unwrap();
+        session.step(input([0., 0.25])).unwrap();
         session.step(input([0.; 2])).unwrap();
-        assert_eq!(
-            session.events.world.actors[&player].position,
-            [-2., 12., 0.]
-        );
+        assert_eq!(session.events.world.actors[&player].position, [-2., 3., 0.]);
+
+        // With this camera, right starts a slide along +X and up-right along +Y.
+        let mut camera = resonance_events::camera::CameraRig::following(player);
+        camera.current_mut().angles[2] = 42.;
+        camera.snap_follow_view(&session.events.world.actors);
+        session.events.world.field_camera = Some(camera);
+        let mut launch = |direction| {
+            let world = &mut session.events.world;
+            world.actors.get_mut(&player).unwrap().position = [100., 0., 0.];
+            session.step(input(direction)).unwrap();
+            session.events.world.actors[&player].position
+        };
+        assert_eq!(launch([0.85, 0.5]), [108., 0., 0.]);
+        assert_eq!(launch([0.12, -0.9]), [100., -8., 0.]);
+        assert_eq!(launch([0.5, -0.5]), [100., 0., 0.]);
+        let diagonal = launch([1., 1.]);
+        assert!(diagonal[0] == 100. && diagonal[1] > 0.);
+        assert_eq!(launch([0.85, 0.51]), diagonal);
     }
 
     #[test]
