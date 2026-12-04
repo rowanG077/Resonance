@@ -121,6 +121,9 @@ pub struct Entrance {
     pub show_party: bool,
     #[serde(default)]
     pub show_hud: bool,
+    /// Keep target markers and the Unison gauge hidden while the rest of the HUD is visible.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub hide_combat_indicators: bool,
     /// Optional conversation staging and camera cuts before combat begins.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub staging: Option<EntranceStaging>,

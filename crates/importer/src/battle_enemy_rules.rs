@@ -1699,6 +1699,7 @@ fn enemy_entrance(
             entrance["ticks"] = json!(570);
             entrance["show_party"] = json!(true);
             entrance["show_hud"] = json!(true);
+            entrance["hide_combat_indicators"] = json!(true);
             entrance["reveal_at"] = json!(240);
             entrance["flash"] = json!({"tick":220,"color":[255,255,255],"step":16,"hold":4});
             entrance["cues"] = json!([
@@ -1721,6 +1722,7 @@ fn enemy_entrance(
             entrance["gravity"] = json!(-1.);
             entrance["show_party"] = json!(true);
             entrance["show_hud"] = json!(true);
+            entrance["hide_combat_indicators"] = json!(true);
             let commands = section(data, 14)?;
             let mut cursor = usize::from(half(metadata, 0xf2)?) * 2;
             let mut launches = Vec::new();
