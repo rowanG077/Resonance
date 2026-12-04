@@ -338,9 +338,18 @@ impl crate::PreparedBattle {
                         }),
                 "invalid enemy presentation timing or motion"
             );
-            if let Some(OpeningDefinition::Entrance(entrance)) = &definition.opening
-                && let Some(staging) = &entrance.staging
-            {
+            let Some(OpeningDefinition::Entrance(entrance)) = &definition.opening else {
+                continue;
+            };
+            for &(tick, cue) in &entrance.cues {
+                if let EntranceCue::AnimationRate(rate) = cue {
+                    ensure!(
+                        crate::model::valid_animation_rate(rate),
+                        "invalid entrance animation rate {rate} at update {tick}"
+                    );
+                }
+            }
+            if let Some(staging) = &entrance.staging {
                 ensure!(
                     prepared.speaker.is_some_and(|speaker| self
                         .actors
@@ -416,6 +425,9 @@ impl Battle {
             match event {
                 EntranceCue::Height(height) => actor.position[1] = height,
                 EntranceCue::Vertical(vertical) => actor.movement.vertical = vertical,
+                EntranceCue::AnimationRate(rate) => self
+                    .model_requests
+                    .push(crate::ModelRequest::AnimationRate { actor: id, rate }),
                 EntranceCue::Pose {
                     clip,
                     rate,
@@ -746,32 +758,36 @@ mod tests {
             }),
         };
         // The speaker is not necessarily the controlled or first party member.
-        let mut battle = PreparedBattle::new(
-            vec![
-                (crate::tests::actor(Side::Party), ActorSetup::default()),
-                (crate::tests::actor(Side::Party), ActorSetup::default()),
-                (crate::tests::actor(Side::Enemy), ActorSetup::default()),
-            ],
-            Default::default(),
-            1,
-        )?
-        .with_enemy_presentations(vec![EnemyPresentation {
-            actor: ActorId(2),
-            definition: Presentation {
-                conversation: None,
-                opening: Some(OpeningDefinition::Entrance(entrance)),
-                defeat: TimedVoice {
-                    sound: None,
-                    ticks: 0,
+        let prepare = |entrance| {
+            PreparedBattle::new(
+                vec![
+                    (crate::tests::actor(Side::Party), ActorSetup::default()),
+                    (crate::tests::actor(Side::Party), ActorSetup::default()),
+                    (crate::tests::actor(Side::Enemy), ActorSetup::default()),
+                ],
+                Default::default(),
+                1,
+            )?
+            .with_enemy_presentations(vec![EnemyPresentation {
+                actor: ActorId(2),
+                definition: Presentation {
+                    conversation: None,
+                    opening: Some(OpeningDefinition::Entrance(entrance)),
+                    defeat: TimedVoice {
+                        sound: None,
+                        ticks: 0,
+                    },
                 },
-            },
-            model: ResourceId(0),
-            effects: ResourceId(0),
-            speaker: Some(ActorId(1)),
-            speaker_model: None,
-        }])?
-        .with_entry()
-        .finish()?;
+                model: ResourceId(0),
+                effects: ResourceId(0),
+                speaker: Some(ActorId(1)),
+                speaker_model: None,
+            }])
+        };
+        let mut invalid = entrance.clone();
+        invalid.cues.push((600, EntranceCue::AnimationRate(5.)));
+        assert!(prepare(invalid).is_err());
+        let mut battle = prepare(entrance)?.with_entry().finish()?;
         let definitions = [[7, 9, 0, 0], [4, 6, 0, 0], [8, 5, 0, 0]]
             .map(|expression| {
                 let mut model = crate::tests::model_definition(0, [(0, 60.)]);

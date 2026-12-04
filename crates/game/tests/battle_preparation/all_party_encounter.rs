@@ -222,13 +222,14 @@ fn boss_entrances_show_their_models_and_combat_indicators_on_cue() -> Result<()>
         let owner = prepared.results.enemies[0].actor;
         assert_eq!(prepared.results.enemies[0].reward.monster, boss.raw());
         let mut battle = prepared.core;
-        let mut frame = battle.publish(Vec::new());
-        for update in 0..=end + 1 {
+        let mut frame = battle.snapshot();
+        battle.advance_models(&mut frame, resonance_battle::BattleClock::Held, false)?;
+        for update in 0_u16..=end + 1 {
             if update > 0 {
                 frame = battle.step(BattleInput::default())?;
+                let clock = frame.clock;
+                battle.advance_models(&mut frame, clock, true)?;
             }
-            let clock = frame.clock;
-            battle.advance_models(&mut frame, clock, false)?;
             let scene = frame.enemy_presentation.as_ref().unwrap();
             assert!(!scene.hide_party && !scene.hide_hud);
             assert_eq!(
@@ -248,6 +249,15 @@ fn boss_entrances_show_their_models_and_combat_indicators_on_cue() -> Result<()>
                     "{boss:?} update {update}, actor {:?}",
                     model.actor
                 );
+                if boss == MonsterId::SwordDancer && model.actor == owner {
+                    let expected = match update {
+                        1..=62 => (24, 1.0),
+                        63..=358 => (24, 1.0 + f32::from(update - 62) * 0.5),
+                        360 => (0, 0.0),
+                        _ => continue,
+                    };
+                    assert_eq!((model.clip, model.frame), expected, "update {update}");
+                }
             }
             if boss == MonsterId::Celsius && update == reveal {
                 let flash = scene.flash.as_ref().unwrap();

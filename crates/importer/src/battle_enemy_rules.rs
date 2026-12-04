@@ -1686,7 +1686,10 @@ fn enemy_entrance(
             entrance["ticks"] = json!(360);
             entrance["show_party"] = json!(true);
             entrance["show_hud"] = json!(true);
-            entrance["cues"] = json!([[280,{"feedback":{"duration":175,"limit":8,"alpha":160}}]]);
+            entrance["cues"] = json!([
+                [2,{"animation_rate":0.0}], [63,{"animation_rate":0.5}],
+                [280,{"feedback":{"duration":175,"limit":8,"alpha":160}}]
+            ]);
             let mut cam = camera(2000., 80., 0., 70.);
             cam["height_radius"] = json!(1000.);
             cam["yaw_step"] = json!(0.46);
