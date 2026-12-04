@@ -9,6 +9,7 @@ use resonance_content::input::{AxisDirection, Keymap, PhysicalInput, StandardAct
 use std::collections::{BTreeMap, BTreeSet};
 
 const STICK_DEAD_ZONE: f32 = 0.2;
+const FLIGHT_AXIS_DEAD_ZONE: f32 = 0.16;
 
 fn radial_dead_zone(stick: Vec2) -> Vec2 {
     let length = stick.length();
@@ -48,6 +49,10 @@ impl PhysicalState {
                 .pressed
                 .insert(PhysicalInput::Button(format!("{button:?}")));
         }
+        state.merge_sticks(pad, radial_dead_zone, 0.);
+        state
+    }
+    fn merge_sticks(&mut self, pad: &Gamepad, filter: fn(Vec2) -> Vec2, axis_dead_zone: f32) {
         use AxisDirection::*;
         for (stick, [negative_x, positive_x, negative_y, positive_y]) in [
             (pad.left_stick(), [LeftLeft, LeftRight, LeftDown, LeftUp]),
@@ -56,19 +61,19 @@ impl PhysicalState {
                 [RightLeft, RightRight, RightDown, RightUp],
             ),
         ] {
-            let stick = radial_dead_zone(stick);
+            let stick = filter(stick);
             for (axis, value) in [
                 (negative_x, -stick.x),
                 (positive_x, stick.x),
                 (negative_y, -stick.y),
                 (positive_y, stick.y),
             ] {
-                if value > 0. {
-                    state.values.insert(PhysicalInput::Axis(axis), value);
+                if value > axis_dead_zone {
+                    let entry = self.values.entry(PhysicalInput::Axis(axis)).or_default();
+                    *entry = entry.max(value);
                 }
             }
         }
-        state
     }
     pub fn merge(&mut self, other: &Self) {
         for (input, value) in &other.values {
@@ -213,6 +218,20 @@ impl PhysicalState {
             self.value(map, MoveRight) - self.value(map, MoveLeft),
             self.value(map, MoveUp) - self.value(map, MoveDown),
         )
+    }
+    pub fn flight_movement<'a>(
+        mut self,
+        map: &Keymap,
+        pads: impl IntoIterator<Item = &'a Gamepad>,
+    ) -> Vec2 {
+        // Even a small tilt commands full bank or pitch in flight. Filter the
+        // raw axes independently before resolving the player's movement bindings.
+        self.values
+            .retain(|input, _| !matches!(input, PhysicalInput::Axis(_)));
+        for pad in pads {
+            self.merge_sticks(pad, std::convert::identity, FLIGHT_AXIS_DEAD_ZONE);
+        }
+        self.movement(map)
     }
     pub fn camera(&self, map: &Keymap) -> Vec2 {
         use StandardAction::*;
@@ -768,7 +787,7 @@ mod tests {
         (app, pad)
     }
 
-    fn pause_axis_frame(app: &mut App, changes: &[(Entity, GamepadAxis, f32)]) -> bool {
+    fn update_gamepad_axes(app: &mut App, changes: &[(Entity, GamepadAxis, f32)]) {
         use bevy::input::gamepad::{RawGamepadAxisChangedEvent, RawGamepadEvent};
         for &(pad, axis, value) in changes {
             app.world_mut()
@@ -777,6 +796,10 @@ mod tests {
                 )));
         }
         app.update();
+    }
+
+    fn pause_axis_frame(app: &mut App, changes: &[(Entity, GamepadAxis, f32)]) -> bool {
+        update_gamepad_axes(app, changes);
         app.world()
             .resource::<HostInput>()
             .pressed(StandardAction::Pause)
@@ -946,6 +969,34 @@ mod tests {
                 };
                 assert!(movement.distance(radial_dead_zone(Vec2::new(x, y))) < 1e-6);
             }
+        }
+    }
+
+    #[test]
+    fn flight_steering_applies_the_same_dead_zone_to_each_axis() {
+        use GamepadAxis::{LeftStickX, LeftStickY};
+        let map = Keymap::default();
+        let mut app = App::new();
+        app.add_plugins(bevy::input::InputPlugin);
+        let entity = app.world_mut().spawn(Gamepad::default()).id();
+        for (x, y, expected) in [
+            (0.95, -0.165, [0.95, -0.165]),
+            (0.95, 0., [0.95, 0.]),
+            (0.95, -0.16, [0.95, 0.]),
+            (-0.165, -0.95, [-0.165, -0.95]),
+            (0., -0.95, [0., -0.95]),
+            (-0.16, -0.95, [0., -0.95]),
+            (0., 0.165, [0., 0.165]),
+            (0., 0., [0., 0.]),
+            (0., 0.16, [0., 0.]),
+        ] {
+            update_gamepad_axes(
+                &mut app,
+                &[(entity, LeftStickX, x), (entity, LeftStickY, y)],
+            );
+            let pad = app.world().get::<Gamepad>(entity).unwrap();
+            let movement = PhysicalState::gamepad(pad).flight_movement(&map, [pad]);
+            assert_eq!(movement.to_array(), expected, "stick ({x}, {y})");
         }
     }
 
