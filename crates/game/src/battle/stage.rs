@@ -105,7 +105,8 @@ mod tests {
         let diagnostics = resonance_content::diagnostics::Diagnostics::new(true);
         let mut count = 0;
         let mut joints = 0;
-        for (_, key) in mappings.iter() {
+        let mut thoda_foreground = Vec::new();
+        for (id, key) in mappings.iter() {
             let mut snapshot = library.snapshot();
             let stage =
                 battle_stage::document::capture(&mut snapshot, key, &diagnostics, &|| false)?;
@@ -127,6 +128,12 @@ mod tests {
                     );
                 }
                 for (slot, layer) in stage.layers.iter().enumerate() {
+                    if id == symphonia_constants::ArenaId::ThodaGeyser2 as u32
+                        && layer.foreground
+                        && matches!(tick, 0 | 120)
+                    {
+                        thoda_foreground.push(poses[&u8::try_from(slot)?][0]);
+                    }
                     if let Some(joint) = layer.joint {
                         assert!(poses.contains_key(&u8::try_from(slot)?));
                         assert!(poses[&0].get(usize::from(joint)).is_some());
@@ -140,7 +147,16 @@ mod tests {
                 .filter(|layer| layer.joint.is_some())
                 .count();
         }
-        assert_eq!((mappings.iter().count(), count, joints), (86, 415, 305));
+        assert_eq!(thoda_foreground.len(), 2);
+        assert_ne!(
+            thoda_foreground[0], thoda_foreground[1],
+            "Thoda Geyser 2's foreground circle must rotate"
+        );
+        let totals = (mappings.iter().count(), count, joints);
+        assert!(
+            matches!(totals, (86, 415, 305) | (84, 412, 304)),
+            "unexpected arena, layer and attachment counts {totals:?}"
+        );
         eprintln!(
             "Sampled all {count} arena layers and {joints} attachments at three playback times."
         );

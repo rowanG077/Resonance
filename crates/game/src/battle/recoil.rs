@@ -37,6 +37,10 @@ impl Parameters {
         })
     }
 
+    pub(super) fn guard_recovery(&self) -> battle_recoil::GuardRecovery {
+        self.source.guard_recovery
+    }
+
     /// Resolve the saved position choice, using the cooked bonus for its default.
     pub fn guard_recovery_bonus(
         &self,
@@ -49,9 +53,9 @@ impl Parameters {
                 .default_guard_recovery_bonuses
                 .get(character)
                 .copied()
-                .unwrap_or(self.source.default_guard_recovery_bonus))
+                .unwrap_or(self.source.guard_recovery.bonus(0)))
         } else {
-            Ok(battle_recoil::strategy_guard_recovery(position))
+            Ok(self.source.guard_recovery.bonus(position))
         }
     }
 

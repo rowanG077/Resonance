@@ -161,7 +161,7 @@ fn supported_actions_prepare_independently_of_saved_membership() -> Result<()> {
                 character: genis_owner.clone(),
                 level: 5,
                 balance: 0,
-                story_unlocked: false,
+                angel_progress: 0,
                 current: [fire_ball].into(),
                 counts: Default::default(),
             },
@@ -596,7 +596,7 @@ impl GhostWolfFixture {
         let repo = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
         let root = std::env::var_os("RESONANCE_TEST_ASSETS")
             .map(std::path::PathBuf::from)
-            .unwrap_or_else(|| repo.join("local/all-assets"));
+            .unwrap_or_else(|| repo.join("local/steam-assets"));
         let imported = format!(
             "Ghost Wolf requires current imported assets at {}",
             root.display()

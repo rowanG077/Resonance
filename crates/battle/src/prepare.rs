@@ -84,6 +84,12 @@ pub struct OverlimitLink {
     pub hold_attack: bool,
 }
 
+#[derive(Debug, Clone)]
+pub struct PeriodicSpell {
+    pub interval_ticks: u32,
+    pub choices: Vec<Arc<crate::PreparedSpell>>,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct ActorSetup {
     pub techniques: Vec<crate::PreparedTechnique>,
@@ -111,13 +117,14 @@ pub struct ActorSetup {
     pub companion: Option<crate::CompanionDefinition>,
     pub enemy_decision: Option<crate::EnemyDecisionDefinition>,
     pub contact_recovery: bool,
-    /// Large opponents cannot be caught by Cyclone Seal.
-    pub resists_cyclone: bool,
+    pub size: resonance_content::battle_profile::Size,
     pub assist_shortcuts: crate::AssistShortcuts,
     pub special_guard: Option<ActionKey>,
     pub overlimit_links: Vec<OverlimitLink>,
     pub spell_charge: Option<crate::SpellChargeDefinition>,
-    pub cast_replacement: Option<crate::CastReplacement>,
+    pub periodic_spell: Option<PeriodicSpell>,
+    pub cast_replacements: Vec<crate::CastReplacement>,
+    pub martial_finishers: Vec<crate::MartialFinisher>,
     pub aerial_spells: bool,
     pub recovery_return: Option<crate::RecoveryReturnDefinition>,
     /// Locomotion effect and its interval in controller updates.
@@ -191,7 +198,7 @@ pub(crate) struct BattleResources {
     pub(crate) arena_boundary: bool,
     pub(crate) actions: ActionDefinitions,
     pub(crate) elemental_variants:
-        std::collections::BTreeMap<(crate::TechniqueId, crate::Element), crate::TechniqueId>,
+        std::collections::BTreeMap<(crate::TechniqueId, crate::Element), (crate::TechniqueId, u16)>,
 }
 
 impl PreparedBattle {
@@ -261,15 +268,45 @@ impl PreparedBattle {
     }
 
     fn validate_actions(&self) -> Result<()> {
-        for action in &self.resources.actions.entries {
-            match &action.execution {
-                ActionExecution::Attack(attack) => attack.validate()?,
-                ActionExecution::Casting(cast) => cast.release.validate()?,
-                ActionExecution::LeaveArena => ensure!(
-                    action.normal.is_none() && action.tp_cost == 0,
-                    "enemy departure cannot be a normal attack or cost TP"
-                ),
-            }
+        for (index, action) in self.resources.actions.entries.iter().enumerate() {
+            let validation = match &action.execution {
+                ActionExecution::Attack(attack) => attack.validate(),
+                ActionExecution::Casting(cast) => cast.release.validate(),
+                ActionExecution::LeaveArena => {
+                    ensure!(
+                        action.normal.is_none() && action.tp_cost == 0,
+                        "enemy departure cannot be a normal attack or cost TP"
+                    );
+                    Ok(())
+                }
+            };
+            validation.with_context(|| {
+                let owners = self
+                    .resources
+                    .actor_setup
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, setup)| setup.action_ids().any(|key| key == ActionKey(index)))
+                    .map(|(actor, setup)| {
+                        let catalogues = setup
+                            .techniques
+                            .iter()
+                            .filter(|technique| technique.action == ActionKey(index))
+                            .map(|technique| technique.catalogue.to_string())
+                            .collect::<Vec<_>>()
+                            .join(",");
+                        format!(
+                            "actor {actor} {:?} catalogues [{catalogues}]",
+                            self.actors.get(actor).map(|actor| actor.side)
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join("; ");
+                format!(
+                    "validate prepared action {index}, normal {:?}, owners [{owners}]",
+                    action.normal
+                )
+            })?;
         }
         Ok(())
     }
@@ -291,6 +328,19 @@ impl PreparedBattle {
                     .is_none_or(|(_, interval)| interval != 0),
                 "invalid movement effect interval"
             );
+            if let Some(periodic) = &setup.periodic_spell {
+                ensure!(
+                    periodic.interval_ticks > 0 && !periodic.choices.is_empty(),
+                    "empty periodic spell schedule"
+                );
+                for spell in &periodic.choices {
+                    ensure!(
+                        spell.transition_ticks == 0 && spell.uses_support_target(),
+                        "periodic release requires a resident support spell"
+                    );
+                    spell.validate()?;
+                }
+            }
             if setup.assist_shortcuts.iter().any(Option::is_some) {
                 ensure!(
                     setup.control.is_some(),

@@ -4,7 +4,16 @@ use crate::conditions::{Condition, ConditionSet};
 use crate::state::ActorTask;
 use crate::{ActorId, Battle, BattleFrame, BattleOutcome, BattleResult, Cue, Side};
 use anyhow::{Context, Result, ensure};
+use resonance_content::battle_action::EventHpHold;
 use std::sync::Arc;
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct EventBossHold {
+    actor: ActorId,
+    rule: EventHpHold,
+    slash: i32,
+    thrust: i32,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BattlePhase {
@@ -298,6 +307,7 @@ impl Battle {
         );
         let mut cues = Vec::new();
         if self.terminal.result == Some(BattleResult::Victory) {
+            self.grant_finisher_techniques(&mut cues)?;
             for index in 0..self.actors.len() {
                 if matches!(
                     self.runtime[index].task(),
@@ -310,6 +320,7 @@ impl Battle {
         for (action, _) in std::mem::take(&mut self.volleys) {
             cues.push(Cue::Interrupted { action });
         }
+        self.action_scenes.clear();
         self.projectiles.clear();
         self.retire_weapon_flights();
         cues.push(Cue::CombatRetired);
@@ -459,30 +470,51 @@ impl Battle {
         Ok(())
     }
 
-    /// Keep the encounter's boss alive until its event owner releases the hold.
-    /// This also runs while the event has paused combat.
-    pub fn hold_event_boss_hp(&mut self, actor: Option<ActorId>) -> Result<()> {
+    /// Apply the event's stat penalty once and enforce the HP floor even while paused.
+    pub fn hold_event_boss_hp(&mut self, request: Option<(ActorId, EventHpHold)>) -> Result<()> {
         ensure!(!self.ended, "event health hold after battle completion");
-        if let Some(id) = actor {
-            let actor = self.actor(id)?;
-            ensure!(
-                actor.side == crate::Side::Enemy && actor.equipment.max_hp >= 2,
-                "invalid event health hold actor"
-            );
+        if self.event_boss.map(|hold| (hold.actor, hold.rule)) != request {
+            if let Some((id, rule)) = request {
+                let actor = self.actor(id)?;
+                ensure!(
+                    actor.side == crate::Side::Enemy
+                        && (1..=100).contains(&rule.hp_floor_percent)
+                        && rule.attack_reduction_percent <= 100,
+                    "invalid event health hold actor"
+                );
+            }
+            if let Some(hold) = self.event_boss.take() {
+                let stats = &mut self.actors[hold.actor.index()].equipment.stats;
+                stats.slash = hold.slash;
+                stats.thrust = hold.thrust;
+            }
+            if let Some((actor, rule)) = request {
+                let stats = &mut self.actors[actor.index()].equipment.stats;
+                self.event_boss = Some(EventBossHold {
+                    actor,
+                    rule,
+                    slash: stats.slash,
+                    thrust: stats.thrust,
+                });
+                for stat in [&mut stats.slash, &mut stats.thrust] {
+                    *stat -= (i64::from(*stat) * i64::from(rule.attack_reduction_percent))
+                        .div_euclid(100) as i32;
+                }
+            }
         }
-        self.event_boss = actor;
-        if let Some(actor) = actor {
+        if let Some((actor, _)) = request {
             self.restore_event_boss_hp(actor);
         }
         Ok(())
     }
 
     pub(crate) fn restore_event_boss_hp(&mut self, actor: ActorId) -> bool {
-        if self.event_boss != Some(actor) {
+        let Some(hold) = self.event_boss.filter(|hold| hold.actor == actor) else {
             return false;
-        }
+        };
         let actor = &mut self.actors[actor.index()];
-        actor.hp = actor.hp.max(actor.equipment.max_hp / 2);
+        let floor = i64::from(actor.equipment.max_hp) * i64::from(hold.rule.hp_floor_percent) / 100;
+        actor.hp = actor.hp.max((floor as i32).max(1));
         true
     }
 
