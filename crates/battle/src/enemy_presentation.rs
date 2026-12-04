@@ -13,9 +13,11 @@ const DEFEAT_DELAY: u8 = 10;
 const DEFEAT_FEEDBACK_TAIL: u16 = 60;
 const DISSOLVE_STEP: u8 = 8;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct EnemyPresentationFrame {
+    pub hide_combat_indicators: bool,
     pub hide_party: bool,
+    pub hidden_enemy: Option<ActorId>,
     pub hide_hud: bool,
     pub dissolve: u8,
     pub flash: Option<crate::TransitionFrame>,
@@ -84,17 +86,11 @@ struct Enemy {
     finished: bool,
 }
 
-#[derive(Clone)]
-enum Hold {
-    Voice(u16),
-    Release,
-}
-
 #[derive(Default, Clone)]
 pub(crate) struct State {
     enemies: Vec<Enemy>,
     opening: Option<Opening>,
-    hold: Option<Hold>,
+    hold: Option<u16>,
     pub(crate) defeat_started: bool,
     dissolve: u8,
     feedback: Option<UnisonFeedback>,
@@ -124,7 +120,11 @@ impl State {
                         actor.position = *positions.next().expect("prepared entrance positions");
                     }
                 }
-                actors[prepared.actor.index()].position = staging.enemy_position;
+                let enemy = &mut actors[prepared.actor.index()];
+                enemy.position = staging.enemy_position;
+                if let Some(heading) = staging.enemy_heading {
+                    enemy.heading = heading;
+                }
                 anchor = staging.enemy_position;
             }
             Some(Opening {
@@ -164,12 +164,12 @@ impl State {
         self.opening() || self.hold.is_some()
     }
 
-    pub(crate) fn delays_result(&self, actors: &[Actor]) -> bool {
+    pub(crate) fn delays_departure(&self, actors: &[Actor]) -> bool {
         self.holding()
-            || (!actors
-                .iter()
-                .any(|actor| actor.side == Side::Enemy && actor.available())
-                && self.enemies.iter().any(|enemy| !enemy.finished))
+            || (self.enemies.iter().any(|enemy| !enemy.finished)
+                && !actors
+                    .iter()
+                    .any(|actor| actor.side == Side::Enemy && actor.available()))
     }
 
     pub(crate) fn camera(&self) -> Option<CameraPose> {
@@ -236,30 +236,39 @@ impl State {
     }
 
     pub(crate) fn frame(&self) -> Option<EnemyPresentationFrame> {
-        let (hide_party, hide_hud, letterbox) =
-            self.opening
-                .as_ref()
-                .map_or((false, false, 0), |opening| match &opening.definition {
-                    OpeningDefinition::Entrance(entrance) => (
-                        entrance
-                            .staging
-                            .as_ref()
-                            .map_or(!entrance.show_party, |staging| {
-                                staging.hide_party_at.is_some_and(|at| opening.age >= at)
-                            }),
-                        !entrance.show_hud,
-                        entrance.letterbox.min(opening.age),
-                    ),
-                    OpeningDefinition::Voice(_) => (true, true, 0),
-                });
-        (!self.enemies.is_empty()).then_some(EnemyPresentationFrame {
-            hide_party,
-            hide_hud,
+        if self.enemies.is_empty() && self.feedback.is_none() {
+            return None;
+        }
+        let mut frame = EnemyPresentationFrame {
             dissolve: self.dissolve,
-            flash: self.opening.as_ref().and_then(Opening::flash),
             feedback: self.feedback,
-            letterbox,
-        })
+            ..Default::default()
+        };
+        if let Some(opening) = &self.opening {
+            match &opening.definition {
+                OpeningDefinition::Entrance(entrance) => {
+                    frame.hide_party = entrance
+                        .staging
+                        .as_ref()
+                        .map_or(!entrance.show_party, |staging| {
+                            staging.hide_party_at.is_some_and(|at| opening.age >= at)
+                        });
+                    frame.hidden_enemy = entrance
+                        .reveal_at
+                        .is_some_and(|at| opening.age < at)
+                        .then_some(opening.actor);
+                    frame.hide_hud = !entrance.show_hud;
+                    frame.hide_combat_indicators = entrance.hide_combat_indicators;
+                    frame.letterbox = entrance.letterbox.min(opening.age);
+                    frame.flash = opening.flash();
+                }
+                OpeningDefinition::Voice(_) => {
+                    frame.hide_party = true;
+                    frame.hide_hud = true;
+                }
+            }
+        }
+        Some(frame)
     }
 
     fn feedback(&mut self, remaining: u16, limit: u8, alpha: u8) {
@@ -274,9 +283,7 @@ impl State {
     }
 
     pub(crate) fn victory(&mut self) {
-        if !self.enemies.is_empty() {
-            self.feedback(45, 8, 128);
-        }
+        self.feedback(45, 8, 128);
     }
 
     fn tick_feedback(&mut self) {
@@ -321,6 +328,7 @@ impl crate::PreparedBattle {
                             OpeningDefinition::Entrance(entrance) =>
                                 entrance.ticks > 0
                                     && entrance.ticks < u16::MAX
+                                    && entrance.reveal_at.is_none_or(|at| at <= entrance.ticks)
                                     && entrance.gravity.is_finite()
                                     && entrance.flash.is_none_or(|flash| flash.step != 0),
                         }),
@@ -349,6 +357,7 @@ impl crate::PreparedBattle {
                             .flatten()
                             .chain(staging.enemy_position.iter())
                             .all(|coordinate| coordinate.is_finite())
+                        && staging.enemy_heading.is_none_or(f32::is_finite)
                         && staging.shots.first().is_some_and(|(at, _)| *at == 0)
                         && staging
                             .shots
@@ -388,6 +397,29 @@ impl Battle {
         let actor = &mut self.actors[id.index()];
         if opening.age == 0 {
             actor.movement.gravity = entrance.gravity;
+            // Entrance cues and motion completion select the pose throughout the shot.
+            if let Some(models) = &mut self.models {
+                models.preserve_pose_through(id, self.update + u64::from(entrance.ticks));
+            }
+        }
+        // A movement sequence owns the pose until another cue replaces it.
+        // Otherwise a finished, grounded entrance pose blends back into idle.
+        if entrance.launches.is_empty()
+            && !actor.airborne()
+            && let Some(motion) = self
+                .models
+                .as_ref()
+                .and_then(|models| models.entrance_idle(id))
+        {
+            self.model_requests.push(crate::ModelRequest::Play {
+                actor: id,
+                motion,
+                pose: crate::Pose {
+                    repeat: true,
+                    blend: 15,
+                    ..Default::default()
+                },
+            });
         }
         for &(age, vertical) in &entrance.launches {
             if age == opening.age {
@@ -404,6 +436,9 @@ impl Battle {
             match event {
                 EntranceCue::Height(height) => actor.position[1] = height,
                 EntranceCue::Vertical(vertical) => actor.movement.vertical = vertical,
+                EntranceCue::AnimationRate(rate) => self
+                    .model_requests
+                    .push(crate::ModelRequest::AnimationRate { actor: id, rate }),
                 EntranceCue::Pose {
                     clip,
                     rate,
@@ -594,16 +629,9 @@ impl Battle {
             }
             return Ok(true);
         }
-        if let Some(hold) = self.enemy_presentation.hold.take() {
+        if let Some(ticks) = self.enemy_presentation.hold {
             self.clock = BattleClock::DefeatHold;
-            self.enemy_presentation.hold = match hold {
-                Hold::Voice(0) => Some(Hold::Release),
-                Hold::Voice(ticks) => Some(Hold::Voice(ticks - 1)),
-                Hold::Release => {
-                    self.clock = BattleClock::Running;
-                    None
-                }
-            };
+            self.enemy_presentation.hold = ticks.checked_sub(1);
             return Ok(true);
         }
         let active = self
@@ -625,20 +653,19 @@ impl Battle {
             }
             self.enemy_presentation.defeat_started = !unison_active;
             if enemy.disabled_ticks == DEFEAT_DELAY {
+                enemy.finished = true;
                 voice_ticks = Some(voice_ticks.unwrap_or(0).max(enemy.voice_ticks));
+            } else {
+                enemy.disabled_ticks += 1;
             }
-            enemy.disabled_ticks = enemy.disabled_ticks.saturating_add(1);
-            // Unison keeps the HUD and gameplay until it returns. A defeat voice that
-            // started during the opener does not hold the subsequent victory transition.
-            enemy.finished = !unison_active && enemy.disabled_ticks > DEFEAT_DELAY;
         }
-        if let Some(ticks) = voice_ticks {
+        if let Some(ticks) = voice_ticks.filter(|&ticks| ticks != 0) {
             self.enemy_presentation
-                .feedback(ticks + DEFEAT_FEEDBACK_TAIL, 2, 176);
+                .feedback(ticks + DEFEAT_FEEDBACK_TAIL - 1, 2, 176);
+            // The actors finish this update. The fade sees the hold immediately.
+            // A performance that starts during Unison leaves its clock in charge.
             if !unison_active {
-                self.enemy_presentation.hold = Some(Hold::Voice(ticks));
-                self.clock = BattleClock::DefeatHold;
-                return Ok(true);
+                self.enemy_presentation.hold = Some(ticks);
             }
         }
         Ok(false)
@@ -676,10 +703,21 @@ mod tests {
             letterbox: 0,
             show_party: false,
             show_hud: false,
+            hide_combat_indicators: false,
             flash: None,
+            reveal_at: None,
             launches: vec![],
             cues: vec![
                 (25, EntranceCue::Voice(Sound::Stream(2047))),
+                (
+                    40,
+                    EntranceCue::Pose {
+                        clip: 27,
+                        rate: 0.2,
+                        repeat: false,
+                        blend: 10,
+                    },
+                ),
                 (300, EntranceCue::Dissolve),
                 (320, EntranceCue::PartyVoice(Sound::Stream(2048))),
                 (320, EntranceCue::PartyActiveExpression),
@@ -692,6 +730,7 @@ mod tests {
                 character: 1,
                 party_positions: vec![[-300., 0., 0.], [-450., 0., 200.]],
                 enemy_position: [300., 0., 0.],
+                enemy_heading: None,
                 hide_party_at: Some(550),
                 fallback: None,
                 shots: vec![
@@ -758,13 +797,18 @@ mod tests {
         }])?
         .with_entry()
         .finish()?;
-        let definitions = [[7, 9, 0, 0], [4, 6, 0, 0], [8, 5, 0, 0]]
-            .map(|expression| {
-                let mut model = crate::tests::model_definition(0, [(0, 60.)]);
-                model.active_expression = expression;
-                Some(std::sync::Arc::new(model))
-            })
-            .into();
+        let definitions = [
+            ([7, 9, 0, 0], None),
+            ([4, 6, 0, 0], None),
+            ([8, 5, 0, 0], Some(0)),
+        ]
+        .map(|(expression, idle)| {
+            let mut model = crate::tests::model_definition(0, [(0, 60.), (27, 60.)]);
+            model.idle_motions[0] = idle;
+            model.active_expression = expression;
+            Some(std::sync::Arc::new(model))
+        })
+        .into();
         battle.set_models(crate::Models::new(
             battle.actors(),
             definitions,
@@ -780,6 +824,12 @@ mod tests {
         for update in 1..=716 {
             let mut frame = battle.step(BattleInput::default())?;
             battle.advance_models(&mut frame, crate::BattleClock::Running, true)?;
+            match update {
+                349 => assert_eq!(frame.models[2].clip, 27),
+                350..=365 => assert_eq!((frame.models[2].clip, frame.models[2].frame), (0, 0.)),
+                366 => assert_eq!((frame.models[2].clip, frame.models[2].frame), (0, 0.5)),
+                _ => {}
+            }
             if update == 320 || update == 530 {
                 assert_eq!(frame.models[0].texture_layers, [0; 4]);
                 assert_eq!(frame.models[1].texture_layers, [4, 6, 0, 0]);
@@ -898,18 +948,20 @@ mod tests {
         battle.actors[1].availability = ActorAvailability::Dead;
         battle.actors[1].hp = 0;
         assert!(!battle.snapshot().enemy_defeat_started);
-        for _ in 0..DEFEAT_DELAY {
-            assert_eq!(battle.recognize_result(), None);
+        assert_eq!(battle.recognize_result(), Some(BattleResult::Victory));
+        battle.begin_transition(crate::TransitionKind::FadeOut, [255; 3], 6)?;
+        for visit in 1..=DEFEAT_DELAY {
             let frame = battle.step(BattleInput::default())?;
-            assert!(frame.enemy_defeat_started);
             assert_eq!(frame.clock, BattleClock::Running);
+            if visit > 1 {
+                assert!(!battle.advance_victory_fade()?);
+            }
         }
-        assert_eq!(
-            battle.step(BattleInput::default())?.clock,
-            BattleClock::DefeatHold
-        );
-        assert!(!battle.command_admission_allowed());
+        let start = battle.step(BattleInput::default())?;
+        assert_eq!(start.clock, BattleClock::Running);
         assert!(battle.is_paused());
+        assert!(!battle.advance_victory_fade()?);
+        assert_eq!(battle.transition().unwrap().alpha, 54);
         let before = battle.snapshot().enemy_presentation;
         let menu = battle.step(BattleInput {
             paused: true,
@@ -917,11 +969,11 @@ mod tests {
         })?;
         assert_eq!(menu.clock, BattleClock::Held);
         assert_eq!(menu.enemy_presentation, before);
-        for _ in 0..=definition.defeat.ticks {
-            assert_eq!(battle.recognize_result(), None);
+        for _ in 0..definition.defeat.ticks {
             let frame = battle.step(BattleInput::default())?;
-            assert!(frame.enemy_defeat_started);
             assert_eq!(frame.clock, BattleClock::DefeatHold);
+            assert!(!battle.advance_victory_fade()?);
+            assert_eq!(battle.transition().unwrap().alpha, 54);
             assert!(
                 !frame
                     .cues
@@ -929,11 +981,51 @@ mod tests {
                     .any(|cue| matches!(cue, Cue::Voice { .. }))
             );
         }
-        assert_eq!(battle.recognize_result(), None);
+        // On release the fade resumes before the actors' next running update.
         let release = battle.step(BattleInput::default())?;
-        assert_eq!(release.clock, BattleClock::Running);
-        assert!(release.enemy_defeat_started);
-        assert_eq!(battle.recognize_result(), Some(BattleResult::Victory));
+        assert_eq!(release.clock, BattleClock::DefeatHold);
+        assert!(!battle.is_paused());
+        assert!(!battle.advance_victory_fade()?);
+        assert_eq!(battle.transition().unwrap().alpha, 60);
+        assert_eq!(
+            battle.step(BattleInput::default())?.clock,
+            BattleClock::Running
+        );
+
+        // Opposing projectiles can remove both final actors on the same update.
+        // Defeat still wins after the last enemy finishes its performance.
+        let mut battle = prepared(false)?.finish()?;
+        let mut projectile = crate::tests::contact_projectile(false, false);
+        projectile.contact.as_mut().unwrap().hit.power = crate::Power::Fixed(100);
+        let projectile = std::sync::Arc::new(projectile);
+        for owner in [0, 1] {
+            battle.actors[owner].body.collider = Some(crate::Collider::sphere(1.));
+            battle.emit(
+                projectile.clone(),
+                crate::ActionId(owner as u64 + 1),
+                ActorId(owner as u8),
+                ActorId(1 - owner as u8),
+                [0.; 3],
+            )?;
+        }
+        battle.step(BattleInput::default())?;
+        let double_ko = battle.step(BattleInput::default())?;
+        assert!(double_ko.actors.iter().all(|actor| !actor.available()));
+        for _ in 0..=DEFEAT_DELAY {
+            assert_eq!(battle.recognize_result(), None);
+            assert_eq!(
+                battle.step(BattleInput::default())?.clock,
+                BattleClock::Running
+            );
+        }
+        for _ in 0..=definition.defeat.ticks {
+            assert_eq!(battle.recognize_result(), None);
+            assert_eq!(
+                battle.step(BattleInput::default())?.clock,
+                BattleClock::DefeatHold
+            );
+        }
+        assert_eq!(battle.recognize_result(), Some(BattleResult::Defeat));
 
         // A defeated boss with a surviving companion does not delay a later victory.
         let mut battle = prepared(true)?.finish()?;
@@ -951,7 +1043,9 @@ mod tests {
             letterbox: 0,
             show_party: true,
             show_hud: true,
+            hide_combat_indicators: true,
             flash: None,
+            reveal_at: None,
             launches: vec![(0, 18.), (15, 18.)],
             cues: vec![
                 (1, EntranceCue::Height(1000.)),
@@ -979,6 +1073,7 @@ mod tests {
             let frame = battle.step(BattleInput::default())?;
             let presentation = frame.enemy_presentation.as_ref().unwrap();
             assert!(!presentation.hide_party && !presentation.hide_hud);
+            assert_eq!(presentation.hide_combat_indicators, update <= 300);
             let expected = match update {
                 1 => Some(1000.),
                 41 => Some(1290.),

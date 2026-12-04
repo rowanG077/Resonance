@@ -353,6 +353,9 @@ impl Assets {
                 setup.arena
             );
         }
+        let lineups: resonance_content::battle_victory::Lineups =
+            snapshot.json(resonance_content::battle_victory::LINEUPS, JSON_LIMIT)?;
+        lineups.validate()?;
         let victory = resonance_content::battle_victory::document::capture(
             snapshot,
             victory_owners
@@ -566,6 +569,7 @@ impl Assets {
                 .map(|common| common.effect_programs.clone())
                 .unwrap_or_default(),
             stage,
+            lineups,
             ui,
             catalogue,
             unison,

@@ -223,6 +223,9 @@ pub fn construct_result_actors(
             .actors()
             .get(id.index())
             .context("missing result actor")?;
+        if actor.availability == ActorAvailability::Absent {
+            continue;
+        }
         let petrified = actor.availability == ActorAvailability::Petrified;
         let weak = !petrified
             && (!actor.available()

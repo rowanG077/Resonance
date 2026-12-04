@@ -57,6 +57,7 @@ pub(crate) struct Terminal {
     // Complete one camera update when recognizing results. Later ending updates only rebuild
     // matrices.
     pub ordinary_camera_finished: bool,
+    victory_feedback_pending: bool,
     retired: bool,
     departure: Option<DepartureReason>,
     transition: Option<Transition>,
@@ -96,9 +97,6 @@ impl Battle {
         if self.target_selector_active() || self.unison.active() {
             return None;
         }
-        if self.enemy_presentation.delays_result(&self.actors) {
-            return None;
-        }
         if self.terminal.departure.is_none()
             && self.phase() == BattlePhase::Combat
             && !self.clock.paused()
@@ -128,7 +126,7 @@ impl Battle {
                     .filter(|actor| actor.side == side)
                     .all(|actor| !actor.available())
         };
-        self.terminal.result = if matches!(
+        let result = if matches!(
             self.terminal.departure,
             Some(DepartureReason::ForcedEscape | DepartureReason::EnemyRetreat)
         ) {
@@ -142,6 +140,12 @@ impl Battle {
         } else {
             None
         };
+        if matches!(result, Some(BattleResult::Defeat | BattleResult::Escaped))
+            && self.enemy_presentation.delays_departure(&self.actors)
+        {
+            return None;
+        }
+        self.terminal.result = result;
         if self.terminal.result.is_some() {
             self.enemy_conversations
                 .finish(&mut self.actors, &mut self.pending_cues);
@@ -161,7 +165,11 @@ impl Battle {
             self.enter_escape();
         }
         if self.terminal.result == Some(BattleResult::Victory) {
-            self.enemy_presentation.victory();
+            if self.victory_animation_finished() {
+                self.enemy_presentation.victory();
+            } else {
+                self.terminal.victory_feedback_pending = true;
+            }
         }
         self.terminal.result
     }
@@ -233,14 +241,36 @@ impl Battle {
             })
     }
 
-    /// Retire combat effects and released spells while retaining actor commands, models, voices,
-    /// and random state.
+    /// The white cover pauses for the final enemy's performance. Results take
+    /// ownership on the update following the first fully covered frame.
+    pub fn advance_victory_fade(&mut self) -> Result<bool> {
+        if self.enemy_presentation.holding() || !self.victory_animation_finished() {
+            return Ok(false);
+        }
+        if std::mem::take(&mut self.terminal.victory_feedback_pending) {
+            self.enemy_presentation.victory();
+        }
+        self.advance_transition()
+    }
+
+    /// Retire released combat work and its surviving command owners before
+    /// staging the party. Current poses, velocities and voices continue.
     pub fn retire_combat(&mut self) -> Result<Vec<Cue>> {
         ensure!(
             self.phase() == BattlePhase::Ending,
             "combat retirement is not pending"
         );
         let mut cues = Vec::new();
+        if self.terminal.result == Some(BattleResult::Victory) {
+            for index in 0..self.actors.len() {
+                if matches!(
+                    self.runtime[index].task(),
+                    ActorTask::Action { .. } | ActorTask::Item(_)
+                ) {
+                    self.interrupt_actor(ActorId(index as u8), &mut cues);
+                }
+            }
+        }
         for (action, _) in std::mem::take(&mut self.volleys) {
             cues.push(Cue::Interrupted { action });
         }
@@ -586,6 +616,7 @@ mod tests {
         )?);
         assert_eq!(battle.recognize_result(), Some(BattleResult::Victory));
         assert!(!battle.victory_animation_finished());
+        battle.begin_transition(TransitionKind::FadeOut, [255; 3], 6)?;
         for _ in 0..40 {
             let mut frame = battle.step(BattleInput::default())?;
             battle.advance_models(&mut frame, BattleClock::Running, true)?;
@@ -595,8 +626,21 @@ mod tests {
                 assert_eq!(defeated.clip, 1);
                 assert!(defeated.finished);
                 assert!(!models.main_motion_observation(ActorId(2)).unwrap().finished);
+                assert!(!battle.advance_victory_fade()?);
+                assert_eq!(battle.transition().unwrap().alpha, 6);
+                assert!(
+                    battle
+                        .snapshot()
+                        .enemy_presentation
+                        .unwrap()
+                        .feedback
+                        .is_some()
+                );
                 return Ok(());
             }
+            assert!(!battle.advance_victory_fade()?);
+            assert_eq!(battle.transition().unwrap().alpha, 0);
+            assert!(battle.snapshot().enemy_presentation.is_none());
         }
         anyhow::bail!("authored defeat performance did not finish")
     }

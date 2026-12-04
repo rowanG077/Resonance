@@ -388,10 +388,10 @@ fn construct_result(fixture: &mut PreparedFixture) -> Result<()> {
 }
 
 #[test]
-fn result_advancement_feedback_uses_the_result_clock_and_pauses_with_it() -> Result<()> {
+fn result_advancement_stages_level_up_recipients_and_times_their_feedback() -> Result<()> {
     use crate::battle::lifecycle::Input;
-    use resonance_battle::{ActorId, BattleInput, BattlePhase, Cue};
-    let mut fixture = local_fixture(&[1, 2], |_, _, _| Ok(()))?;
+    use resonance_battle::{BattleInput, BattlePhase, Cue};
+    let mut fixture = local_fixture(&[1, 2, 3], |_, _, _| Ok(()))?;
     let mut display = super::item_tests::Display;
     for _ in 0..50 {
         fixture.lifecycle.step(
@@ -400,7 +400,7 @@ fn result_advancement_feedback_uses_the_result_clock_and_pauses_with_it() -> Res
             &mut fixture.candidate,
             &mut display,
         )?;
-        if fixture.battle.phase() == BattlePhase::Results {
+        if fixture.candidate.pending_results().is_some() {
             break;
         }
     }
@@ -415,13 +415,26 @@ fn result_advancement_feedback_uses_the_result_clock_and_pauses_with_it() -> Res
             level: 2,
         },
         ResultNotice::Technique {
-            character: Character::Lloyd,
+            character: Character::Genis,
             technique: resonance_battle::TechniqueId(1),
         },
         ResultNotice::CompoundEx {
             character: Character::Colette,
         },
     ];
+    let lloyd = actor_for(&fixture, Character::Lloyd);
+    let colette = actor_for(&fixture, Character::Colette);
+    let winner = Selection {
+        actor: colette,
+        character: Character::Colette,
+        ..*fixture.candidate.selection().unwrap()
+    };
+    assert_eq!(
+        fixture
+            .candidate
+            .result_foreground(&fixture.battle, winner)?,
+        [colette, lloyd]
+    );
     for age in 0..=181 {
         if age == 100 {
             let paused = fixture.lifecycle.step(
@@ -460,8 +473,8 @@ fn result_advancement_feedback_uses_the_result_clock_and_pauses_with_it() -> Res
         assert_eq!(
             batches,
             match age {
-                100 => vec![vec![ActorId::from_index(0)?, ActorId::from_index(1)?]],
-                180 => vec![vec![ActorId::from_index(1)?]],
+                100 => vec![vec![lloyd, colette]],
+                180 => vec![vec![colette]],
                 _ => vec![],
             },
             "result age {age}"

@@ -23,6 +23,9 @@ pub struct Stage {
     pub yaw_degrees: f32,
     pub color: [u8; 4],
     pub camera_pitch_offset: f32,
+    /// Keep the results camera facing the front of a one-sided arena.
+    #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
+    pub fixed_result_view: bool,
     /// Layer indices are assigned while preparing the editable ordered list.
     pub layers: BTreeMap<u8, PreviewPart>,
     /// Layers drawn after actors, in their authored order.

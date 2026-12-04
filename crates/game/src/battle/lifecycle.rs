@@ -55,7 +55,7 @@ pub struct Input {
 enum Phase {
     Combat,
     VictoryFade,
-    VictoryPrepare,
+    StageResults,
     Results { age: u16 },
     Defeat { age: u8 },
     EscapeNotice { age: u8, forced: bool },
@@ -474,19 +474,14 @@ impl Lifecycle {
             entered = true;
         }
 
-        let victory_ready = battle.victory_animation_finished();
         let mut cues = candidate.world_update(battle, input.battle)?;
         if !entered {
             self.phase = match self.phase {
-                Phase::VictoryFade => {
-                    if victory_ready && battle.advance_transition()? {
-                        Phase::VictoryPrepare
-                    } else {
-                        Phase::VictoryFade
-                    }
-                }
-                Phase::VictoryPrepare => {
+                Phase::VictoryFade if battle.advance_victory_fade()? => {
                     cues.extend(battle.retire_combat()?);
+                    Phase::StageResults
+                }
+                Phase::StageResults => {
                     cues.extend(battle.stop_result_voices()?);
                     cues.extend(candidate.prepare_results(battle)?);
                     presentation.request(

@@ -326,19 +326,36 @@ fn results_camera_matches_recorded_victory_transition() {
         (230, [1143.2941, 222.34271, -808.009]),
         (409, [1076.7684, 222.34271, -894.74567]),
     ];
-    let mut camera = camera(&actors(), false);
-    let mut next_tick = 0;
-    for (tick, eye) in samples {
-        while next_tick <= tick {
-            camera.frame_results();
-            next_tick += 1;
-        }
-        assert_eq!(camera.pose.focus, [0., 112.5, 0.]);
-        for (actual, expected) in camera.pose.eye.into_iter().zip(eye) {
-            assert!(
-                (actual - expected).abs() < 0.012,
-                "result tick {tick}: {actual} != {expected}"
-            );
+    // Four active level-ups at Kilia and Sword Dancer. Age zero is the first staged frame.
+    let party_samples = [
+        (0, [-130.8399, 308.6477, 2496.5737]),
+        (20, [-130.8399, 308.6477, 2496.5737]),
+        (21, [-127.1555, 304.7247, 2446.698]),
+        (29, [-100.9125, 276.0377, 2081.925]),
+        (49, [-60.3375, 231.7578, 1518.8019]),
+        (88, [-34.4847, 231.7578, 1519.6088]),
+        (118, [-14.5907, 231.7578, 1519.9299]),
+        (163, [15.254, 231.7578, 1519.9235]),
+    ];
+    for (shot, samples) in [
+        (result::ResultShot::new(1, 120., false), samples),
+        (result::ResultShot::new(4, -3., false), party_samples),
+    ] {
+        let mut camera = camera(&actors(), false);
+        camera.result = Some(shot);
+        let mut next_tick = 0;
+        for (tick, eye) in samples {
+            while next_tick <= tick {
+                camera.frame_results();
+                next_tick += 1;
+            }
+            assert_eq!(camera.pose.focus, [0., 112.5, 0.]);
+            for (actual, expected) in camera.pose.eye.into_iter().zip(eye) {
+                assert!(
+                    (actual - expected).abs() < 0.012,
+                    "result tick {tick}: {actual} != {expected}"
+                );
+            }
         }
     }
 }
@@ -362,7 +379,12 @@ fn result_party_matches_recorded_three_and_four_member_victories() -> Result<()>
             prepare_actors(vec![actor(crate::Side::Party); positions.len()], 1).finish()?;
         battle.terminal.result = Some(crate::BattleResult::Victory);
         battle.retire_combat()?;
-        battle.arrange_result_actors(ActorId(celebrant))?;
+        let lineups = resonance_content::battle_victory::Lineups {
+            two: [[0.; 2]; 4],
+            three: [[0.; 2]; 4],
+            four: [[0.; 2]; 4],
+        };
+        battle.arrange_result_actors(&[ActorId(celebrant)], &lineups, 1, false)?;
         for (actor, position) in battle.actors().iter().zip(positions) {
             crate::tests::assert_vector_close(actor.position, position, 0.001);
         }
