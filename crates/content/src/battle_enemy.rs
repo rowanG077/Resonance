@@ -183,6 +183,7 @@ pub struct EntranceCamera {
 pub enum EntranceCue {
     Height(f32),
     Vertical(f32),
+    AnimationRate(f32),
     Pose {
         #[serde(with = "crate::battle_motion")]
         clip: u16,
