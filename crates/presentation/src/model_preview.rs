@@ -14,7 +14,6 @@ use bevy::{
         visibility::{NoFrustumCulling, RenderLayers},
     },
     ecs::system::SystemParam,
-    gltf::Gltf,
     image::{ImageLoaderSettings, ImageSampler},
     prelude::*,
     render::{
@@ -92,7 +91,7 @@ pub(super) fn synchronize_capture(app: &mut App) -> Result<()> {
         app.update();
         crate::playthrough::check_exit(app)?;
         ensure!(
-            snapshot(app.world()) == Some(expected),
+            snapshot(app.world()).as_ref() == Some(&expected),
             "preview advanced during readback"
         );
         std::thread::sleep(std::time::Duration::from_millis(1));
@@ -103,13 +102,11 @@ pub(super) fn synchronize_capture(app: &mut App) -> Result<()> {
 
 struct Part {
     spec: PreviewPart,
-    gltf: Handle<Gltf>,
+    art: crate::model_asset::Part,
     textures: Vec<Handle<Image>>,
     toon: Option<Handle<Image>>,
     root: Option<Entity>,
     materials: Vec<Handle<Surface>>,
-    clips: Vec<Handle<crate::sparse_animation::Clip>>,
-    motions: Vec<std::sync::Arc<resonance_content::animation::Motion>>,
     clip: Option<usize>,
     binding: crate::sparse_animation::Binding,
     bones: BTreeMap<String, Entity>,
@@ -122,7 +119,7 @@ impl Part {
         preview: &resonance_game::menu::preview::Preview<'_>,
     ) -> Option<(&'a resonance_content::animation::Motion, f32)> {
         let index = self.clip?;
-        let motion = &self.motions[index];
+        let motion = &self.art.motions[index];
         let tick = preview.sample(self.spec.scene.clips[index].duration_ticks());
         let frame =
             tick as f32 * resonance_content::animation::FRAME_HZ / resonance_content::ANIMATION_HZ;
@@ -172,11 +169,11 @@ struct Viewer {
     quad: Entity,
     composite: Handle<Composite>,
     record: Option<Record>,
+    requested: Option<PreviewId>,
     job: Option<Pending>,
     parts: Vec<Part>,
     /// Keep shared asset handles alive while the next preview acquires its own.
     retired: Vec<Part>,
-    sampled: crate::scene::SampledImages,
     started: Instant,
     status: PreviewStatus,
     behaviors: PreparationCache,
@@ -195,6 +192,7 @@ enum PreviewStatus {
 #[derive(Clone)]
 struct Record {
     id: PreviewId,
+    key: resonance_content::model_preview::Key,
     preview: Arc<ModelPreview>,
 }
 
@@ -210,7 +208,7 @@ pub(super) fn diagnostic(world: &World) -> Option<serde_json::Value> {
     Some(serde_json::json!({
         "requested_id": preview.id,
         "retained_id": record.id,
-        "document": record.preview.document,
+        "document": record.key.entry_path(),
         "status": format!("{:?}", viewer.status),
         "animation_tick": preview.animation_tick,
         "opacity": preview.opacity,
@@ -221,6 +219,7 @@ pub(super) fn diagnostic(world: &World) -> Option<serde_json::Value> {
             "mesh": part.spec.scene.mesh, "ready": part.ready,
             "materials": part.materials.len(), "animation_slot": part.spec.animation,
             "animation_duration_ticks": part.clip.map(|i| part.spec.scene.clips[i].duration_ticks()),
+            "animation_sample_ticks": part.clip.map(|i| preview.sample(part.spec.scene.clips[i].duration_ticks())),
         })).collect::<Vec<_>>(),
         "draws": {
             "armed": shared.armed, "expected": shared.expected.len(),
@@ -244,12 +243,9 @@ impl State<'_> {
 }
 #[derive(SystemParam)]
 struct AssetsForPreview<'w> {
-    images: ResMut<'w, Assets<Image>>,
+    models: crate::model_asset::ModelAssets<'w>,
     surfaces: ResMut<'w, Assets<Surface>>,
     composites: ResMut<'w, Assets<Composite>>,
-    clips: Res<'w, Assets<crate::sparse_animation::Clip>>,
-    gltfs: Res<'w, Assets<Gltf>>,
-    scenes: Res<'w, Assets<WorldAsset>>,
 }
 #[derive(SystemParam)]
 struct PreviewContext<'w> {
@@ -271,7 +267,6 @@ fn setup(
     mut images: ResMut<Assets<Image>>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut composites: ResMut<Assets<Composite>>,
-    sampled: Res<crate::scene::SampledImages>,
 ) {
     let size = display.map_or_else(crate::Resolution::default, |d| d.0);
     let mut target = Image::new_target_texture(
@@ -320,10 +315,10 @@ fn setup(
         quad,
         composite,
         record: None,
+        requested: None,
         job: None,
         parts: Vec::new(),
         retired: Vec::new(),
-        sampled: sampled.clone(),
         started: Instant::now(),
         status: PreviewStatus::Loading,
         behaviors: PreparationCache::default(),
@@ -430,7 +425,7 @@ fn prepare(
             return Ok(());
         };
         let selected = menu.preview().unwrap();
-        let same_selection = viewer.record.as_ref().is_some_and(|r| r.id == selected.id);
+        let same_selection = viewer.requested.as_ref() == Some(&selected.id);
         if same_selection && viewer.status == PreviewStatus::Unavailable {
             if menu.busy {
                 state.menu_mut().unwrap().busy = false;
@@ -448,16 +443,10 @@ fn prepare(
         let menu = state.menu_mut().unwrap();
         let selected = menu.preview().unwrap();
         if !same_selection {
-            let record = Record {
-                id: selected.id,
-                preview: Arc::new(selected.model.clone()),
-            };
-            viewer.record = Some(record.clone());
+            let model = selected.model.clone();
+            viewer.requested = Some(selected.id);
             viewer.status = PreviewStatus::Loading;
             menu.busy = true;
-            // Catalogue declarations have no GLB-derived bones yet. Preparation
-            // validates hidden geometry and attachments against the loaded model.
-            record.preview.validate_definition()?;
             viewer.behavior = None;
             viewer.behavior_tick = None;
             for part in &viewer.parts {
@@ -480,7 +469,7 @@ fn prepare(
                 .library()
                 .context("preview requires a named library")?
                 .clone();
-            viewer.job = Some(source.prepare(&record.preview, library)?);
+            viewer.job = Some(source.prepare(&model, library)?);
             viewer.started = Instant::now();
             *shared.0.lock().unwrap() = Default::default();
             assets
@@ -494,7 +483,8 @@ fn prepare(
         {
             let prepared = result?;
             let record = Record {
-                id: viewer.record.as_ref().unwrap().id,
+                id: viewer.requested.as_ref().unwrap().clone(),
+                key: prepared.key,
                 preview: prepared.model,
             };
             let behavior = record
@@ -521,7 +511,12 @@ fn prepare(
                 .parts
                 .iter()
                 .map(|spec| Part {
-                    gltf: server.load(format!("preview://{}", spec.scene.mesh)),
+                    art: crate::model_asset::Part::load_in(
+                        spec.scene.clone(),
+                        server,
+                        &crate::loading::LoadTasks::default(),
+                        bevy::asset::io::AssetSourceId::from("preview"),
+                    ),
                     textures: spec
                         .scene
                         .textures
@@ -530,7 +525,6 @@ fn prepare(
                             server
                                 .load_builder()
                                 .with_settings(|s: &mut ImageLoaderSettings| {
-                                    s.is_srgb = false;
                                     s.sampler = ImageSampler::linear();
                                 })
                                 .load(format!("preview://{path}"))
@@ -542,7 +536,6 @@ fn prepare(
                         server
                             .load_builder()
                             .with_settings(|s: &mut ImageLoaderSettings| {
-                                s.is_srgb = false;
                                 s.sampler = ImageSampler::linear();
                             })
                             .load(format!(
@@ -553,62 +546,35 @@ fn prepare(
                     spec: spec.clone(),
                     root: None,
                     materials: Vec::new(),
-                    clips: spec
-                        .scene
-                        .clips
-                        .iter()
-                        .map(|clip| {
-                            server
-                                .load_builder()
-                                .load(format!("preview://{}", clip.motion))
-                        })
-                        .collect(),
                     clip: None,
-                    motions: Vec::new(),
                     binding: Default::default(),
                     bones: BTreeMap::new(),
                     ready: false,
                 })
                 .collect();
         }
+        if viewer.job.is_some() {
+            ensure!(
+                viewer.started.elapsed().as_secs() < 60,
+                "model preview preparation timed out for {:?}",
+                viewer.requested
+            );
+            return Ok(());
+        }
         let record = viewer.record.clone().unwrap();
-        let mut sampled = std::mem::take(&mut viewer.sampled);
         for part in &mut viewer.parts {
-            for id in std::iter::once(part.gltf.id().untyped())
-                .chain(
-                    part.textures
-                        .iter()
-                        .chain(part.toon.iter())
-                        .map(|h| h.id().untyped()),
-                )
-                .chain(part.clips.iter().map(|h| h.id().untyped()))
-            {
-                if let Some(bevy::asset::LoadState::Failed(error)) = server.get_load_state(id) {
-                    anyhow::bail!("preview asset failed: {error}");
-                }
-                if let Some(bevy::asset::RecursiveDependencyLoadState::Failed(error)) =
-                    server.get_recursive_dependency_load_state(id)
-                {
-                    anyhow::bail!("preview dependency failed: {error}");
-                }
-            }
-            if !assets.gltfs.contains(&part.gltf) {
+            if !part.art.resolve(&mut assets.models)? {
                 continue;
             }
-            if !server.is_loaded_with_dependencies(part.gltf.id()) {
-                continue;
+            let mut ready = true;
+            for image in part.textures.iter().chain(&part.toon) {
+                ready &= crate::field_view::image_ready(server, &assets.models.images, image)?;
             }
-            if !part.clips.iter().all(|h| assets.clips.contains(h))
-                || !part
-                    .textures
-                    .iter()
-                    .chain(part.toon.iter())
-                    .all(|h| assets.images.contains(h.id()))
-            {
+            if !ready {
                 continue;
             }
             if part.root.is_none() {
-                part.instantiate(&mut commands, &mut assets, &record, &mut sampled)?;
+                part.instantiate(&mut commands, &mut assets, &record)?;
             }
             let root = part.root.unwrap();
             if part.ready || !entities.instances.contains(root) {
@@ -616,7 +582,6 @@ fn prepare(
             }
             part.bind(root, &mut commands, &entities, &record, shared)?;
         }
-        viewer.sampled = sampled;
         if !viewer.parts.is_empty() && viewer.parts.iter().all(|p| p.ready) {
             for part in &viewer.parts {
                 if let Some(bone) = &part.spec.attached_to {
@@ -655,7 +620,7 @@ fn prepare(
                     &p.spec.scene.mesh,
                     p.root,
                     p.ready,
-                    server.get_load_state(p.gltf.id())
+                    server.get_load_state(p.art.gltf.id())
                 ))
                 .collect::<Vec<_>>(),
             viewer
@@ -697,71 +662,24 @@ impl Part {
         commands: &mut Commands,
         assets: &mut AssetsForPreview,
         record: &Record,
-        sampled: &mut crate::scene::SampledImages,
     ) -> Result<()> {
-        let gltf = assets.gltfs.get(&self.gltf).unwrap();
-        let scene = &self.spec.scene;
-        let handle = gltf.scenes.first().context("preview has no scene")?;
-        crate::model_asset::prepared(
-            assets
-                .scenes
-                .get(handle)
-                .context("loaded preview scene missing")?,
-        )?
-        .check_bones(scene.bone_names.len())?;
-
-        ensure!(
-            gltf.meshes.len() == scene.materials.len(),
-            "preview material count differs from its recipe"
-        );
-        self.motions = self
-            .clips
-            .iter()
-            .zip(&scene.clips)
-            .map(|(handle, spec)| {
-                assets
-                    .clips
-                    .get(handle)
-                    .unwrap()
-                    .bind(&scene.bone_names, spec)
-            })
-            .collect::<Result<_>>()?;
-        for (index, spec) in scene.materials.iter().enumerate() {
-            let binding = |binding: &resonance_content::TextureBinding| {
-                (self.textures[binding.texture].clone(), binding.clone())
-            };
-            let base = crate::materials::TitleSurface {
-                vertex_color: spec.vertex_color,
-                uv_offsets: Vec4::from_array(
-                    self.spec.uv_offsets.get(index).copied().unwrap_or([0.; 4]),
-                ),
-                multiply: crate::scene::sampled_image(
-                    spec.multiply.as_ref().map(binding),
-                    &mut assets.images,
-                    sampled,
-                ),
-                constant_color: scene.outline_color_for(spec).is_some(),
-                tint: scene.outline_color_for(spec).map_or(Vec4::ONE, |c| {
-                    Vec4::from_array(c.map(|c| f32::from(c) / 255.))
-                }),
-                toon_ramp: spec.color.is_some().then(|| self.toon.clone()).flatten(),
-                field_light: preview_light(Vec3::new(0., 0., record.preview.elevation)),
-                shade_colors: [49., 66.].map(|v| Vec3::splat(v / 255.).extend(1.)),
-                // Fade each surface so overlapping triangles remain visible.
-                // The same prepared pipeline also handles full opacity.
-                blend: Some(if self.spec.additive {
-                    Blend::Additive
-                } else {
-                    Blend::Alpha
-                }),
-                depth_write: spec.depth_write,
-                cull: spec.cull,
-                ..crate::materials::TitleSurface::textured(crate::scene::sampled_image(
-                    spec.color.as_ref().map(binding),
-                    &mut assets.images,
-                    sampled,
-                ))
-            };
+        for (index, mut base) in self.art.surfaces().into_iter().enumerate() {
+            base.field_fog = false;
+            base.uv_offsets =
+                Vec4::from_array(self.spec.uv_offsets.get(index).copied().unwrap_or([0.; 4]));
+            base.toon_ramp = self.spec.scene.materials[index]
+                .color
+                .is_some()
+                .then(|| self.toon.clone())
+                .flatten();
+            base.field_light = preview_light(Vec3::new(0., 0., record.preview.elevation));
+            base.shade_colors = [49., 66.].map(|v| Vec3::splat(v / 255.).extend(1.));
+            // Fade each surface so overlapping triangles remain visible.
+            base.blend = Some(if self.spec.additive {
+                Blend::Additive
+            } else {
+                Blend::Alpha
+            });
             self.materials.push(assets.surfaces.add(base));
         }
         if let Some((index, _)) = self.spec.selected_clip()? {
@@ -774,7 +692,7 @@ impl Part {
                 Transform::default(),
             ))
             .id();
-        crate::model_asset::instantiate(commands, root, handle.clone());
+        crate::model_asset::instantiate(commands, root, self.art.scene.clone());
         self.root = Some(root);
         Ok(())
     }
@@ -1006,16 +924,23 @@ mod tests {
     use crate::sparse_animation::Binding;
     use bevy::ecs::system::RunSystemOnce;
 
-    fn part(spec: PreviewPart, binding: Binding) -> Part {
+    pub(super) fn part(spec: PreviewPart, binding: Binding) -> Part {
         Part {
+            art: crate::model_asset::Part {
+                spec: spec.scene.clone(),
+                has_eye_material: false,
+                gltf: Default::default(),
+                layout: None,
+                scene: Default::default(),
+                clips: vec![],
+                motions: vec![],
+                materials: vec![],
+            },
             spec,
-            gltf: Default::default(),
             textures: vec![],
             toon: None,
             root: None,
             materials: vec![],
-            clips: vec![],
-            motions: vec![],
             clip: None,
             binding,
             bones: Default::default(),
@@ -1128,10 +1053,9 @@ mod tests {
             spec.clone(),
             Binding(vec![(Entity::PLACEHOLDER, Transform::IDENTITY)]),
         );
-        part.motions.push(motion);
+        part.art.motions.push(motion);
         part.clip = Some(0);
         let catalogue = ModelPreview {
-            document: Default::default(),
             scale: 1.,
             elevation: 0.,
             parts: vec![spec],
@@ -1145,8 +1069,8 @@ mod tests {
         let mut poses = Vec::new();
         for (tick, expected) in [(0, 0.), (1, 0.5), (21, 10.5), (60, 30.), (61, 0.5)] {
             let preview = resonance_game::menu::preview::Preview {
-                id: PreviewId::Monster(0),
-                model: &catalogue,
+                id: PreviewId::Monster(resonance_content::monster::Key::new("monsters/test")?),
+                model: &resonance_content::model_preview::Key::new("models/previews/test")?,
                 yaw: 90.,
                 distance: 1.,
                 animation_tick: tick,
@@ -1176,6 +1100,9 @@ mod tests {
         struct Menu(resonance_game::menu::Menu);
 
         for paranoid in [false, true] {
+            let selected = PreviewId::Monster(
+                resonance_content::monster::Key::new("monsters/preview-test").unwrap(),
+            );
             let mut world = World::new();
             world.init_resource::<Assets<Image>>();
             world.init_resource::<Assets<Mesh>>();
@@ -1187,9 +1114,9 @@ mod tests {
             world.insert_resource(crate::diagnostics::Diagnostics(diagnostics.clone()));
             world.run_system_once(setup).unwrap();
             world.resource_mut::<Viewer>().record = Some(Record {
-                id: PreviewId::Monster(1),
+                id: selected.clone(),
+                key: resonance_content::model_preview::Key::new("models/previews/test").unwrap(),
                 preview: Arc::new(ModelPreview {
-                    document: None,
                     scale: 1.,
                     elevation: 0.,
                     parts: Vec::new(),
@@ -1247,7 +1174,7 @@ mod tests {
             );
             assert_eq!(
                 world.resource::<Viewer>().record.as_ref().unwrap().id,
-                PreviewId::Monster(1)
+                selected
             );
             assert!(
                 diagnostics.entries()[0]
@@ -1272,7 +1199,6 @@ mod tests {
             "mesh":"test.glb", "clips":[{"motion":"test.motion","slots":[0],"duration_seconds":1.}]
         }))?;
         let model = ModelPreview {
-            document: None,
             scale: 1.,
             elevation: 0.,
             parts: vec![spec.clone(); 2],
@@ -1280,8 +1206,8 @@ mod tests {
             behavior: None,
         };
         let preview = resonance_game::menu::preview::Preview {
-            id: PreviewId::Monster(0),
-            model: &model,
+            id: PreviewId::Monster(resonance_content::monster::Key::new("monsters/test")?),
+            model: &resonance_content::model_preview::Key::new("models/previews/test")?,
             yaw: 0.,
             distance: 1.,
             animation_tick: 0,
@@ -1306,7 +1232,7 @@ mod tests {
                 spec.clone(),
                 Binding(nodes.map(|entity| (entity, rest)).into()),
             );
-            part.motions.push(affine.clone());
+            part.art.motions.push(affine.clone());
             part
         });
         let mut poses = Vec::new();

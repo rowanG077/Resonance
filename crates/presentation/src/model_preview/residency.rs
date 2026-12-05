@@ -47,20 +47,12 @@ mod tests {
                 Visibility::Inherited,
             ))
             .id();
-        world.resource_mut::<Viewer>().parts.push(Part {
-            spec: serde_json::from_value(serde_json::json!({"mesh":"preview.glb"})).unwrap(),
-            gltf: Handle::default(),
-            textures: vec![],
-            toon: None,
-            root: Some(root),
-            materials: vec![],
-            clips: vec![],
-            motions: vec![],
-            clip: None,
-            binding: default(),
-            bones: BTreeMap::new(),
-            ready: true,
-        });
+        let mut part = super::super::tests::part(
+            serde_json::from_value(serde_json::json!({"mesh":"preview.glb"})).unwrap(),
+            default(),
+        );
+        part.root = Some(root);
+        world.resource_mut::<Viewer>().parts.push(part);
         sync(&mut world);
         assert!(
             world.get::<Mesh3d>(root).is_some(),
