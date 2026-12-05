@@ -32,8 +32,9 @@ fn fixed_camera_save_rebuilds_the_room_view() -> Result<()> {
     let eye = camera.current().position;
     let saved = field.checkpoint()?;
     assert!(saved.camera.is_none());
-    let package = new_game::FieldPackage::prepare(&root, 211, &mut Default::default(), || false)?;
-    let (mut restored, checkpoint) = package.restore(&saved, new_game::available_fields(&root)?)?;
+    let package =
+        new_game::FieldPackage::prepare(&root, &saved.field, &mut Default::default(), || false)?;
+    let (mut restored, checkpoint) = package.restore(&saved, package.files.catalogue()?.clone())?;
     crate::saves::assert_checkpoint(&checkpoint.unwrap(), &saved)?;
     let camera = restored.events.world.field_camera.as_ref().unwrap();
     assert!(!camera.current().anchor_to_actor);
@@ -50,17 +51,27 @@ fn assets_root() -> Result<PathBuf> {
         std::env::var_os("RESONANCE_TEST_ASSETS").context("set RESONANCE_TEST_ASSETS")?,
     ))
 }
+fn native<T: resonance_content::resources::Resource>(
+    id: u32,
+) -> Result<resonance_content::resources::Key<T>> {
+    let library = resonance_content::library::Library::open(&assets_root()?, &[])?;
+    library.native_key::<T>(id)
+}
+fn native_field(id: u32) -> Result<resonance_content::field::document::Key> {
+    native(id)
+}
 fn configured(
     fixture: StoryFixture,
     map: u32,
     configure: impl FnOnce(&mut resonance_game::field::FieldEntry) -> Result<()>,
 ) -> Result<Scene> {
     let root = assets_root()?;
-    let package = new_game::FieldPackage::prepare(&root, map, &mut Default::default(), || false)?;
+    let key = native_field(map)?;
+    let package = new_game::FieldPackage::prepare(&root, &key, &mut Default::default(), || false)?;
     let data = Arc::new(resonance_content::session::SessionData::load(
         &package.files,
     )?);
-    let mut entry = fixture.entry(data, new_game::available_fields(&root)?)?;
+    let mut entry = fixture.entry(data, package.files.catalogue()?.clone())?;
     configure(&mut entry)?;
     Scene::enter(&package, entry)
 }
@@ -168,7 +179,6 @@ fn mission(field: &FieldSession, address: u16) -> i32 {
 fn skip_battle(field: &mut FieldSession) -> Result<bool> {
     field
         .events
-        .world
         .skip_battle_as_victory()
         .map_err(anyhow::Error::msg)
 }
@@ -220,7 +230,7 @@ fn guard_entrance_event_can_pause_the_guards() -> Result<()> {
         |field| Ok(field.events.world.field_transition.is_some()),
     )?;
     field.follow_transition(&assets_root()?)?;
-    assert_eq!(field.map_id, 268);
+    assert_eq!(field.field.field, native_field(268)?);
     field.advance_until(|field| {
         field
             .events
@@ -373,7 +383,7 @@ fn sylvarant_electrified_drones_open_the_panel_door() -> Result<()> {
             .as_ref()
             .context("walk through the opened panel door")?
             .map,
-        269
+        native_field(269)?
     );
     assert!(field.events.exploration_error.is_none());
     Ok(())
@@ -406,14 +416,14 @@ fn asgard_kvar_preparation_can_restore_a_party_with_empty_slots() -> Result<()> 
     assert!(field.events.trigger(6001, false)?);
     field.advance_until(|field| field.events.world.field_transition.is_some())?;
     field.follow_transition(&assets_root()?)?;
-    assert_eq!(field.map_id, 214);
+    assert_eq!(field.field.field, native_field(214)?);
     field.advance_until(FieldSession::player_has_control)?;
     assert!(field.events.trigger(6001, true)?);
     field.advance_until(|field| field.events.world.field_transition.is_some())?;
     assert_eq!(mission(&field, 0xe0), 3100);
     assert_eq!(
         field.events.world.field_transition.as_ref().unwrap().map,
-        211
+        native_field(211)?
     );
     assert!(!field.party().formation.is_empty());
     Ok(())
@@ -484,7 +494,7 @@ fn scenery_materials_animate_on_the_visible_objects() -> Result<()> {
         (MANA_START, 362, 999998, None),
         (THODA_START, 6, 6000, Some((0xc4, 13_000))),
     ] {
-        let (_, assets) = document::capture_scene(&mut snapshot, map, || false)?;
+        let (_, assets) = document::capture_scene(&mut snapshot, &native_field(map)?, || false)?;
         let mut field = configured(destination, map, |entry| {
             if let Some((address, value)) = mission {
                 entry
@@ -511,12 +521,14 @@ fn scenery_materials_animate_on_the_visible_objects() -> Result<()> {
         let parts = assets
             .parts
             .iter()
-            .filter(|part| u32::from(part.resource) + SCENERY_RESOURCE_BASE == actor.resource)
+            .filter(|part| {
+                Some(u32::from(part.resource) + SCENERY_RESOURCE_BASE) == actor.model_resource()
+            })
             .chain(
                 assets
                     .actors
                     .iter()
-                    .filter(|model| model.resource == actor.resource)
+                    .filter(|model| Some(model.resource) == actor.model_resource())
                     .flat_map(|model| &model.parts),
             );
         assert!(
@@ -554,7 +566,7 @@ fn mana_intro() -> Result<Scene> {
     field.advance_until(|field| field.events.world.field_transition.is_some())?;
     assert_eq!(mission(&field, 0xcc), 11_000);
     field.follow_transition(&assets_root()?)?;
-    assert_eq!(field.map_id, 364);
+    assert_eq!(field.field.field, native_field(364)?);
     field.replay_to_control(&assets_root()?)?;
     Ok(field)
 }
@@ -570,7 +582,8 @@ fn mana_reunion_restores_both_groups_with_empty_slots() -> Result<()> {
         .memory
         .write(0xcc, symphonia_script::Width::S32, 13_500)?;
     let root = PathBuf::from(std::env::var_os("RESONANCE_TEST_ASSETS").unwrap());
-    let package = new_game::FieldPackage::prepare(&root, 366, &mut Default::default(), || false)?;
+    let key = native_field(366)?;
+    let package = new_game::FieldPackage::prepare(&root, &key, &mut Default::default(), || false)?;
     let mut field = Scene::enter(
         &package,
         resonance_game::field::FieldEntry {
@@ -578,7 +591,7 @@ fn mana_reunion_restores_both_groups_with_empty_slots() -> Result<()> {
             data: Some(Arc::new(resonance_content::session::SessionData::load(
                 &package.files,
             )?)),
-            available_fields: new_game::available_fields(&root)?,
+            available_fields: package.files.catalogue()?.clone(),
             position: [-400., 2600., 913.],
             ..Default::default()
         },
@@ -589,7 +602,9 @@ fn mana_reunion_restores_both_groups_with_empty_slots() -> Result<()> {
     let party = field.party();
     for id in [1, 2, 3, 4, 9] {
         assert!(
-            party.formation.contains(&id),
+            party
+                .formation
+                .contains(&native::<resonance_content::characters::Entry>(id)?),
             "missing reunited member {id}"
         );
     }
@@ -646,16 +661,19 @@ fn palmacosta_post_boss_exit_runs_the_ranch_destruction() -> Result<()> {
 
         Ok(())
     })?;
-    let mut visited = vec![field.map_id];
+    let mut visited = vec![field.field.field.clone()];
     let root = assets_root()?;
     field.replay(|scene| {
         if scene.events.world.field_transition.is_some() {
             scene.follow_transition(&root)?;
-            visited.push(scene.map_id);
+            visited.push(scene.field.field.clone());
         }
         Ok(scene.events.world.world_transition.is_some())
     })?;
-    assert_eq!(visited, [198, 207, 198]);
+    assert_eq!(
+        visited,
+        [native_field(198)?, native_field(207)?, native_field(198)?]
+    );
     assert_eq!(mission(&field, 0xb8), 8000);
     assert!(field.events.exploration_error.is_none());
     Ok(())
@@ -789,8 +807,8 @@ fn iselia_chest_notice_clears_a_declined_elevator_choice() -> Result<()> {
     );
     assert!(!field.events.world.choices[&0].operation.is_pending());
 
-    const REWARD: u16 = 390;
-    let count = field.party().items.get(&REWARD).copied().unwrap_or(0);
+    let reward = native::<resonance_content::items::Entry>(390)?;
+    let count = field.party().items.get(&reward).copied().unwrap_or(0);
     let actor = field.actor_mut(player);
     actor.position = [364., -852., 0.];
     actor.face(180.);
@@ -805,7 +823,7 @@ fn iselia_chest_notice_clears_a_declined_elevator_choice() -> Result<()> {
         field.events.world.choices.is_empty(),
         "choice cursor leaked into the chest notice"
     );
-    assert_eq!(field.party().items[&REWARD], count + 1);
+    assert_eq!(field.party().items[&reward], count + 1);
     field.step(FieldInput {
         pressed_buttons: [Button::Accept].into(),
         ..Default::default()
@@ -824,8 +842,16 @@ fn iselia_exit_restores_the_party_and_finishes_the_scene() -> Result<()> {
     assert_eq!(field.story_progress()?, 20_308_000);
     let party = field.party();
     assert_eq!(party.formation.len(), 8);
-    assert!(party.formation.iter().all(|id| *id != 0));
-    assert_eq!(party.field_leader, 1);
+    assert!(
+        party
+            .formation
+            .iter()
+            .all(|key| party.member(key).is_some())
+    );
+    assert_eq!(
+        party.field_leader,
+        Some(native::<resonance_content::characters::Entry>(1)?)
+    );
     field.follow_transition(&assets_root()?)?;
     let mut saw_movie = false;
     field.replay(|f| {
@@ -906,12 +932,7 @@ fn triet_memory_circle_replaces_sealed_geometry_when_unlocked() -> Result<()> {
     let flag = point.unlock_flag.context("sealed circle flag")?;
     let check = |field: &FieldSession, hidden: &str| {
         let actor = &field.events.world.actors[&id];
-        let names = &field
-            .events
-            .resources()
-            .model(actor.resource)
-            .unwrap()
-            .names;
+        let names = &field.events.resources().actor_model(actor).unwrap().names;
         for (node, name) in names.iter().enumerate() {
             assert_eq!(
                 actor.appearance.hidden_nodes.contains(&(node as u16)),
@@ -1001,7 +1022,10 @@ fn thoda_ring_shots_light_both_torches_and_fill_the_upper_cup() -> Result<()> {
 #[ignore = "requires locally cooked Iselia fields and overworld; no devices"]
 fn iselia_first_tutorial_skips_both_battles_and_enters_the_overworld() -> Result<()> {
     let mut field = enter(MARTEL_START, 332, Some(2500))?;
-    field.party_mut().formation = vec![1, 2, 3];
+    field.party_mut().formation = [1, 2, 3]
+        .into_iter()
+        .map(native::<resonance_content::characters::Entry>)
+        .collect::<Result<_>>()?;
     field.advance_until(FieldSession::player_has_control)?;
     assert!(field.events.trigger(2002, false)?);
     // The field requests two tutorial encounters. Supply victory explicitly;
@@ -1011,7 +1035,7 @@ fn iselia_first_tutorial_skips_both_battles_and_enters_the_overworld() -> Result
         let request = field.events.world.battle_request.as_ref().unwrap();
         assert_eq!(
             request.setup.encounter,
-            resonance_events::battle::Encounter::Formation(formation)
+            resonance_events::battle::Encounter::Formation(native(formation)?)
         );
         skip_battle(&mut field)?;
     }
@@ -1023,7 +1047,13 @@ fn iselia_first_tutorial_skips_both_battles_and_enters_the_overworld() -> Result
     assert!(field.events.trigger(1006, true)?);
     field.advance_until(|field| field.events.world.world_transition.is_some())?;
     let request = field.events.world.world_transition.as_ref().unwrap();
-    assert_eq!((request.location, request.direction), (2, 6));
+    assert_eq!(
+        request.target,
+        resonance_events::WorldTarget::Landmark {
+            key: native(2)?,
+            direction: 6
+        }
+    );
     let root = assets_root()?;
     let package = crate::overworld::Package::prepare(
         &root,
@@ -1065,7 +1095,13 @@ fn martel_golem_scene_precedes_the_ring_pickup() -> Result<()> {
     field.advance_until(FieldSession::player_has_control)?;
     assert_eq!(field.story_progress()?, 104_000);
     let party = field.party();
-    assert!(!party.items.contains_key(&resonance_events::ring::ITEM));
+    assert!(
+        !party
+            .items
+            .contains_key(&native::<resonance_content::items::Entry>(
+                resonance_events::ring::ITEM.into()
+            )?)
+    );
     assert_eq!(
         party.travel.sorcerers_ring,
         resonance_events::ring::SorcerersRing::Disabled
@@ -1236,12 +1272,18 @@ fn story_scenes_reach_their_next_stage() -> Result<()> {
         if map == 276 && before == 1_107_000 {
             let party = field.events.world.party.as_ref().unwrap();
             assert_eq!(
-                (party.members[1].ex_gems[0], party.members[1].ex_skills[0]),
-                (1, 1)
+                (
+                    party.member(&native(2)?).unwrap().ex_gems[0],
+                    party.member(&native(2)?).unwrap().ex_skills[0].clone()
+                ),
+                (1, Some(native(1)?))
             );
             assert_eq!(
-                (party.members[8].ex_gems[0], party.members[8].ex_skills[0]),
-                (1, 5)
+                (
+                    party.member(&native(9)?).unwrap().ex_gems[0],
+                    party.member(&native(9)?).unwrap().ex_skills[0].clone()
+                ),
+                (1, Some(native(5)?))
             );
         }
     }

@@ -31,14 +31,25 @@ impl std::ops::DerefMut for Scene {
     }
 }
 impl Scene {
+    pub(crate) fn native_sound(&self, id: u32) -> Result<resonance_content::sound::Key> {
+        let library = self
+            .events
+            .resources()
+            .namespace()
+            .map_err(anyhow::Error::msg)?;
+        resonance_content::sound::Key::new(library.native_asset("sound", id)?.key)
+    }
+
     pub(crate) fn story(
         root: &std::path::Path,
         map: u32,
         story: i32,
         configure: impl FnOnce(&mut FieldEntry) -> Result<()>,
     ) -> Result<Self> {
+        let library = resonance_content::library::Library::open(root, &[])?;
+        let field = library.native_key::<resonance_content::field::document::Definition>(map)?;
         let package =
-            new_game::FieldPackage::prepare(root, map, &mut Default::default(), || false)?;
+            new_game::FieldPackage::prepare(root, &field, &mut Default::default(), || false)?;
         let data = Arc::new(resonance_content::session::SessionData::load(
             &package.files,
         )?);
@@ -51,7 +62,7 @@ impl Scene {
                 ..Default::default()
             },
             data: Some(data),
-            available_fields: new_game::available_fields(root)?,
+            available_fields: package.files.catalogue()?.clone(),
             ..Default::default()
         };
         entry
@@ -118,7 +129,7 @@ impl Scene {
         }
         anyhow::bail!(
             "field {} timed out; control={}, waits={:?}",
-            self.map_id,
+            self.field.field,
             self.player_has_control(),
             self.events.pending_operations()
         )
@@ -139,7 +150,6 @@ impl Scene {
             battles += usize::from(
                 scene
                     .events
-                    .world
                     .skip_battle_as_victory()
                     .map_err(anyhow::Error::msg)?,
             );
@@ -174,7 +184,7 @@ impl Scene {
             .as_ref()
             .context("field transition")?;
         let package =
-            new_game::FieldPackage::prepare(root, request.map, &mut Default::default(), || false)?;
+            new_game::FieldPackage::prepare(root, &request.map, &mut Default::default(), || false)?;
         let mut field = package.transition(&self.field)?;
         self.audio.enter(package.audio.clone(), &mut field)?;
         self.field.events.cancel();

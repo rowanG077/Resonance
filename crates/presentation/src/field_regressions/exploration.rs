@@ -1,3 +1,4 @@
+use super::native_field;
 use super::{assets_root as root, *};
 use anyhow::ensure;
 use resonance_events::input::Button;
@@ -26,7 +27,10 @@ fn enter_story(
             .event_flags
             .extend([22].into_iter().chain(flags.iter().copied()));
         let party = entry.persistent.party.as_mut().unwrap();
-        party.formation = vec![1, 2, 3, 4];
+        party.formation = [1, 2, 3, 4]
+            .into_iter()
+            .map(native::<resonance_content::characters::Entry>)
+            .collect::<Result<_>>()?;
         party.gald = 100_000;
         party.travel.overworld = Some(resonance_content::overworld::TravelState {
             world: resonance_content::overworld::World::Sylvarant,
@@ -89,7 +93,10 @@ fn yuan_keeps_his_wings_when_the_departure_script_reuses_their_id() -> Result<()
     let mut field = Scene::story(&root()?, 416, 10_502_000, |entry| {
         entry.position = [3044., -963., 379.];
         entry.persistent.event_flags.insert(63);
-        entry.persistent.party.as_mut().unwrap().formation = vec![1, 2, 3, 5, 6, 7, 8, 9];
+        entry.persistent.party.as_mut().unwrap().formation = [1, 2, 3, 5, 6, 7, 8, 9]
+            .into_iter()
+            .map(native::<resonance_content::characters::Entry>)
+            .collect::<Result<_>>()?;
         Ok(())
     })?;
     field.advance_until(FieldSession::player_has_control)?;
@@ -98,10 +105,10 @@ fn yuan_keeps_his_wings_when_the_departure_script_reuses_their_id() -> Result<()
     let mut saw_duplicate = false;
     let battles = field.replay(|field| {
         if let Some(wings) = field.events.world.actors.get(&90025) {
-            assert_eq!(wings.resource, 0xffee0002);
+            assert_eq!(wings.native_resource, Some(0xffee0002));
             saw_wings = true;
             saw_duplicate |= field.events.world.actors.iter().any(|(&id, actor)| {
-                id < 0 && actor.wings.is_some() && actor.resource == 0xffee0000
+                id < 0 && actor.wings.is_some() && actor.native_resource == Some(0xffee0000)
             });
         }
         Ok(field.player_has_control() && mission(field, 0x40) == 10_602_000)
@@ -133,7 +140,8 @@ fn salvation_stairs_and_world_exits_are_walkable() -> Result<()> {
             .world
             .field_transition
             .as_ref()
-            .is_some_and(|r| r.map == 96),
+            .map(|r| &r.map)
+            == Some(&native_field(96)?),
         "stairs did not lead upstairs: {:?}",
         player(&inside)
     );
@@ -154,7 +162,7 @@ fn salvation_stairs_and_world_exits_are_walkable() -> Result<()> {
                 .world
                 .world_transition
                 .as_ref()
-                .is_some_and(|r| r.location == 28),
+                .is_some_and(|r| matches!(&r.target,resonance_events::WorldTarget::Landmark{key,..} if *key==native(28).unwrap())),
             "outside did not return to world"
         );
     }
@@ -248,7 +256,7 @@ fn iselia_denial_preserves_the_return_to_world() -> Result<()> {
             .world
             .world_transition
             .as_ref()
-            .is_some_and(|r| r.location == 2),
+            .is_some_and(|r| matches!(&r.target,resonance_events::WorldTarget::Landmark{key,..} if *key==native(2).unwrap())),
         "denied entry did not return to Iselia's landmark"
     );
     Ok(())
@@ -270,19 +278,14 @@ fn palmacosta_inn_rest_preserves_field_control() -> Result<()> {
     );
     let party = field.events.world.party.as_ref().unwrap();
     ensure!(
-        party.gald == 99_760 && party.viewed_skits.contains(&454),
+        party.gald == 99_760 && party.viewed_skits.contains(&native(454)?),
         "inn rest/skit did not complete"
     );
     walk_to(&mut field, [80., 0.], false)?;
     walk_to(&mut field, [80., -105.], true)?;
     settle(&mut field)?;
     ensure!(
-        field
-            .events
-            .world
-            .field_transition
-            .as_ref()
-            .is_some_and(|t| t.map == 54),
+        field.events.world.field_transition.as_ref().map(|t| &t.map) == Some(&native_field(54)?),
         "inn exit did not return to Palmacosta"
     );
     Ok(())
@@ -350,12 +353,7 @@ fn salvation_beds_preserve_npcs_camera_and_downstairs_exit() -> Result<()> {
     }
     settle(&mut field)?;
     ensure!(
-        field
-            .events
-            .world
-            .field_transition
-            .as_ref()
-            .is_some_and(|t| t.map == 95),
+        field.events.world.field_transition.as_ref().map(|t| &t.map) == Some(&native_field(95)?),
         "downstairs did not open"
     );
     Ok(())
@@ -483,8 +481,8 @@ fn gaoracchia_enemy_encounters_the_party_while_sunlight_is_held() -> Result<()> 
         // Stand in the path of the approaching enemy.
         entry.position = [308., -1650., -35.];
         let party = entry.persistent.party.as_mut().unwrap();
-        party.formation = vec![1];
-        party.items.insert(ITEM, 1);
+        party.formation = vec![native(1)?];
+        party.items.insert(native(u32::from(ITEM))?, 1);
         party.travel.sorcerers_ring = SorcerersRing::Sunlight;
         party.travel.ring_timer = 1000;
         Ok(())
@@ -523,13 +521,14 @@ fn thoda_rocks_stay_paused_and_entrance_ambience_is_prepared() -> Result<()> {
     field.events.world.actors.get_mut(&id).unwrap().position = [433., 2420., 333.];
     let first = field.audio.commands.len();
     field.ticks(10, Default::default())?;
+    let entrance = field.native_sound(286)?;
     ensure!(
         field.audio.commands[first..]
             .iter()
             .any(|(_, _, command)| matches!(
                 command,
-                resonance_events::AudioCommand::Sound { id: 286, .. }
-                    | resonance_events::AudioCommand::RepeatSound { id: 286, .. }
+                resonance_events::AudioCommand::Named(resonance_events::NamedAudioCommand::Sound { sound, .. })
+                    if sound == &entrance
             )),
         "Thoda approach did not play its ambient sound"
     );
@@ -572,8 +571,8 @@ fn thoda_balance_keeps_scripted_movement_and_puzzle_audio() -> Result<()> {
             .write(0x4c, symphonia_script::Width::S32, 201)?;
         entry.persistent.event_flags.insert(151);
         let party = entry.persistent.party.as_mut().unwrap();
-        party.formation = vec![1];
-        party.items.insert(55, 1);
+        party.formation = vec![native(1)?];
+        party.items.insert(native(55)?, 1);
         party.travel.sorcerers_ring = SorcerersRing::Fire;
         Ok(())
     })?;
