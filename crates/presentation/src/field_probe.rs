@@ -39,7 +39,6 @@ impl FieldCapture {
                 speculative: false,
                 assets: root.into(),
                 mods: Vec::new(),
-                script_root: None,
                 capture: Some(output.into()),
                 presentation_start: None,
                 replay: None,

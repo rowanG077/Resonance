@@ -131,8 +131,7 @@ pub(super) fn finish_models(
             continue;
         };
         let spec = &art.models[&part.resource][part.part].spec;
-        let double_sided =
-            actor.ring_station || actor.resource == resonance_content::field::SAVE_POINT_RESOURCE;
+        let double_sided = actor.ring_station || art.save_points.contains(&part.resource);
         let world = helper
             .compute_global_transform(entity)
             .expect("prepared model root")

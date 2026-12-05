@@ -142,7 +142,7 @@ fn sample_tracks<'a>(
 
 #[derive(Clone, Copy)]
 struct ActorSample<'a> {
-    resource: u32,
+    resource: Option<u32>,
     wings: Option<&'a Wings>,
     tick: u32,
     effect_tick: u32,
@@ -179,11 +179,12 @@ impl<'a> ActorSample<'a> {
                 .map_or(0., |w| w.layer(self.pass, self.effect_tick).pose_delay)
         };
         let echo_weight = echo.and_then(|e| e.entrance_weight(self.tick));
+        let resource = self.resource?;
         let index = model
             .spec
             .clips
             .iter()
-            .position(|clip| animation.matches(clip, self.resource))?;
+            .position(|clip| animation.matches(clip, resource))?;
         let spec = &model.spec.clips[index];
         let duration = spec.duration_seconds * resonance_content::ANIMATION_HZ;
         let mut time = animation.sample(self.tick, 0, duration);

@@ -12,12 +12,12 @@ use std::{
 pub(super) struct Shared(Arc<Mutex<Report>>);
 #[derive(Default)]
 struct Report {
-    map: Option<u32>,
+    map: Option<resonance_content::field::document::Key>,
     draws: gpu::Report,
 }
 #[derive(Resource, Clone)]
 struct Preparation {
-    map: u32,
+    map: resonance_content::field::document::Key,
     started: Instant,
     // Prefetch has no live artwork yet. A final submission belongs to one model revision.
     model_revision: Option<u64>,
@@ -106,13 +106,13 @@ fn prepare_capture(
             }
         }
         let preparation = Preparation {
-            map: art.map,
+            map: art.map.clone(),
             started: Instant::now(),
             model_revision: Some(art.model_revision),
             samples,
         };
         *report = Report {
-            map: Some(art.map),
+            map: Some(art.map.clone()),
             ..default()
         };
         preparation.models(art.models.values().flatten(), &mut report);
@@ -153,7 +153,7 @@ fn retire(
         }
         !session
             .as_ref()
-            .is_some_and(|session| session.is_field() && session.map_id() == preparation.map)
+            .is_some_and(|session| session.field_key() == Some(&preparation.map))
     });
     if !stale && (session.as_ref().is_some_and(|s| s.is_field()) || pending.is_some()) {
         return;
@@ -278,8 +278,7 @@ fn resolve_prefetch(
     let Some(mut graphics) = graphics else { return };
     if graphics.disabled
         || !(pending.is_some_and(|pending| pending.map == graphics.map)
-            || session
-                .is_some_and(|session| session.is_field() && session.map_id() == graphics.map))
+            || session.is_some_and(|session| session.field_key() == Some(&graphics.map)))
     {
         return;
     }
@@ -287,10 +286,6 @@ fn resolve_prefetch(
         let mut changed = Vec::new();
         for (&resource, parts) in &mut graphics.models {
             for (index, part) in parts.iter_mut().enumerate() {
-                anyhow::ensure!(
-                    part.load_error(&assets.server).is_none(),
-                    "early field model failed"
-                );
                 let unresolved = part.layout.is_none();
                 if part.resolve(&mut assets)? && unresolved {
                     changed.push((resource, index));
@@ -327,7 +322,7 @@ fn begin(
         art.ready
             && session.as_ref().is_some_and(|session| {
                 session.is_field()
-                    && session.map_id() == art.map
+                    && session.field_key() == Some(&art.map)
                     && session.events().world.field_transition.is_none()
                     && session.events().world.world_transition.is_none()
             })
@@ -343,7 +338,7 @@ fn begin(
     }
     let early = art.is_none();
     let (map, models, toon) = match &art {
-        Some(art) => (art.map, &art.models, &art.toon_ramp),
+        Some(art) => (art.map.clone(), &art.models, &art.toon_ramp),
         None => {
             let Some(graphics) = graphics.as_ref().filter(|graphics| {
                 !graphics.changed.is_empty()
@@ -355,13 +350,13 @@ fn begin(
                     && (pending
                         .as_ref()
                         .is_some_and(|pending| pending.map == graphics.map)
-                        || session.as_ref().is_some_and(|session| {
-                            session.is_field() && session.map_id() == graphics.map
-                        }))
+                        || session
+                            .as_ref()
+                            .is_some_and(|session| session.field_key() == Some(&graphics.map)))
             }) else {
                 return;
             };
-            (graphics.map, &graphics.models, &graphics.toon_ramp)
+            (graphics.map.clone(), &graphics.models, &graphics.toon_ramp)
         }
     };
     let backdrop = if early {
@@ -396,13 +391,13 @@ fn begin(
         ),
         None => (
             Preparation {
-                map,
+                map: map.clone(),
                 model_revision: None,
                 samples,
                 started: Instant::now(),
             },
             Report {
-                map: Some(map),
+                map: Some(map.clone()),
                 ..Default::default()
             },
         ),
@@ -934,8 +929,12 @@ mod tests {
             || std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../local/all-assets"),
             Into::into,
         );
-        let package =
-            crate::new_game::FieldPackage::prepare(&root, 332, &mut Default::default(), || false)?;
+        let package = crate::new_game::FieldPackage::prepare(
+            &root,
+            &resonance_content::library::Library::open(&root, &[])?.native_key(332)?,
+            &mut Default::default(),
+            || false,
+        )?;
         let checkpoint = crate::test_support::field_checkpoint(&package.files)?;
         let mut session =
             crate::new_game::Session::load_prepared(Arc::new(package), Some(checkpoint), None)?;
@@ -982,11 +981,11 @@ mod tests {
         let submit = |world: &mut World| {
             let art = world.resource::<Art>();
             *world.resource::<Shared>().0.lock().unwrap() = Report {
-                map: Some(art.map),
+                map: Some(art.map.clone()),
                 ..default()
             };
             world.insert_resource(Preparation {
-                map: art.map,
+                map: art.map.clone(),
                 model_revision: Some(art.model_revision),
                 samples: 1,
                 started: Instant::now(),
@@ -1042,12 +1041,13 @@ mod tests {
         world.insert_resource(resident.clone());
         world.init_resource::<Shared>();
         world.insert_resource(Preparation {
-            map: 340,
+            map: resonance_content::field::document::Key::new("fields/test/retirement").unwrap(),
             started: Instant::now(),
             model_revision: Some(0),
             samples: 1,
         });
-        world.resource::<Shared>().0.lock().unwrap().map = Some(340);
+        world.resource::<Shared>().0.lock().unwrap().map =
+            Some(resonance_content::field::document::Key::new("fields/test/retirement").unwrap());
 
         // Covers both returning from a field and subsequent title-only updates.
         for _ in 0..2 {

@@ -7,11 +7,16 @@ use resonance_content::{animation::Skeleton, field::document, library::Library};
 fn triet_barrier_stays_raised_between_its_open_and_close_animations() -> anyhow::Result<()> {
     let root = std::path::PathBuf::from(std::env::var_os("RESONANCE_TEST_ASSETS").unwrap());
     let library = Library::open(&root, &[])?;
-    let (_, assets) = document::capture_scene(&mut library.snapshot(), 221, || false)?;
+    let key = library.native_key::<document::Definition>(221)?;
+    let (_, assets) = document::capture_scene(&mut library.snapshot(), &key, || false)?;
+    let barrier = *assets
+        .model_bindings
+        .get(&0xffee_000b)
+        .ok_or_else(|| anyhow::anyhow!("Triet barrier native model binding"))?;
     let model = &assets
         .actors
         .iter()
-        .find(|a| a.resource == 0xffee_000b)
+        .find(|a| a.resource == barrier)
         .unwrap()
         .parts[0];
     let skeleton = Skeleton::from_glb(&std::fs::read(root.join(&model.mesh))?)?;
