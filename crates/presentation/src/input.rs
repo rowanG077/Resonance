@@ -590,6 +590,11 @@ mod tests {
     use resonance_battle::{ActorId, Control, ControllerPort, Side};
     use resonance_content::input::{ArteBinding, InputChord};
 
+    fn arte(id: u16) -> resonance_content::arte::document::Key {
+        resonance_content::arte::document::Key::new(format!("battle/artes/input-test-{id}"))
+            .unwrap()
+    }
+
     #[test]
     fn title_menu_owns_bindings_and_edits_until_it_closes() {
         use resonance_game::menu::{Menu, Page};
@@ -1056,7 +1061,7 @@ mod tests {
                 );
                 chord.validate(&map).unwrap();
                 let binding = [ArteBinding {
-                    technique: 66,
+                    technique: arte(66),
                     chord,
                 }];
                 let resolution = resolve_arte_bindings(
@@ -1073,7 +1078,7 @@ mod tests {
                     )],
                 );
                 assert_eq!(resolution.selected.len(), 1);
-                assert_eq!(resolution.selected[0].binding.technique, 66);
+                assert_eq!(resolution.selected[0].binding.technique, arte(66));
             }
         }
         assert!(
@@ -1093,11 +1098,11 @@ mod tests {
         let axis = PhysicalInput::Axis(AxisDirection::LeftRight);
         let bindings = [
             [ArteBinding {
-                technique: 1,
+                technique: arte(1),
                 chord: InputChord(vec![cancel.clone()]),
             }],
             [ArteBinding {
-                technique: 35,
+                technique: arte(35),
                 chord: InputChord(vec![cancel.clone(), axis.clone()]),
             }],
         ];
@@ -1131,10 +1136,10 @@ mod tests {
         assert!(sample(0, &manual).selected.is_empty());
         let resolution = sample(2, &manual);
         assert_eq!(resolution.selected.len(), 1);
-        assert_eq!(resolution.selected[0].binding.technique, 35);
+        assert_eq!(resolution.selected[0].binding.technique, arte(35));
         assert_eq!(resolution.active.len(), 2);
         assert_eq!(resolution.consumed, physical.pressed);
-        assert_eq!(sample(0, &auto).selected[0].binding.technique, 35);
+        assert_eq!(sample(0, &auto).selected[0].binding.technique, arte(35));
         assert!(sample(2, &auto).selected.is_empty());
         let single = resolve_arte_bindings(
             0,
@@ -1152,7 +1157,7 @@ mod tests {
                 bindings[0].as_slice(),
             )],
         );
-        assert_eq!(single.selected[0].binding.technique, 1);
+        assert_eq!(single.selected[0].binding.technique, arte(1));
     }
     #[test]
     fn independent_ai_character_hotkeys_are_not_limited_to_one_per_controller() {
@@ -1165,7 +1170,7 @@ mod tests {
         ];
         let bindings: [_; 2] = std::array::from_fn(|i| {
             [ArteBinding {
-                technique: 66 + i as u16,
+                technique: arte(66 + i as u16),
                 chord: InputChord(vec![keys[i].clone()]),
             }]
         });
@@ -1197,8 +1202,8 @@ mod tests {
             actors,
         );
         assert_eq!(selected.len(), 2);
-        assert_eq!(selected[0].binding.technique, 66);
-        assert_eq!(selected[1].binding.technique, 67);
+        assert_eq!(selected[0].binding.technique, arte(66));
+        assert_eq!(selected[1].binding.technique, arte(67));
         assert_eq!(active.len(), 2);
     }
 }

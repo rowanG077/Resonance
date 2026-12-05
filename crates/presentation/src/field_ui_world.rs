@@ -4,7 +4,7 @@ use super::*;
 mod map;
 
 pub(crate) struct Artwork {
-    common: super::Artwork,
+    pub(crate) common: super::Artwork,
     graphics: Graphics,
     camera_mode: Option<bool>,
     camera_notice: Option<u32>,
@@ -15,7 +15,6 @@ impl Artwork {
     }
     pub fn load(
         files: &resonance_content::prepared::Files,
-        skits: std::sync::Arc<resonance_content::skit::SkitCatalog>,
         server: &AssetServer,
         commands: &mut Commands,
         materials: &mut Assets<Surface>,
@@ -24,12 +23,12 @@ impl Artwork {
     ) -> Result<Self> {
         let mut common = super::Artwork::load_shared(
             files,
-            skits,
             files
-                .json::<resonance_content::characters::Document>(
-                    resonance_content::characters::PATH,
+                .document::<resonance_content::session::PartyRules>(
+                    resonance_content::session::PARTY_RULES,
                 )?
-                .experience_curve()?
+                .experience
+                .clone()
                 .into(),
             &BTreeMap::new(),
             server,
@@ -68,6 +67,7 @@ impl Artwork {
         commands: &mut Commands,
         images: &mut Assets<Image>,
         materials: &mut Assets<Surface>,
+        server: &AssetServer,
     ) -> Result<()> {
         let mut batch = Batch::default();
         let camera_mode = session.travel.state().alternate_perspective;
@@ -143,9 +143,9 @@ impl Artwork {
                 .world
                 .party
                 .as_ref()
-                .and_then(|party| party.members.get(usize::from(line.speaker) - 1))
+                .and_then(|party| party.member(&line.speaker))
                 .and_then(|member| member.name.as_ref())
-                .or_else(|| text.characters.get(&i32::from(line.speaker)));
+                .or_else(|| text.characters.get(&line.speaker));
             if let Some(name) = name {
                 let width = cinematic_width(&self.common.font, name, 16.)?;
                 cinematic_text(
@@ -197,7 +197,8 @@ impl Artwork {
         self.graphics
             .layer
             .show(!batch.indices.is_empty(), commands);
-        self.common.skits.render(
+        self.common.resolution = resolution;
+        if !self.common.skits.render(
             session.active_skit.as_ref(),
             prediction.as_ref().and_then(|p| {
                 p.world()?
@@ -211,8 +212,10 @@ impl Artwork {
             commands,
             images,
             materials,
-        )?;
-        self.common.resolution = resolution;
+            server,
+        )? {
+            return Ok(());
+        }
         let empty_dialogue = BTreeMap::new();
         let (world, dialogue) = session
             .active_skit

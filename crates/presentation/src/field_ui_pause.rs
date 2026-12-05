@@ -18,7 +18,7 @@ pub(crate) struct Target(Handle<Image>);
 
 #[derive(Resource)]
 pub(crate) struct Panel {
-    font: BitmapFont,
+    font: std::sync::Arc<BitmapFont>,
     input_atlas: std::sync::Arc<crate::input_icons::Atlas>,
     layers: [Layer; 3],
 }

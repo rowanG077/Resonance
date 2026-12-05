@@ -46,7 +46,6 @@ pub(crate) fn prepare(
     let image = server
         .load_builder()
         .with_settings(|settings: &mut bevy::image::ImageLoaderSettings| {
-            settings.is_srgb = false;
             settings.sampler = bevy::image::ImageSampler::linear();
         })
         .load(prompts::IMAGE_PATH);
@@ -664,7 +663,10 @@ mod loading_tests {
         .init_asset::<Image>()
         .register_asset_loader(bevy::image::ImageLoader::new(
             bevy::image::CompressedImageFormats::NONE,
-        ));
+        ))
+        .add_plugins(crate::texture::TexturePlugin);
+        app.finish();
+        app.cleanup();
         app
     }
 
@@ -711,11 +713,14 @@ mod loading_tests {
             height,
             &[17, 31, 59, 255].repeat((width * height) as usize),
         )?;
-        for (bytes, valid) in [
-            (Some(test_image()), true),
-            (Some(compressed.as_slice()), true),
-            (Some(b"invalid KTX2".as_slice()), false),
-            (None, false),
+        use bevy::render::render_resource::TextureFormat::{Rgba8Unorm, Rgba8UnormSrgb};
+        let srgb = resonance_asset_writer::ktx2::with_transfer(compressed.clone(), true)?;
+        for (bytes, format) in [
+            (Some(test_image()), Some(Rgba8Unorm)),
+            (Some(compressed.as_slice()), Some(Rgba8Unorm)),
+            (Some(srgb.as_slice()), Some(Rgba8UnormSrgb)),
+            (Some(b"invalid KTX2".as_slice()), None),
+            (None, None),
         ] {
             let root = tempfile::tempdir()?;
             let image_path = root.path().join(prompts::IMAGE_PATH);
@@ -738,7 +743,7 @@ mod loading_tests {
             for _ in 0..1000 {
                 app.update();
                 if let Some(image) = app.world().resource::<Assets<Image>>().get(&prepared.image) {
-                    assert!(valid);
+                    assert_eq!(Some(image.texture_descriptor.format), format);
                     assert_eq!([image.width(), image.height()], prepared.atlas.size);
                     finished = true;
                     break;
@@ -749,7 +754,7 @@ mod loading_tests {
                         .get_load_state(prepared.image.id()),
                     Some(bevy::asset::LoadState::Failed(_))
                 ) {
-                    assert!(!valid);
+                    assert!(format.is_none());
                     finished = true;
                     break;
                 }
