@@ -73,6 +73,14 @@ use std::collections::BTreeMap;
 use std::fs;
 pub(super) use world::Artwork as WorldArtwork;
 
+fn dialogue_art<B>(
+    library: &resonance_content::library::Library,
+    read: &impl Fn(&str) -> Result<B>,
+) -> Result<(std::sync::Arc<DialogueArt>, std::sync::Arc<BitmapFont>)> {
+    let (art, font) = DialogueArt::select(library, read)?;
+    Ok((art, std::sync::Arc::new(font.clone())))
+}
+
 /// Decode before activation. Callers decide whether failure is fatal or optional.
 fn ui_image(
     path: &str,
@@ -94,7 +102,6 @@ fn ui_image(
     let image = crate::texture::decode(
         path,
         &ImageLoaderSettings {
-            is_srgb: false,
             sampler: ImageSampler::Descriptor(ImageSamplerDescriptor {
                 address_mode_u: address,
                 address_mode_v: address,
@@ -280,14 +287,13 @@ impl From<&Surface> for SurfaceKey {
 pub(super) struct Artwork {
     pub(super) resolution: super::Resolution,
     pub(super) attached_positions: BTreeMap<i32, Vec3>,
-    pub font: BitmapFont,
-    spec: DialogueArt,
+    pub font: std::sync::Arc<BitmapFont>,
+    spec: std::sync::Arc<DialogueArt>,
     images: Vec<Handle<Image>>,
     surfaces: Vec<Handle<Surface>>,
     layers: BTreeMap<(u8, usize), Layer>,
     head_heights: BTreeMap<u64, f32>,
     choice_trail: super::choice_cursor::Trail,
-    subtitles: Vec<resonance_content::font::SubtitleCue>,
     subtitle_layer: Option<Layer>,
     fade_surface: Handle<Surface>,
     fade_layer: Option<Layer>,
@@ -310,8 +316,8 @@ struct Layer {
 /// The same menu renderer can be used before a field session exists.
 #[derive(Resource)]
 pub(super) struct MenuOverlay {
-    font: BitmapFont,
-    dialogue: DialogueArt,
+    font: std::sync::Arc<BitmapFont>,
+    dialogue: std::sync::Arc<DialogueArt>,
     artwork: menu::MenuArtwork,
 }
 impl MenuOverlay {
@@ -320,16 +326,13 @@ impl MenuOverlay {
     }
     pub fn load_with(
         read: impl Fn(&str) -> Result<Vec<u8>>,
+        library: &resonance_content::library::Library,
         server: &AssetServer,
         materials: &mut Assets<Surface>,
         diagnostics: &resonance_content::diagnostics::Diagnostics,
         resident: &Resident,
     ) -> Result<Self> {
-        let dialogue: DialogueArt = serde_json::from_slice(&read("ui/dialogue.json")?)?;
-        dialogue.prepare_images(&read)?;
-        dialogue.validate()?;
-        let font: BitmapFont = serde_json::from_slice(&read(&dialogue.font)?)?;
-        font.validate()?;
+        let (dialogue, font) = dialogue_art(library, &read)?;
         let image = menu::menu_image(server, font.texture.clone(), true);
         let surface = materials.add(Surface {
             source: image.clone(),
@@ -345,6 +348,7 @@ impl MenuOverlay {
         let inputs = crate::input_icons::prepare(&read, server)?;
         let artwork = menu::MenuArtwork::load(
             read,
+            library,
             Default::default(),
             server,
             materials,
@@ -460,20 +464,6 @@ impl Layer {
         }
     }
 }
-fn subtitle_cues(
-    files: &resonance_content::prepared::Files,
-) -> Result<Vec<resonance_content::font::SubtitleCue>> {
-    let result = (|| {
-        let subtitles: resonance_content::font::MovieSubtitles =
-            files.json("ui/story-subtitles.json")?;
-        subtitles.validate()?;
-        Ok(subtitles.cues)
-    })();
-    Ok(files
-        .diagnostics()
-        .attempt("movie subtitle cues", result)?
-        .unwrap_or_default())
-}
 
 impl Artwork {
     fn common_layers(&self) -> impl Iterator<Item = &Layer> {
@@ -519,7 +509,6 @@ impl Artwork {
     pub fn load_with(
         field: &resonance_content::field::FieldAssets,
         session: std::sync::Arc<resonance_content::session::SessionData>,
-        skits: std::sync::Arc<resonance_content::skit::SkitCatalog>,
         server: &AssetServer,
         materials: &mut Assets<Surface>,
         image_assets: &mut Assets<Image>,
@@ -528,7 +517,6 @@ impl Artwork {
     ) -> Result<Self> {
         let mut art = Self::load_shared(
             files,
-            skits,
             session.experience.clone().into(),
             &field.overlays,
             server,
@@ -536,7 +524,6 @@ impl Artwork {
             image_assets,
             resident,
         )?;
-        art.subtitles = subtitle_cues(files)?;
         if resonance_content::credits::Manifest::captured(files) {
             art.credits = Some(credits::Artwork::load(
                 files,
@@ -550,14 +537,7 @@ impl Artwork {
             let game_over = resonance_game::game_over::Assets::from_prepared(files.clone())?;
             for path in [&game_over.art.background.path, &game_over.font.texture] {
                 if files.contains_key(path) {
-                    art.images.push(
-                        server
-                            .load_builder()
-                            .with_settings(|settings: &mut ImageLoaderSettings| {
-                                settings.is_srgb = false
-                            })
-                            .load(path.clone()),
-                    );
+                    art.images.push(server.load(path.clone()));
                 }
             }
         }
@@ -565,7 +545,6 @@ impl Artwork {
     }
     fn load_shared(
         files: &resonance_content::prepared::Files,
-        skits: std::sync::Arc<resonance_content::skit::SkitCatalog>,
         experience: std::sync::Arc<[u32]>,
         overlays: &BTreeMap<i32, String>,
         server: &AssetServer,
@@ -577,23 +556,16 @@ impl Artwork {
             return Ok(art);
         }
         let read = |path: &str| -> Result<Vec<u8>> { Ok(files.read(path)?.to_vec()) };
-        let spec: DialogueArt = serde_json::from_slice(
-            &read("ui/dialogue.json").context("classroom dialogue art is missing; run cook-all")?,
-        )?;
-        spec.prepare_images(&read)?;
-        let font: BitmapFont = serde_json::from_slice(&read(&spec.font)?)?;
-        font.validate()?;
-        let mut images: Vec<Handle<Image>> = spec
-            .textures
-            .iter()
-            .map(|t| t.path.clone())
-            .chain([font.texture.clone(), spec.cursor.path.clone()])
+        let library = files
+            .library()
+            .context("field UI needs a captured namespace")?;
+        let (spec, font) = dialogue_art(library, &|path| files.read(path))?;
+        let mut images: Vec<Handle<Image>> = dialogue_textures(&spec, &font)
             .enumerate()
-            .map(|(index, path)| {
+            .map(|(index, (path, _))| {
                 server
                     .load_builder()
                     .with_settings(move |s: &mut ImageLoaderSettings| {
-                        s.is_srgb = false;
                         s.sampler = ImageSampler::Descriptor(ImageSamplerDescriptor {
                             address_mode_u: ImageAddressMode::Repeat,
                             address_mode_v: ImageAddressMode::Repeat,
@@ -605,28 +577,14 @@ impl Artwork {
                             }
                         });
                     })
-                    .load(path)
+                    .load(path.to_owned())
             })
             .collect();
-        let surfaces: Vec<_> = images
-            .iter()
-            .map(|source| {
-                materials.add(Surface {
-                    source: source.clone(),
-                    sampling: source.clone(),
-                    frame_mask: images[0].clone(),
-                    color_mask: images[1].clone(),
-                    coverage: Coverage::default(),
-                    interpolation: UiInterpolation::Center,
-                    additive: false,
-                    texture_effect: Default::default(),
-                    opaque: false,
-                })
-            })
-            .collect();
+        let surfaces = dialogue_surfaces(&images, materials);
         let inputs = crate::input_icons::prepare(&read, server)?;
         let menu = menu::MenuArtwork::load(
             read,
+            library,
             experience,
             server,
             materials,
@@ -636,7 +594,7 @@ impl Artwork {
             inputs.clone(),
             resident,
         )?;
-        let skits = skit::Artwork::load(skits, server, materials, &surfaces[9], image_assets)?;
+        let skits = skit::Artwork::new(materials, &surfaces[9], image_assets);
         let (fade_image, fade_surface) = fade::surface(materials, image_assets);
         images.push(fade_image);
         images.push(menu.input_image());
@@ -652,7 +610,6 @@ impl Artwork {
             layers: BTreeMap::new(),
             head_heights: BTreeMap::new(),
             choice_trail: Default::default(),
-            subtitles: Vec::new(),
             subtitle_layer: None,
             fade_surface,
             fade_layer: None,
@@ -692,13 +649,12 @@ impl Artwork {
         self.menu.published(session)
     }
     pub(super) fn skit_ready(
-        &self,
-        session: &FieldSession,
+        &mut self,
+        playback: Option<&resonance_game::skit::Playback>,
         images: &Assets<Image>,
         server: &AssetServer,
     ) -> Result<bool> {
-        self.skits
-            .ready(session.active_skit.as_ref(), images, server)
+        self.skits.ready_for_update(playback, images, server)
     }
     #[allow(clippy::too_many_arguments)]
     pub(super) fn render_menu(
@@ -738,21 +694,16 @@ impl Artwork {
         materials: &mut Assets<Surface>,
         server: &AssetServer,
     ) -> Result<bool> {
-        self.skit_ready(session, images, server).and_then(|ready| {
-            if !ready {
-                return Ok(false);
-            }
-            self.skits.render(
-                session.active_skit.as_ref(),
-                prediction.and_then(|p| p.field()?.active_skit.as_ref().map(|s| (s, p.alpha))),
-                &self.font,
-                self.resolution,
-                commands,
-                images,
-                materials,
-            )?;
-            Ok(true)
-        })
+        self.skits.render(
+            session.active_skit.as_ref(),
+            prediction.and_then(|p| p.field()?.active_skit.as_ref().map(|s| (s, p.alpha))),
+            &self.font,
+            self.resolution,
+            commands,
+            images,
+            materials,
+            server,
+        )
     }
     pub fn menu_settled(&self, menu: &resonance_game::menu::Menu, tick: u32) -> bool {
         self.menu.visually_settled(menu, tick)
@@ -939,6 +890,44 @@ pub(super) struct DialogueOverlay {
     choice_trail: super::choice_cursor::Trail,
 }
 
+fn dialogue_textures<'a>(
+    spec: &'a DialogueArt,
+    font: &'a BitmapFont,
+) -> impl Iterator<Item = (&'a str, [u32; 2])> {
+    spec.textures
+        .iter()
+        .map(|texture| (texture.path.as_str(), [texture.width, texture.height]))
+        .chain([
+            (font.texture.as_str(), [font.width, font.height]),
+            (
+                spec.cursor.path.as_str(),
+                [spec.cursor.width, spec.cursor.height],
+            ),
+        ])
+}
+
+fn dialogue_surfaces(
+    images: &[Handle<Image>],
+    materials: &mut Assets<Surface>,
+) -> Vec<Handle<Surface>> {
+    images
+        .iter()
+        .map(|source| {
+            materials.add(Surface {
+                source: source.clone(),
+                sampling: source.clone(),
+                frame_mask: images[0].clone(),
+                color_mask: images[1].clone(),
+                coverage: Coverage::default(),
+                interpolation: UiInterpolation::Center,
+                additive: false,
+                texture_effect: Default::default(),
+                opaque: false,
+            })
+        })
+        .collect()
+}
+
 impl DialogueOverlay {
     fn load(
         spec: &DialogueArt,
@@ -949,17 +938,7 @@ impl DialogueOverlay {
         formats: bevy::image::CompressedImageFormats,
     ) -> Result<Self> {
         let read = |path: &str| Ok(files.read(path)?.to_vec());
-        let images = spec
-            .textures
-            .iter()
-            .map(|texture| (texture.path.as_str(), [texture.width, texture.height]))
-            .chain([
-                (font.texture.as_str(), [font.width, font.height]),
-                (
-                    spec.cursor.path.as_str(),
-                    [spec.cursor.width, spec.cursor.height],
-                ),
-            ])
+        let images = dialogue_textures(spec, font)
             .enumerate()
             .map(|(index, (path, size))| {
                 let mut image = ui_image(path, size, true, formats, &read)?;
@@ -973,22 +952,7 @@ impl DialogueOverlay {
                 Ok(image_assets.add(image))
             })
             .collect::<Result<Vec<_>>>()?;
-        let surfaces = images
-            .iter()
-            .map(|image| {
-                materials.add(Surface {
-                    source: image.clone(),
-                    sampling: image.clone(),
-                    frame_mask: images[0].clone(),
-                    color_mask: images[1].clone(),
-                    coverage: Coverage::default(),
-                    interpolation: UiInterpolation::Center,
-                    opaque: false,
-                    additive: false,
-                    texture_effect: Default::default(),
-                })
-            })
-            .collect();
+        let surfaces = dialogue_surfaces(&images, materials);
         Ok(Self {
             images,
             surfaces,
@@ -1546,7 +1510,7 @@ pub(super) fn subtitles(
         .audio_sink(&sinks)
         .map(super::audio_output::Sink::position);
     let frame = movie.timeline_frame(position);
-    let story = movie.resource == Some(1);
+    let story = !movie.subtitles.is_empty();
     let enabled = session
         .as_ref()
         .and_then(|s| s.field().events.world.party.as_ref())
@@ -1554,13 +1518,16 @@ pub(super) fn subtitles(
     let ready = art.ready(&images);
     let Artwork {
         font,
-        subtitles,
         subtitle_layer,
         ..
     } = &mut **art;
     let cue = frame.filter(|_| story && enabled).and_then(|frame| {
         // Subtitle cue frames are one-based; the decoded movie frame is zero-based.
-        subtitles.iter().rev().find(|cue| cue.frame <= frame + 1)
+        movie
+            .subtitles
+            .iter()
+            .rev()
+            .find(|cue| cue.frame <= frame + 1)
     });
     if cue.is_none() || !ready {
         if let Some(layer) = subtitle_layer {
@@ -2335,17 +2302,75 @@ mod tests {
             || std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../local/all-assets"),
             Into::into,
         );
+        let library = resonance_content::library::Library::open(&root, &[])?;
+        let mut menu_spec: resonance_content::menu::document::Definition = library
+            .snapshot()
+            .json("ui/menu.jsonc", resonance_content::preparation::JSON_LIMIT)?;
+        let unused_image_path = "missing-unused-menu-portrait.ktx2".to_owned();
+        let missing_menu_images = [
+            ("sylvarant_map", "missing-selected-world-map.ktx2"),
+            ("kratos_portrait", unused_image_path.as_str()),
+        ]
+        .map(|(role, path)| {
+            let image = menu_spec.images.get_mut(role).unwrap();
+            (
+                std::mem::replace(&mut image.image, path.to_owned()),
+                path.to_owned(),
+            )
+        });
+        let menu_bytes = serde_json::to_vec(&menu_spec)?;
+        let mut dialogue = library.document::<DialogueArt>(DialogueArt::PATH)?.clone();
+        let missing_dialogue = "missing-essential-dialogue.ktx2".to_owned();
+        let original_dialogue =
+            std::mem::replace(&mut dialogue.textures[0].path, missing_dialogue.clone());
+        let overlay = tempfile::tempdir()?;
+        fs::create_dir(overlay.path().join("ui"))?;
+        fs::write(overlay.path().join("ui/menu.jsonc"), menu_bytes)?;
+        fs::write(
+            overlay.path().join(DialogueArt::PATH),
+            serde_json::to_vec(&dialogue)?,
+        )?;
+        // CPU preparation sees healthy pixels in the layer; the AssetServer intentionally
+        // opens only the base directory so missing visible and unused images fail independently.
+        for (original, missing) in missing_menu_images
+            .into_iter()
+            .chain([(original_dialogue, missing_dialogue)])
+        {
+            fs::copy(root.join(original), overlay.path().join(missing))?;
+        }
+        // Skit 600 first displays Lloyd's state-0005. Fail that selected publication as well.
+        let portrait_path = "portraits/lloyd/neutral/portrait.jsonc";
+        let mut portrait: serde_json::Value = library
+            .snapshot()
+            .json(portrait_path, resonance_content::preparation::JSON_LIMIT)?;
+        let opening_state = &mut portrait["states"]["state-0005"];
+        fs::copy(
+            root.join(
+                opening_state
+                    .as_str()
+                    .context("Lloyd opening portrait missing")?,
+            ),
+            overlay.path().join("missing-active-skit.ktx2"),
+        )?;
+        *opening_state = "missing-active-skit.ktx2".into();
+        fs::create_dir_all(overlay.path().join("portraits/lloyd/neutral"))?;
+        fs::write(
+            overlay.path().join(portrait_path),
+            serde_json::to_vec(&portrait)?,
+        )?;
+        let library =
+            resonance_content::library::Library::open_paths(&root, &[overlay.path().to_owned()])?;
+        let field = library.native_key::<resonance_content::field::document::Definition>(332)?;
         for paranoid in [false, true] {
-            let package = Arc::new(crate::new_game::FieldPackage::prepare_with_diagnostics(
-                &root,
-                332,
+            let package = Arc::new(crate::new_game::FieldPackage::capture(
+                &library,
+                &field,
                 &mut Default::default(),
                 || false,
                 Diagnostics::new(paranoid),
             )?);
-            let mut files = (*package.files).clone();
+            let files = package.files.clone();
             let checkpoint = field_checkpoint(&files)?;
-            let mut skit_catalog = (*package.skits).clone();
             let mut session = Session::load_prepared(package, Some(checkpoint.clone()), None)?;
             session.audio = None;
             // Obtain a real completion token from a script-owned preview request.
@@ -2359,10 +2384,7 @@ mod tests {
             )?;
             let mut caller = resonance_events::EventRuntime::new(
                 Arc::new(program),
-                Arc::new(resonance_events::ResourceLibrary {
-                    skits: Some(Arc::new(skit_catalog.clone())),
-                    ..Default::default()
-                }),
+                Arc::new(session.field().events.resources().clone()),
             )?;
             let request = caller
                 .world
@@ -2370,7 +2392,16 @@ mod tests {
                 .take()
                 .context("preview did not request skit")?;
             let completion = request.operation.clone();
+            let selected = crate::new_game::PreparedSkit::capture(
+                files.clone(),
+                session.events().resources().clone(),
+                request.key.clone(),
+                session.audio_assets().clone(),
+                session.events().assets()?,
+                || false,
+            )?;
             session.field_mut().events.world.skit_request = Some(request);
+            session.field_mut().activate_skit(selected.prepared)?;
             for _ in 0..300 {
                 session.field_mut().step(Default::default())?;
                 if session
@@ -2389,40 +2420,22 @@ mod tests {
                     break;
                 }
             }
-            let portrait = session
-                .field()
-                .active_skit
-                .as_ref()
-                .and_then(|playback| playback.events.world.skit.as_ref())
-                .and_then(|scene| scene.portraits.values().next())
-                .context("skit did not publish a portrait")?
-                .resource;
             let mut active_skit = session.field_mut().active_skit.take();
+            let playback = active_skit.as_ref().context("skit did not activate")?;
+            let portrait = playback
+                .events
+                .world
+                .skit
+                .as_ref()
+                .and_then(|scene| scene.portraits.values().next())
+                .context("skit did not publish a portrait")?;
+            let catalog = playback.events.resources().skits.as_ref().unwrap();
+            let selected = portrait
+                .selected_image(&catalog.portraits[&portrait.resource])?
+                .context("skit did not select a portrait state")?;
+            assert_eq!(selected.texture, "missing-active-skit.ktx2");
             session.reload(&root, checkpoint)?;
             session.audio = None;
-            skit_catalog.portraits.get_mut(&portrait).unwrap().images[0].texture =
-                "missing-active-skit.ktx2".into();
-            let mut menu_spec: resonance_content::menu::MenuArt = files.json("ui/menu.json")?;
-            let missing = resonance_content::menu::MenuArt::WORLD_MAP_TEXTURES.start;
-            menu_spec.textures.get_mut(&missing).unwrap().path =
-                "missing-selected-world-map.ktx2".into();
-            let unused = resonance_content::menu::MenuArt::PORTRAIT_TEXTURES.end - 1;
-            menu_spec.textures.get_mut(&unused).unwrap().path =
-                "missing-unused-menu-portrait.ktx2".into();
-            files.insert(
-                "ui/menu.json".into(),
-                serde_json::to_vec(&menu_spec)?.into(),
-            );
-            let mut dialogue_spec: DialogueArt = files.json("ui/dialogue.json")?;
-            // Keep the captured header available to the layout reader while the
-            // real AssetServer below exercises the missing on-disk image.
-            let essential_bytes = files.read(&dialogue_spec.textures[0].path)?;
-            dialogue_spec.textures[0].path = "missing-essential-dialogue.ktx2".into();
-            files.insert(dialogue_spec.textures[0].path.clone(), essential_bytes);
-            files.insert(
-                "ui/dialogue.json".into(),
-                serde_json::to_vec(&dialogue_spec)?.into(),
-            );
             let mut app = App::new();
             crate::texture::decoded_files(&mut app, &root);
             app.add_plugins((
@@ -2439,7 +2452,7 @@ mod tests {
             .init_asset::<crate::sparse_animation::Clip>()
             .init_asset::<crate::materials::TitleSurface>()
             .init_asset::<crate::menu_backdrop::Material>()
-            .register_asset_loader(bevy::image::ImageLoader::new(
+            .register_asset_loader(crate::texture::Loader(
                 bevy::image::CompressedImageFormats::NONE,
             ))
             .init_resource::<Controls>()
@@ -2478,14 +2491,14 @@ mod tests {
             let mut art = Artwork::load_with(
                 session.field_assets(),
                 session.data().clone(),
-                Arc::new(skit_catalog),
                 &server,
                 &mut materials,
                 &mut images,
                 &files,
                 &crate::field_ui::Resident::default(),
             )?;
-            let unused_image: Handle<Image> = server.load(menu_spec.textures[&unused].path.clone());
+            let unused_image: Handle<Image> = server.load(unused_image_path.clone());
+            let map_image: Handle<Image> = server.load("missing-selected-world-map.ktx2");
             let skit_image: Handle<Image> = server.load("missing-active-skit.ktx2");
             let essential_image = art.images[0].clone();
             // Only completed image publication is injected; the missing path uses
@@ -2496,7 +2509,7 @@ mod tests {
                 .chain(art.overlays.images())
                 .chain(art.menu.images())
                 .filter(|image| {
-                    ![&unused_image, &essential_image]
+                    ![&unused_image, &essential_image, &map_image]
                         .iter()
                         .any(|missing| image.id() == missing.id())
                 })
@@ -2512,7 +2525,7 @@ mod tests {
                 .insert_resource(session);
             crate::field_weapons::without_models_for_test(app.world_mut());
             let start = std::time::Instant::now();
-            while [&unused_image, &skit_image, &essential_image]
+            while [&unused_image, &skit_image, &essential_image, &map_image]
                 .iter()
                 .any(|image| {
                     !matches!(
@@ -2730,8 +2743,32 @@ mod tests {
                 live.field_mut().active_skit = active_skit.take();
             }
             let before_skit = world.resource::<Session>().field().events.tick();
-            world.run_system_once(advance_live).unwrap();
-            world.flush();
+            let before_failure = diagnostics.entries().len();
+            let start = std::time::Instant::now();
+            loop {
+                let world = app.world_mut();
+                world.run_system_once(advance_live).unwrap();
+                world.flush();
+                if diagnostics.entries().len() > before_failure {
+                    break;
+                }
+                let session = world.resource::<Session>();
+                let state = &session.field().events.world;
+                anyhow::ensure!(
+                    start.elapsed().as_secs() < 10,
+                    "selected portrait did not report its failure (ready={}, capturing={}, pending mixer={}, transition={}, resources={}, movie={}, battle={})",
+                    session.ready_for_field,
+                    session.media_capturing(),
+                    session.audio.is_some(),
+                    state.field_transition.is_some(),
+                    state.resource_requests.len(),
+                    state.blocked_by_movie(),
+                    session.field().events.battle_pending(),
+                );
+                app.update();
+                std::thread::yield_now();
+            }
+            let world = app.world_mut();
             assert_eq!(world.resource::<Messages<AppExit>>().is_empty(), !paranoid);
             assert_eq!(
                 world.contains_resource::<crate::field_view::RecoverField>(),
@@ -2749,56 +2786,6 @@ mod tests {
                 diagnostics.entries().last().unwrap().scope,
                 "field skit artwork"
             );
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn optional_subtitle_loading_keeps_missing_and_corrupt_cues_local_to_error_policy() -> Result<()>
-    {
-        use resonance_content::diagnostics::Diagnostics;
-        for paranoid in [false, true] {
-            let diagnostics = Diagnostics::new(paranoid);
-            let mut files = resonance_content::prepared::Files::new(diagnostics.clone());
-            for bytes in [
-                None,
-                Some(b"{".as_slice()),
-                Some(br#"{"version":0,"movie":1,"cues":[]}"#.as_slice()),
-            ] {
-                files.remove("ui/story-subtitles.json");
-                if let Some(bytes) = bytes {
-                    files.insert("ui/story-subtitles.json".into(), bytes.into());
-                }
-                let result = subtitle_cues(&files);
-                if paranoid {
-                    assert!(result.is_err());
-                } else {
-                    assert!(result?.is_empty());
-                }
-            }
-            assert_eq!(
-                diagnostics
-                    .entries()
-                    .iter()
-                    .map(|entry| entry.occurrences)
-                    .sum::<u64>(),
-                3
-            );
-            assert!(
-                diagnostics
-                    .entries()
-                    .iter()
-                    .all(|entry| entry.scope == "movie subtitle cues")
-            );
-            files.insert(
-                "ui/story-subtitles.json".into(),
-                br#"[{"frame":1,"lines":[{"position":[0,0],"text":"Ready"}]}]"#
-                    .as_slice()
-                    .into(),
-            );
-            let cues = subtitle_cues(&files)?;
-            assert_eq!(cues.len(), 1);
-            assert_eq!(cues[0].lines[0].text, "Ready");
         }
         Ok(())
     }

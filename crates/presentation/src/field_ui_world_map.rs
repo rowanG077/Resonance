@@ -94,7 +94,7 @@ impl Artwork {
                         if !layout.contains(point) {
                             continue;
                         }
-                        let color = if party.travel.visited_locations.contains(&landmark.id) {
+                        let color = if party.travel.visited_locations.contains(&landmark.key) {
                             [1., 0.5, 0.5, alpha]
                         } else {
                             [0.5, 0.5, 0.5, alpha]

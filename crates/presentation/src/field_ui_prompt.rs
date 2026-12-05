@@ -310,7 +310,7 @@ mod tests {
                 &font,
                 &atlas,
                 Some(resonance_game::field::SkitPrompt {
-                    id: 1,
+                    key: &resonance_content::skit::document::Key::new("skits/prompt")?,
                     title: "",
                     opacity: 255,
                     text_opacity: 255,

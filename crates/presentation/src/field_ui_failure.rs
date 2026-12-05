@@ -23,7 +23,7 @@ pub(crate) fn update(world: &mut World) {
             .unwrap()
             .as_ref()
             .context("scene font inventory is missing")?
-            .json("fonts/dialogue.json")?;
+            .json("fonts/dialogue/font.jsonc")?;
         let image = world
             .resource::<AssetServer>()
             .get_handle::<Image>(&font.texture)
