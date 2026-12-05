@@ -1,9 +1,9 @@
 //! Progression and entry fixtures compiled only with field gameplay tests.
-use anyhow::Result;
+use anyhow::{Context, Result};
 use resonance_content::session::SessionData;
 use resonance_events::{PersistentState, party::Party, ring::SorcerersRing};
 use resonance_game::field::FieldEntry;
-use std::{collections::BTreeSet, sync::Arc};
+use std::sync::Arc;
 use symphonia_script::Width;
 
 #[derive(Clone, Copy)]
@@ -101,21 +101,36 @@ impl StoryFixture {
     pub(super) fn entry(
         self,
         data: Arc<SessionData>,
-        available_fields: BTreeSet<u32>,
+        available_fields: resonance_content::field::document::Catalogue,
     ) -> Result<FieldEntry> {
         let mut party = Party::new(&data, Default::default())?;
-        party.formation = match self.progress {
+        let originals = match self.progress {
             Progress::MartelEntrance => &[1, 2, 3, 9][..],
             Progress::Pilgrimage(Mission::Asgard, _) => &[1, 2, 9, 4, 3, 5],
             Progress::IseliaInfiltration(_) => &[1, 2, 3, 9, 4, 6, 7, 8],
             _ => &PARTY,
-        }
-        .to_vec();
-        party.field_leader = 1;
+        };
+        let library = data
+            .namespace
+            .as_ref()
+            .context("fixture namespace missing")?;
+        let character =
+            |id: u8| library.native_key::<resonance_content::characters::Entry>(id.into());
+        party.formation = originals
+            .iter()
+            .copied()
+            .map(character)
+            .collect::<Result<_>>()?;
+        party.field_leader = Some(character(1)?);
         party.travel.saved_formation = party.formation.clone();
         if !matches!(self.progress, Progress::MartelEntrance) {
             party.travel.sorcerers_ring = SorcerersRing::Fire;
-            party.items.insert(resonance_events::ring::ITEM, 1);
+            party.items.insert(
+                library.native_key::<resonance_content::items::Entry>(
+                    resonance_events::ring::ITEM.into(),
+                )?,
+                1,
+            );
         }
         let mut persistent = PersistentState {
             party: Some(party),
@@ -147,7 +162,7 @@ impl StoryFixture {
                     persistent.event_flags.insert(ASGARD_RANCH_INFILTRATED);
                     // Asgard's scenes rebuild both three-person groups from
                     // these per-member bits.
-                    split_party(&mut persistent, 3)?;
+                    split_party(&mut persistent, 3, originals)?;
                 }
                 if matches!(mission, Mission::Palmacosta) {
                     // Field 198's post-Magnius evacuation and destruction
@@ -158,7 +173,7 @@ impl StoryFixture {
                 }
             }
             Progress::IseliaInfiltration(story) => {
-                split_party(&mut persistent, 4)?;
+                split_party(&mut persistent, 4, originals)?;
                 story
             }
         };
@@ -175,16 +190,29 @@ impl StoryFixture {
 }
 
 /// Each character stores a group bit and a two-bit position within that group.
-fn split_party(state: &mut PersistentState, group_size: usize) -> Result<()> {
+fn split_party(state: &mut PersistentState, group_size: usize, originals: &[u8]) -> Result<()> {
     const GROUP_FLAGS: u16 = 150;
     let party = state.party.as_ref().unwrap();
-    state
-        .memory
-        .write(SAVED_LEADER, Width::S8, i32::from(party.field_leader))?;
-    for (index, &id) in party.formation.iter().enumerate() {
-        state
-            .memory
-            .write(SAVED_PARTY + index as u16, Width::S8, i32::from(id))?;
+    state.memory.write_value(
+        SAVED_LEADER,
+        Width::S8,
+        &resonance_events::ResourceLibrary::asset(
+            party
+                .field_leader
+                .as_ref()
+                .context("fixture leader missing")?,
+        ),
+    )?;
+    anyhow::ensure!(
+        originals.len() == party.formation.len(),
+        "fixture formation mismatch"
+    );
+    for (index, (&id, key)) in originals.iter().zip(&party.formation).enumerate() {
+        state.memory.write_value(
+            SAVED_PARTY + index as u16,
+            Width::S8,
+            &resonance_events::ResourceLibrary::asset(key),
+        )?;
         let slot = index % group_size;
         let base = GROUP_FLAGS + u16::from(id) * 3;
         for (offset, set) in [index >= group_size, slot & 2 != 0, slot & 1 != 0]
