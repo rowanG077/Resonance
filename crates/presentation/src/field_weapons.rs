@@ -24,21 +24,24 @@ use bevy::{
 use choreography::apply as choreograph;
 pub(super) use publication::publish;
 use resonance_content::battle_model::AttachmentTextureAnimation;
+use resonance_content::items::Key as ItemKey;
 use resonance_events::effect::Blend;
 pub(super) use ropes::render as strings;
 use std::collections::{BTreeMap, BTreeSet};
+use symphonia_constants::{EquipmentSlot, PartyCharacterId};
 
 fn carried(
     actor: &resonance_events::Actor,
     world: &resonance_events::GameWorld,
 ) -> Option<resonance_events::FieldWeapon> {
-    symphonia_constants::FieldEquipmentModelId::try_from(actor.resource).ok()?;
+    actor.resource?;
+    symphonia_constants::FieldEquipmentModelId::try_from(actor.native_resource?).ok()?;
     actor.field_weapon.or_else(|| {
         let attachment = actor.attachment.as_ref()?;
         let owner = world.field_model_actor(attachment.actor)?;
         resonance_events::FieldWeapon::from_attachment(
-            actor.resource,
-            owner.resource,
+            actor.native_resource?,
+            owner.native_resource?,
             &attachment.bone,
         )
     })
@@ -74,12 +77,12 @@ impl Readiness<'_, '_> {
                 return false;
             }
             part.disabled
-                || item == 0
-                || cache.failed.contains(&item)
-                || cache
-                    .equipment
-                    .get(&item)
-                    .is_some_and(|model| model.complete(owner, item, binding, &layers))
+                || item.is_none_or(|item| {
+                    cache
+                        .equipment
+                        .get(item)
+                        .is_some_and(|model| model.complete(owner, item, binding, &layers))
+                })
         })
     }
 }
@@ -95,13 +98,24 @@ pub(super) fn ready(world: &mut World) -> bool {
 #[cfg(test)]
 pub(crate) fn without_models_for_test(world: &mut World) {
     let mut cache = EquipmentCache::default();
-    cache.failed.extend(equipment::equipped(
+    for item in equipment::equipped(
         &world
             .resource::<crate::new_game::Session>()
             .field()
             .events
             .world,
-    ));
+    ) {
+        cache.equipment.insert(
+            item,
+            Equipment {
+                shield: false,
+                layers: vec![],
+                ready: true,
+                started: std::time::Instant::now(),
+                _loads: Default::default(),
+            },
+        );
+    }
     world.insert_resource(cache);
 }
 
@@ -115,27 +129,30 @@ pub(super) fn retire(world: &mut World) {
     }
 }
 
-fn selection(
+fn selection<'a>(
     actor: &resonance_events::Actor,
-    world: &resonance_events::GameWorld,
-) -> Option<(resonance_events::FieldWeapon, u16)> {
+    world: &'a resonance_events::GameWorld,
+) -> Option<(resonance_events::FieldWeapon, Option<&'a ItemKey>)> {
     let binding = carried(actor, world)?;
-    let member = world
-        .party
-        .as_ref()?
-        .members
-        .get(usize::from(binding.character - 1))?;
-    let item = member.equipment[if matches!(binding.character, 6 | 9) && binding.slot == 1 {
-        5
-    } else {
-        0
-    }];
+    let owner = actor.field_weapon_owner.as_ref().or_else(|| {
+        world
+            .actors
+            .get(&actor.attachment.as_ref()?.actor)?
+            .character
+            .as_ref()
+    })?;
+    let member = world.party.as_ref()?.member(owner)?;
+    let slot = match (binding.character, binding.slot) {
+        (PartyCharacterId::Zelos | PartyCharacterId::Kratos, 1) => EquipmentSlot::Arm,
+        _ => EquipmentSlot::Weapon,
+    };
+    let item = member.equipment[slot.index()].as_ref();
     Some((binding, item))
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct LayerState {
-    key: (Entity, u16, u8, usize),
+    key: (Entity, ItemKey, u8, usize),
     ready: bool,
     active: bool,
 }
@@ -154,7 +171,7 @@ impl Equipment {
     fn part(&self, binding: resonance_events::FieldWeapon) -> Option<u8> {
         let part = if self.shield {
             binding.slot.checked_sub(1)?
-        } else if binding.character == 5 {
+        } else if binding.character == PartyCharacterId::Sheena {
             if binding.slot >= 4 {
                 return None;
             }
@@ -171,7 +188,7 @@ impl Equipment {
     fn complete(
         &self,
         owner: Entity,
-        item: u16,
+        item: &ItemKey,
         binding: resonance_events::FieldWeapon,
         states: &[LayerState],
     ) -> bool {
@@ -183,7 +200,11 @@ impl Equipment {
                     .filter(|(_, layer)| layer.part == part)
                     .all(|(index, _)| {
                         states.iter().any(|state| {
-                            state.key == (owner, item, binding.slot, index) && state.ready
+                            state.key.0 == owner
+                                && &state.key.1 == item
+                                && state.key.2 == binding.slot
+                                && state.key.3 == index
+                                && state.ready
                         })
                     })
             })
@@ -194,7 +215,7 @@ impl Equipment {
 pub(super) struct Instance {
     owner: Entity,
     actor: i32,
-    item: u16,
+    item: ItemKey,
     slot: u8,
     layer: usize,
     birth: u32,
@@ -214,14 +235,14 @@ pub(super) struct Instance {
     rope: Option<(Entity, Handle<Mesh>, Handle<TitleSurface>)>,
 }
 impl Instance {
-    fn rig_key(&self, cache: &EquipmentCache) -> (Entity, u16, u8, usize) {
+    fn rig_key(&self, cache: &EquipmentCache) -> (Entity, ItemKey, u8, usize) {
         let rig = cache.equipment[&self.item].layers[self.layer].rig_layer;
-        (self.owner, self.item, self.slot, rig)
+        (self.owner, self.item.clone(), self.slot, rig)
     }
 
     fn state(&self) -> LayerState {
         LayerState {
-            key: (self.owner, self.item, self.slot, self.layer),
+            key: (self.owner, self.item.clone(), self.slot, self.layer),
             ready: self.prepared,
             active: self.active,
         }
@@ -251,10 +272,8 @@ pub(super) fn instances(
         else {
             continue;
         };
-        if item == 0 || cache.failed.contains(&item) {
-            continue;
-        }
-        let model = cache.equipment.get(&item).filter(|model| model.ready);
+        let Some(item) = item else { continue };
+        let model = cache.equipment.get(item).filter(|model| model.ready);
         // Keep the published item through a cold swap, including scene instantiation.
         if model.is_some_and(|model| model.part(binding).is_none()) {
             continue;
@@ -271,12 +290,14 @@ pub(super) fn instances(
             .enumerate()
             .filter(|(_, layer)| layer.part == model_part)
         {
-            let key = (owner, item, slot, index);
-            wanted.insert(key);
-            if roots
-                .iter()
-                .any(|(_, root)| (root.owner, root.item, root.slot, root.layer) == key)
-            {
+            let key = (owner, item.clone(), slot, index);
+            wanted.insert(key.clone());
+            if roots.iter().any(|(_, root)| {
+                root.owner == owner
+                    && &root.item == item
+                    && root.slot == slot
+                    && root.layer == index
+            }) {
                 continue;
             }
             let materials = layer
@@ -292,7 +313,7 @@ pub(super) fn instances(
                     Instance {
                         owner,
                         actor: part.actor,
-                        item,
+                        item: item.clone(),
                         slot,
                         layer: index,
                         birth: field.effect_clock.tick(),
@@ -317,7 +338,7 @@ pub(super) fn instances(
         }
     }
     for (entity, root) in &roots {
-        if !wanted.contains(&(root.owner, root.item, root.slot, root.layer))
+        if !wanted.contains(&(root.owner, root.item.clone(), root.slot, root.layer))
             && !(root.active && holding.contains(&root.owner))
         {
             commands.entity(entity).despawn();
@@ -753,7 +774,7 @@ fn dynamics<const VISIT: u8>(
                 continue;
             }
             if VISIT == DRAW {
-                poses.insert(key, entity);
+                poses.insert(key.clone(), entity);
             }
             if let Some(branch) = branch {
                 future.insert(key, live.equipment_endpoints(&branch));
