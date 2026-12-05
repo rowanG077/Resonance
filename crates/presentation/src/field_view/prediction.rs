@@ -207,16 +207,8 @@ pub(super) fn update(mut prediction: ResMut<Prediction>, scene: Scene) {
                 || scene.images.as_ref().is_none_or(|images| !ui.ready(images))
         })
         || !art.ready
-        || art.map != session.map_id()
-        || session
-            .field()
-            .events
-            .world
-            .actors
-            .iter()
-            .any(|(id, actor)| {
-                art.models.contains_key(&actor.model_resource()) && !art.instances.contains_key(id)
-            })
+        || session.field_key() != Some(&art.map)
+        || !art.has_actor_instances(&session.field().events.world)
         || scene.parts.iter().any(|part| !part.prepared)
         || scene
             .particles

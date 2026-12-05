@@ -8,7 +8,7 @@ use super::{
     materials::TitleSurface,
 };
 use crate::native::MeshMaterial3d;
-use anyhow::{Context as ContextExt, Result};
+use anyhow::Result;
 use bevy::{
     asset::RenderAssetUsages,
     camera::visibility::NoFrustumCulling,
@@ -153,16 +153,13 @@ impl Artwork {
         meshes: &mut Assets<Mesh>,
         surfaces: &mut Assets<TitleSurface>,
         files: &resonance_content::prepared::Files,
-        common: Option<&resonance_content::field::document::Common>,
         shared: Option<&Shared>,
     ) -> Result<Self> {
-        let settings = resonance_content::field::document::Common::settings(
-            &files.read(&field.effects)?,
-            common,
-        )
-        .with_context(|| format!("decode {}", field.effects))?;
-        let mut spec = settings.effects.clone();
-        resonance_content::field::document::Common::validate_effects(&settings, common)?;
+        files.read(&field.effects)?;
+        let mut spec = files
+            .document::<resonance_content::field::settings::Settings>(&field.effects)?
+            .effects
+            .clone();
         merge_particles(&mut spec, &field.particles)?;
         Self::build(spec, Some(field), server, meshes, surfaces, files, shared)
     }
@@ -379,7 +376,6 @@ fn load_image(server: &AssetServer, path: &str, nearest: bool) -> Handle<Image> 
     server
         .load_builder()
         .with_settings(move |s: &mut ImageLoaderSettings| {
-            s.is_srgb = false;
             // AssetServer shares the first load's settings by path. Match the UI atlas.
             s.sampler = if nearest {
                 ImageSampler::Descriptor(ImageSamplerDescriptor {

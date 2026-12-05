@@ -19,22 +19,6 @@ pub(super) struct Prepared {
     resources: ResourceLibrary,
     changed: Vec<u32>,
 }
-impl Prepared {
-    fn preserve_resident_files(&mut self, resident: &Resident) {
-        // Equipment and script resources can finish in either order.
-        if let Some(current) = resident.files.read().unwrap().as_ref() {
-            if Arc::ptr_eq(&self.files, current) {
-                return;
-            }
-            let files = Arc::make_mut(&mut self.files);
-            for (path, bytes) in current.iter() {
-                if !files.contains_key(path) {
-                    files.insert(path.clone(), bytes.clone());
-                }
-            }
-        }
-    }
-}
 pub(super) enum Pending {
     Capturing(ResourceRequest, Task<Prepared>),
     Loading(ResourceRequest, Prepared),
@@ -60,7 +44,7 @@ pub(super) fn update(
         return;
     };
     let Some(mut art) = art else { return };
-    if art.map != session.map_id() {
+    if session.field_key() != Some(&art.map) {
         return;
     }
     if pending
@@ -91,52 +75,53 @@ pub(super) fn update(
                 .context("dynamic resource has no asset library")?
                 .clone();
             let diagnostics = resident.diagnostics.clone();
-            let id = request.id;
-            let task = Task::spawn(format!("dynamic field resource {id:#x}"), move |stop| {
-                let cancelled = || stop.load(Ordering::Acquire);
-                let mut snapshot = library.snapshot();
-                let actors = Actors::capture_resource(&mut snapshot, &mut assets, id, &cancelled)
-                    .with_context(|| {
-                    format!("field {} script resource {id:#x}", assets.map_id)
-                })?;
-                let changed = actors.iter().map(|actor| actor.resource).collect();
-                for actor in actors {
-                    match assets
-                        .actors
-                        .iter_mut()
-                        .find(|old| old.resource == actor.resource)
-                    {
-                        Some(old) => *old = actor,
-                        None => assets.actors.push(actor),
+            let selection = request.selection.clone();
+            let task = Task::spawn(
+                format!("dynamic field resource {selection:?}"),
+                move |stop| {
+                    let cancelled = || stop.load(Ordering::Acquire);
+                    let mut snapshot = library.snapshot();
+                    let actors = Actors::capture_resource(
+                        &mut snapshot,
+                        &mut assets,
+                        &selection,
+                        &cancelled,
+                    )
+                    .with_context(|| format!("field {} resource {selection:?}", assets.key))?;
+                    let changed = actors.iter().map(|actor| actor.resource).collect();
+                    for actor in actors {
+                        match assets
+                            .actors
+                            .iter_mut()
+                            .find(|old| old.resource == actor.resource)
+                        {
+                            Some(old) => *old = actor,
+                            None => assets.actors.push(actor),
+                        }
                     }
-                }
-                let captured = Files::from_snapshot(snapshot, &cancelled, diagnostics)?;
-                let mut files = (*current).clone();
-                for (path, bytes) in captured.iter() {
-                    files.insert(path.clone(), bytes.clone());
-                }
-                files.disk_bytes += captured.disk_bytes;
-                let resources =
-                    resonance_game::field::prepare_resource(&assets, |path| files.read(path))?;
-                ensure!(!cancelled(), "dynamic resource preparation cancelled");
-                Ok(Prepared {
-                    assets,
-                    files: Arc::new(files),
-                    resources,
-                    changed,
-                })
-            })?;
+                    let captured = Files::from_snapshot(snapshot, &cancelled, diagnostics)?;
+                    let mut files = (*current).clone();
+                    files.extend(&captured)?;
+                    let resources = resonance_game::field::prepare_resource(&assets, &files)?;
+                    ensure!(!cancelled(), "dynamic resource preparation cancelled");
+                    Ok(Prepared {
+                        assets,
+                        files: Arc::new(files),
+                        resources,
+                        changed,
+                    })
+                },
+            )?;
             *pending = Some(Pending::Capturing(request, task));
         }
         if let Some(Pending::Capturing(_, task)) = pending.as_ref() {
             let Some(prepared) = task.poll()? else {
                 return Ok(());
             };
-            let mut prepared = prepared?;
+            let prepared = prepared?;
             let Some(Pending::Capturing(request, _)) = pending.take() else {
                 unreachable!()
             };
-            prepared.preserve_resident_files(&resident);
             // Publish bytes before AssetServer starts its selected GLB/image loads.
             *resident.files.write().unwrap() = Some(prepared.files.clone());
             for &resource in &prepared.changed {
@@ -152,6 +137,7 @@ pub(super) fn update(
                     .cloned()
                     .map(|part| Part::load(part, &server, &art.loads))
                     .collect();
+                art.register_model(actor);
                 art.models.insert(resource, parts);
                 art.failed_models.remove(&resource);
             }
@@ -163,17 +149,16 @@ pub(super) fn update(
             *pending = Some(Pending::Loading(request, prepared));
         }
         if matches!(pending.as_ref(), Some(Pending::Loading(_, _))) && art.ready {
-            let Some(Pending::Loading(request, mut prepared)) = pending.take() else {
+            let Some(Pending::Loading(request, prepared)) = pending.take() else {
                 unreachable!()
             };
-            prepared.preserve_resident_files(&resident);
             ensure!(
                 prepared
                     .changed
                     .iter()
                     .all(|id| art.models.contains_key(id)),
-                "script resource {:#x} has unavailable model artwork",
-                request.id
+                "script resource {:?} has unavailable model artwork",
+                request.selection
             );
             session
                 .field_mut()

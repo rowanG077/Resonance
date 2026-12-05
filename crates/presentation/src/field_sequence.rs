@@ -38,7 +38,7 @@ pub struct FieldSequence {
     /// Controlled render fixture: isolate effects or selected actors on a matte.
     #[serde(default)]
     pub isolation: Option<FieldIsolation>,
-    /// Ordered formation IDs granted victory for controlled post-battle captures.
+    /// Original formation selectors granted victory for controlled native captures.
     #[serde(default)]
     pub battle_victories: Vec<u16>,
     pub probe: Option<crate::ClassroomProbe>,
@@ -385,19 +385,33 @@ fn advance(
         }
         if !recording.spec.battle_victories.is_empty() {
             let result = (|| -> Result<()> {
-                let world = &mut session.0.events.world;
-                if let Some(request) = &world.battle_request {
-                    let expected = recording
-                        .spec
-                        .battle_victories
-                        .get(recording.battle_victories);
+                let expected = recording
+                    .spec
+                    .battle_victories
+                    .get(recording.battle_victories)
+                    .map(|id| {
+                        session
+                            .0
+                            .events
+                            .resources()
+                            .namespace()
+                            .map_err(anyhow::Error::msg)?
+                            .native_key::<resonance_content::battle_rules::Formation>(u32::from(
+                                *id,
+                            ))
+                    })
+                    .transpose()?;
+                let events = &mut session.0.events;
+                if let Some(request) = &events.world.battle_request {
                     ensure!(
-                        expected.is_some_and(|id| request.setup.encounter
-                            == resonance_events::battle::Encounter::Formation(*id)),
+                        expected.is_some_and(|key| request.setup.encounter
+                            == resonance_events::battle::Encounter::Formation(key)),
                         "unexpected battle in field capture: {:?}",
                         request.setup
                     );
-                    world.skip_battle_as_victory().map_err(anyhow::Error::msg)?;
+                    events
+                        .skip_battle_as_victory()
+                        .map_err(anyhow::Error::msg)?;
                     recording.battle_victories += 1;
                 }
                 ensure!(
@@ -575,7 +589,8 @@ mod tests {
     ) -> Result<FieldScene> {
         let field = crate::field_test::Scene::story(root, map_id, story, |_| Ok(()))?;
         let checkpoint = resonance_game::field::FieldCheckpoint {
-            map_id,
+            field: field.field.field.clone(),
+            new_game_plus: false,
             position,
             heading: 180.,
             camera: None,

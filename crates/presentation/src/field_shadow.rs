@@ -84,7 +84,6 @@ impl Artwork {
             texture: server
                 .load_builder()
                 .with_settings(|s: &mut ImageLoaderSettings| {
-                    s.is_srgb = false;
                     s.sampler = ImageSampler::linear();
                 })
                 .load(spec.texture.clone()),

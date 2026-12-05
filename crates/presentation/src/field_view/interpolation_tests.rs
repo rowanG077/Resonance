@@ -9,8 +9,12 @@ use resonance_events::{Actor, SavePoint, WingStyle, effect::CharacterLight};
 fn material_endpoints_follow_lights_wings_and_save_glow_without_advancing_the_scene() -> Result<()>
 {
     let root = PathBuf::from(std::env::var_os("RESONANCE_TEST_ASSETS").context("cooked assets")?);
-    let package =
-        crate::new_game::FieldPackage::prepare(&root, 535, &mut Default::default(), || false)?;
+    let package = crate::new_game::FieldPackage::prepare(
+        &root,
+        &resonance_content::library::Library::open(&root, &[])?.native_key(535)?,
+        &mut Default::default(),
+        || false,
+    )?;
     let mut manifest = package.assets.clone();
     let script: Vec<_> = [4u16, 0, 0, 0, 0x20ff]
         .into_iter()
@@ -27,7 +31,7 @@ fn material_endpoints_follow_lights_wings_and_save_glow_without_advancing_the_sc
         ],
         triangles: vec![[0, 1, 2]],
     }];
-    let mut field = FieldSession::new(&script, vec![], &manifest)?;
+    let mut field = FieldSession::enter(&script, vec![], &manifest, Default::default())?;
     field.events.world = Default::default();
     // Predict the empty scene first; explicit endpoints isolate rendering from
     // gameplay scripts, physics and the wing particle emitter.
@@ -155,14 +159,13 @@ fn material_endpoints_follow_lights_wings_and_save_glow_without_advancing_the_sc
         &mut surfaces,
         &package.files,
         None,
-        None,
     )?;
     let mut bindings = Vec::new();
     for (&id, actor) in &field.events.world.actors {
         if id == 4 {
             continue;
         }
-        let spec = &art.models[&actor.resource][0].spec;
+        let spec = &art.models[&actor.model_resource().unwrap()][0].spec;
         let handles: Vec<_> = spec
             .materials
             .iter()
