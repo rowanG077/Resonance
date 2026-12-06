@@ -68,11 +68,13 @@ impl Drawing<'_> {
             let column = (row_in_view % COLUMNS) as f32;
             let x = 28. + column * 197.;
             let y = 96. + (row_in_view / COLUMNS) as f32 * 28. - rows.offset;
-            let item = &data.items[usize::from(id)];
-            let item_text = data.item_text(id)?;
+            let key = data
+                .item_ui_key(id)
+                .context("collection item is unavailable")?;
+            let item = &data.items[key];
+            let item_text = data.item_text(key)?;
             self.sprite_rect(
-                self.spec
-                    .sprite(Sprite::Items, usize::from(item.category - 1))?,
+                self.spec.sprite(Sprite::Items, item.category.index() - 1)?,
                 [x, y, x + 24., y + 24.],
                 [1.; 4],
             );
@@ -80,7 +82,7 @@ impl Drawing<'_> {
                 &item_text.name,
                 [x + 24., y],
                 14.,
-                if party.recent_items.contains(&id) {
+                if party.recent_items.contains(key) {
                     4
                 } else {
                     WHITE

@@ -1,5 +1,5 @@
 use super::*;
-use resonance_content::menu_data::{SYNOPSIS_LIST_ROWS, SYNOPSIS_TEXT_ROWS};
+use resonance_content::menu_data::{SYNOPSIS_LIST_ROWS, SYNOPSIS_MONTHS, SYNOPSIS_TEXT_ROWS};
 
 impl Drawing<'_> {
     pub(super) fn synopsis(&mut self, menu: &Menu) -> Result<[f32; 2]> {
@@ -30,7 +30,7 @@ impl Drawing<'_> {
                 |date| {
                     format!(
                         "{} {:2}, {}",
-                        catalog.months[date.month() as usize - 1],
+                        catalog.months[SYNOPSIS_MONTHS[date.month() as usize - 1]],
                         date.day(),
                         date.year()
                     )
@@ -42,7 +42,7 @@ impl Drawing<'_> {
             self.opacity = 255;
             self.quad(FONT, [328., 148., 600., 356.], [0.5; 4], [0., 0., 0., 1.]);
             self.opacity = 255 - state.transition.page_fade;
-            let index = WORLD_MAPS + usize::from(location.world);
+            let index = WORLD_MAPS + location.world.index();
             let texture = self.spec.texture(index)?;
             self.quad_role(
                 DrawRole::Content,
@@ -72,7 +72,7 @@ impl Drawing<'_> {
         for (row, &id) in records.iter().skip(rows.first).take(rows.count).enumerate() {
             let record = &menu.checkpoint.as_ref().unwrap().progress().event_records[&id];
             self.text(
-                &catalog.entries[usize::from(id)].title,
+                &catalog.record(id)?.title,
                 [32., 84. + row as f32 * 28. - rows.offset],
                 20.,
                 if record.value == 3 { WHITE } else { 6 },

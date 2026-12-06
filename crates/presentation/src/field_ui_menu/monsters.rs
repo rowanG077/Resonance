@@ -4,7 +4,8 @@ use resonance_game::menu::monsters::VISIBLE;
 impl Drawing<'_> {
     pub(super) fn monsters(&mut self, menu: &Menu) -> Result<[f32; 2]> {
         let data = &menu.resources.as_ref().unwrap().data;
-        let labels = &data.monsters()?.labels;
+        let catalogue = data.monsters()?;
+        let labels = &catalogue.labels;
         let state = &menu.monsters;
         let records = menu.monster_records();
         let fade = u32::from(state.view.page_fade);
@@ -25,8 +26,13 @@ impl Drawing<'_> {
             WHITE,
         )?;
         self.offset = [(fade * 288 / 256) as f32, 0.];
+        let total = catalogue.records.len();
         self.text_size(
-            &format!("{:3}/251 {:3}%", records.len(), records.len() * 100 / 251),
+            &format!(
+                "{:3}/{total} {:3}%",
+                records.len(),
+                records.len() * 100 / total.max(1)
+            ),
             [408., 60.],
             [16.; 2],
             WHITE,
@@ -67,12 +73,7 @@ impl Drawing<'_> {
             return Ok([32., 72.]);
         };
         self.text(menu_label(labels, "number")?, [32., 64.], 20., GOLD)?;
-        self.text(
-            &format!("{:3}", u16::from(record.id) + 1),
-            [92., 64.],
-            20.,
-            WHITE,
-        )?;
+        self.text(&format!("{:3}", record.number), [92., 64.], 20., WHITE)?;
         self.text(&record.name, [32., 90.], 24., WHITE)?;
         let page_opacity = self.opacity;
         let (record, knowledge) = menu.displayed_monster().unwrap();
@@ -123,17 +124,16 @@ impl Drawing<'_> {
         }
         self.opacity = state.view.model_opacity;
         for (id, known, y) in [
-            (record.drops[0], knowledge.drops[0], 214.),
-            (record.drops[1], knowledge.drops[1], 238.),
-            (record.steal, knowledge.steal, 288.),
+            (record.drops[0].as_ref(), knowledge.drops[0], 214.),
+            (record.drops[1].as_ref(), knowledge.drops[1], 238.),
+            (record.steal.as_ref(), knowledge.steal, 288.),
         ] {
             if let Some(id) = id {
-                let item = &data.items[usize::from(id)];
+                let item = &data.items[id];
                 let item_text = data.item_text(id)?;
                 if known {
                     self.sprite(
-                        self.spec
-                            .sprite(Sprite::Items, usize::from(item.category - 1))?,
+                        self.spec.sprite(Sprite::Items, item.category.index() - 1)?,
                         [40., y],
                     );
                 }
