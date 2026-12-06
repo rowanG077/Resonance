@@ -23,7 +23,13 @@ fn loadout_has_one_arte_per_character_and_no_button_or_stick_slots() -> Result<(
     let chosen = state
         .page(&fixture.party, &fixture.session, &fixture.data)
         .techniques()[0];
-    fixture.party.members[0].unison_arte = Some(chosen);
+    fixture.party.members[0].unison_arte = Some(
+        fixture
+            .data
+            .arte_ui_key(chosen)
+            .context("chosen arte is unavailable")?
+            .clone(),
+    );
     let mut first = fixture.drawing(0);
     let anchor = first.unison(
         state.page(&fixture.party, &fixture.session, &fixture.data),
@@ -33,7 +39,7 @@ fn loadout_has_one_arte_per_character_and_no_button_or_stick_slots() -> Result<(
     fixture.export_drawing(&first, "RESONANCE_UNISON_PREVIEW")?;
     let first = first.batches;
     // Changing regular assignments cannot change this page's chosen arte.
-    fixture.party.members[0].shortcuts = [0; 4];
+    fixture.party.members[0].shortcuts = Default::default();
     fixture.party.members[0].arte_bindings.clear();
     let mut second = fixture.drawing(0);
     let anchor = second.unison(

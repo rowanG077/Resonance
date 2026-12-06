@@ -4,6 +4,7 @@ use resonance_content::menu_data::{
     EXPERIMENTAL_HIGH_FPS_OPTION, FLEXIBLE_BATTLE_PARTY_OPTION, GRAPHICS_BACKEND_OPTION,
     LEARN_BOTH_ARTE_PATHS_OPTION, LEARN_ELEMENTAL_ARTES_OPTION, RESOLUTION_OPTION, VSYNC_OPTION,
 };
+use resonance_content::options;
 use resonance_game::menu::customize::{Customize, Focus, VISIBLE_OPTIONS};
 
 const GROUP_WIDTH: f32 = 320.;
@@ -158,7 +159,7 @@ impl Drawing<'_> {
             return self.keymap(menu);
         }
         let settings = &state.draft;
-        let data = menu.customize_data()?;
+        let data = &menu.customize_data()?.document;
         let fade = u32::from(state.transition.page_fade);
         let opacity = 255 - state.transition.page_fade;
         let left = -((fade * 612 / 256) as f32);
@@ -210,7 +211,9 @@ impl Drawing<'_> {
                     for value in 0..count {
                         let text = match row {
                             0 => value.to_string(),
-                            1 => data.difficulties[usize::from(value)].clone(),
+                            1 => {
+                                data.difficulties[options::DIFFICULTIES[usize::from(value)]].clone()
+                            }
                             _ => char::from(b'A' + value).to_string(),
                         };
                         self.text(
@@ -354,7 +357,7 @@ impl Drawing<'_> {
                         settings.colors.menu
                     },
                 )?;
-                let title = &data.color_groups[index];
+                let title = &data.color_groups[options::COLOR_GROUPS[index]];
                 let width = self.text_width(title, 16.)?;
                 let title_x = x + 8. + ((304. - width) / 2.).trunc();
                 let active = state.focus == Focus::Colors && index == state.color_group;
@@ -407,7 +410,7 @@ impl Drawing<'_> {
             )?;
             match state.row {
                 0 => {
-                    let text = &data.options[0].description;
+                    let text = data.option_description(0);
                     let speed = i32::from(settings.message_speed);
                     let shown = if speed == 0 {
                         255
@@ -447,7 +450,8 @@ impl Drawing<'_> {
                     self.opacity = opacity;
                 }
                 5 => {
-                    for (channel, label) in data.volume_channels.iter().enumerate() {
+                    for (channel, name) in options::VOLUME_CHANNELS.into_iter().enumerate() {
+                        let label = &data.volume_channels[name];
                         let y = 310. + channel as f32 * 20.;
                         if state.focus == Focus::Volume && state.channel == channel {
                             let (x, width) = if channel < 5 {
@@ -654,14 +658,13 @@ fn named_options_render_every_editor_and_modded_confirmation() -> Result<()> {
     doc.options.get_mut("combined_battles").unwrap().name = "Nearby Battles".into();
     doc.confirmations
         .insert("forget_artes".into(), "Forget both kinds?".into());
-    let data = doc.prepare()?;
     let mut menu = Menu::title_customize(
         resonance_content::menu_data::CustomizeSettings {
             learn_elemental_artes: true,
             learn_both_arte_paths: true,
-            ..data.defaults.clone()
+            ..doc.validated_defaults()?
         },
-        data,
+        doc,
     )?;
     let opening_text = |menu: &Menu| -> Result<Batch> {
         let mut draw = fixture.drawing(0);
@@ -831,6 +834,7 @@ fn named_options_render_every_editor_and_modded_confirmation() -> Result<()> {
     menu.customize.focus = Focus::ForgetArtes { yes: false };
     assert_eq!(
         menu.customize_data()?
+            .document
             .confirmation(menu.customize.forget_confirmation_key().unwrap())?,
         "Forget both kinds?"
     );
@@ -847,7 +851,7 @@ fn keymap_scrolls_all_actions_and_records_physical_controller_axes() -> Result<(
     let fixture = Fixture::load()?;
     let document: resonance_content::options::Document =
         fixture.files.json(resonance_content::options::PATH)?;
-    let mut menu = Menu::title_customize(Default::default(), document.prepare()?)?;
+    let mut menu = Menu::title_customize(Default::default(), document)?;
     menu.customize.transition = Default::default();
     menu.customize.focus = Focus::Controls;
     menu.customize.row = 6;
@@ -910,7 +914,7 @@ fn keymap_is_icon_only_bounded_and_keeps_its_window_and_single_cursor() -> Resul
     let fixture = Fixture::load()?;
     let document: resonance_content::options::Document =
         fixture.files.json(resonance_content::options::PATH)?;
-    let mut menu = Menu::title_customize(Default::default(), document.prepare()?)?;
+    let mut menu = Menu::title_customize(Default::default(), document)?;
     menu.customize.transition = Default::default();
     menu.customize.focus = Focus::Controls;
     menu.customize.row = 6;

@@ -31,14 +31,14 @@ impl Drawing<'_> {
             .scroll
             .primary
             .sample((state.first, state.scroll), 4, 1, 69, 10);
-        for (slot, &id) in party
+        for (slot, id) in party
             .formation
             .iter()
             .enumerate()
             .skip(rows.first)
             .take(rows.count)
         {
-            let member = usize::from(id - 1);
+            let member = party.member_index(id).map_err(anyhow::Error::msg)?;
             let y = 60. + (slot - rows.first) as f32 * 69. - rows.offset;
             self.colored_frame([16., y, 414., 59.], false, self.party_color(slot))?;
             if slot == page.state.character
@@ -59,7 +59,7 @@ impl Drawing<'_> {
                     DISABLED
                 },
             )?;
-            self.portrait(member, &party.members[member], [32., y - 4.])?;
+            self.portrait(&party.members[member], [32., y - 4.])?;
             self.text(page.character_name(member), [96., y + 4.], 24., WHITE)?;
             for (group, option) in page.choices(member).into_iter().enumerate() {
                 let option = data.strategy_option(group, usize::from(option))?;
@@ -241,16 +241,25 @@ impl Drawing<'_> {
         self.opacity = opacity;
         let mut counts = [0; 3];
         let mut positions = Vec::new();
-        for &id in party.formation.iter().take(4) {
-            let member = usize::from(id - 1);
-            let lane = data.lane(member, page.choices(member)[2]);
+        for id in party.formation.iter().take(4) {
+            let member = party.member_index(id).map_err(anyhow::Error::msg)?;
+            let lane = data.lane(id, page.choices(member)[2]);
             let overlap = counts[lane] as f32 * 16.;
             counts[lane] += 1;
             positions.push((member, 422. - lane as f32 * 120. - overlap, 384. - overlap));
         }
         for (member, x, y) in positions.into_iter().rev() {
-            let rect = self.spec.sprite(Sprite::StrategyCharacters, member)?;
-            self.sprite(rect, [x - (rect[2] as f32 - 32.).max(0.) / 2., y]);
+            let role = self
+                .library
+                .catalogue::<resonance_content::characters::Entry>()?
+                .get(&party.members[member].character)?
+                .native_role;
+            if let Some(role) = role {
+                let rect = self
+                    .spec
+                    .sprite(Sprite::StrategyCharacters, role as usize - 1)?;
+                self.sprite(rect, [x - (rect[2] as f32 - 32.).max(0.) / 2., y]);
+            }
         }
         Ok(())
     }

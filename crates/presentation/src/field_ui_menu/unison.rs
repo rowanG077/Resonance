@@ -33,14 +33,14 @@ impl Drawing<'_> {
             .context("Unison title was not prepared")?;
         self.heading(&format!("{title} Loadout"))?;
         self.framed([16., 60., 604., 242.], true)?;
-        for (index, &id) in page
+        for (index, id) in page
             .party
             .formation
             .iter()
             .take(page.party_count())
             .enumerate()
         {
-            let member = usize::from(id - 1);
+            let member = page.party.member_index(id).map_err(anyhow::Error::msg)?;
             let y = 72. + index as f32 * 54.;
             if index == page.state.character {
                 self.highlight(
@@ -72,6 +72,7 @@ impl Drawing<'_> {
             if page.state.focus == Focus::Loadout {
                 let name = page.party.members[member]
                     .unison_arte
+                    .as_ref()
                     .map(|id| page.data.technique_text(id).map(|t| t.name.as_str()))
                     .transpose()?
                     .unwrap_or("-");
@@ -99,7 +100,7 @@ impl Drawing<'_> {
             }
         }
         if let Some(selected) = page.selection() {
-            let description = &page.data.technique_text(selected.technique)?.description;
+            let description = &page.data.technique_text(&selected.technique)?.description;
             for (line, text) in self
                 .wrap_notice(description, 16., 576.)?
                 .iter()
@@ -138,7 +139,7 @@ impl Drawing<'_> {
                     self.highlight([272., y, 328., 24.], 255);
                 }
                 self.fitted_text(
-                    &page.data.technique_text(id)?.name,
+                    &page.data.arte_ui_text(id)?.name,
                     [288., y],
                     [18., 22.],
                     312.,

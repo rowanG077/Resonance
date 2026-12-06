@@ -2,6 +2,7 @@ use super::*;
 use resonance_game::menu::equipment::{
     Focus, LABELS, Page as EquipmentPage, SLOTS, VISIBLE_EQUIPMENT,
 };
+use symphonia_constants::ItemCategory;
 
 impl Drawing<'_> {
     pub(super) fn equipment(&mut self, menu: &Menu) -> Result<[f32; 2]> {
@@ -9,19 +10,18 @@ impl Drawing<'_> {
             .resources
             .as_ref()
             .context("equipment data was not prepared")?;
-        self.equipment_page(EquipmentPage {
+        self.equipment_page(&EquipmentPage {
             state: &menu.equipment,
             party: menu.party(),
             session: &resources.session,
             data: &resources.data,
-            names: &resources.data.initial_names,
             character: menu.character,
             stats: self.stats,
             battle: None,
         })
     }
 
-    fn equipment_page(&mut self, page: EquipmentPage<'_>) -> Result<[f32; 2]> {
+    fn equipment_page(&mut self, page: &EquipmentPage<'_>) -> Result<[f32; 2]> {
         let data = page.data;
         let member_index = page.member_index()?;
         let member = &page.party.members[member_index];
@@ -29,8 +29,17 @@ impl Drawing<'_> {
         let stats = page.current_stats()?;
         let state = page.state;
         let items = page.items();
+        let lloyd = page
+            .session
+            .catalogue::<resonance_content::characters::Entry>()?
+            .get(&member.character)?
+            .native_role
+            == Some(resonance_content::overworld::PartyCharacter::Lloyd);
         let selected = match state.focus {
-            Focus::Slots => Some(member.equipment[SLOTS[state.slot]]).filter(|&id| id != 0),
+            Focus::Slots => member.equipment[SLOTS[state.slot]]
+                .as_ref()
+                .map(|key| data.item_ui_handle(key))
+                .transpose()?,
             Focus::List => items.get(state.row).copied(),
             _ => None,
         };
@@ -68,7 +77,7 @@ impl Drawing<'_> {
             [24., 60., 120., 20.],
             if focus == Focus::Character { 255 } else { 127 },
         );
-        self.portrait(member_index, current, [176., 20.])?;
+        self.portrait(current, [176., 20.])?;
         self.text_size(page.character_name(), [32., 60.], [20.; 2], WHITE)?;
         self.gauge(false, [32., 86.], [16., 24.], current.hp, stats.hp, Compact)?;
         self.gauge(true, [144., 86.], [16., 24.], current.tp, stats.tp, Compact)?;
@@ -76,12 +85,12 @@ impl Drawing<'_> {
         if focus == Focus::List {
             let slot = SLOTS[state.slot];
             self.text_size(data.label(LABELS[state.slot])?, [24., 112.], [20.; 2], GOLD)?;
-            self.equipment_name_data(data, current.equipment[slot], [104., 112.])?;
+            self.equipment_name_data(data, current.equipment[slot].as_ref(), [104., 112.])?;
             if let Some(id) = selected {
                 let preview = page.preview_stats(slot, id)?;
                 for (row, (label, current, next)) in [
                     (
-                        if member_index == 0 { "slash" } else { "attack" },
+                        if lloyd { "slash" } else { "attack" },
                         stats.slash,
                         preview.slash,
                     ),
@@ -95,7 +104,7 @@ impl Drawing<'_> {
                 .into_iter()
                 .enumerate()
                 {
-                    if row == 1 && member_index != 0 {
+                    if row == 1 && !lloyd {
                         continue;
                     }
                     let y = 134. + row as f32 * 22.;
@@ -122,7 +131,7 @@ impl Drawing<'_> {
                     anchor = [32. + left, y + 4.];
                 }
                 self.text_size(data.label(label)?, [24., y], [20.; 2], GOLD)?;
-                self.equipment_name_data(data, member.equipment[slot], [104., y])?;
+                self.equipment_name_data(data, member.equipment[slot].as_ref(), [104., y])?;
             }
         }
         self.offset = [right_offset, 0.];
@@ -162,8 +171,11 @@ impl Drawing<'_> {
                     .rows(state.first, state.scroll, VISIBLE_EQUIPMENT, 1, 23);
             for (row, &id) in items.iter().skip(rows.first).take(rows.count).enumerate() {
                 let y = 78. + row as f32 * 23. - rows.offset;
-                self.equipment_name_data(data, id, [350., y])?;
-                let count = page.party.items[&id];
+                let key = data
+                    .item_ui_key(id)
+                    .context("equipment list item is unavailable")?;
+                self.equipment_name_data(data, Some(key), [350., y])?;
+                let count = page.party.items[key];
                 self.text_size(&format!(":{count:2}"), [558., y], [16., 20.], 5)?;
             }
             self.clip_rows(starts, [78., 283.]);
@@ -211,21 +223,19 @@ impl Drawing<'_> {
     fn equipment_name_data(
         &mut self,
         data: &resonance_content::menu_data::MenuData,
-        id: u16,
+        key: Option<&resonance_content::items::Key>,
         [x, y]: [f32; 2],
     ) -> Result<()> {
-        if id != 0 {
+        if let Some(key) = key {
             let item = data
                 .items
-                .get(usize::from(id))
+                .get(key)
                 .context("equipment drawing item is not prepared")?;
-            if item.category != 0 {
-                let sprite = self
-                    .spec
-                    .sprite(Sprite::Items, usize::from(item.category - 1))?;
+            if item.category != ItemCategory::Unclassified {
+                let sprite = self.spec.sprite(Sprite::Items, item.category.index() - 1)?;
                 self.sprite_rect(sprite, [x, y, x + 24., y + 24.], [1.; 4]);
             }
-            self.text_size(&data.item_text(id)?.name, [x + 24., y], [16., 20.], WHITE)?;
+            self.text_size(&data.item_text(key)?.name, [x + 24., y], [16., 20.], WHITE)?;
         }
         Ok(())
     }
@@ -250,7 +260,7 @@ impl Drawing<'_> {
         self.opacity = 255 - page.state.transition.page_fade;
         self.shade(self.screen);
         self.plane = 1;
-        let anchor = self.equipment_page(page)?;
+        let anchor = self.equipment_page(&page)?;
         self.plane = 2;
         if page.state.focus != Focus::Character {
             let fade = u32::from(page.state.transition.page_fade);
