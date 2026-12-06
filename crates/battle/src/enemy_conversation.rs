@@ -184,6 +184,7 @@ impl Playing {
                 priority: VoicePriority::Conversation,
                 position: speaker.audio_position(),
                 centered: true,
+                timing: Default::default(),
             });
         }
         self.next += 1;

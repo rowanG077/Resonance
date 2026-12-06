@@ -187,7 +187,7 @@ pub use state::*;
 pub use steering::{ArenaContact, RecoveryReturnDefinition, Steering};
 pub use stun::Stun;
 pub use target::{TargetActor, TargetPolicy, select_target};
-pub use voice::VoicePriority;
+pub use voice::{VoicePriority, VoiceTiming};
 pub use weapon_flight::WeaponFlightDefinition;
 
 #[cfg(test)]

@@ -294,6 +294,7 @@ impl ActiveSummon {
                 priority: crate::VoicePriority::Announcement,
                 position: battle.actors[owner.index()].audio_position(),
                 centered: true,
+                timing: Default::default(),
             });
         }
         for &(_, sound) in definition
