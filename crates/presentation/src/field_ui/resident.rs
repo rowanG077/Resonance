@@ -101,7 +101,6 @@ impl Resident {
             layers: common.layers.clone(),
             head_heights: Default::default(),
             choice_trail: Default::default(),
-            subtitles: common.subtitles.clone(),
             subtitle_layer: common.subtitle_layer.clone(),
             fade_surface: common.fade_surface.clone(),
             fade_layer: common.fade_layer.clone(),
@@ -221,10 +220,9 @@ impl Warm {
     pub(crate) fn new(world: &mut World, common: &crate::loading::startup::Common) -> Result<Self> {
         let resident = world.resource::<Resident>().clone();
         let server = world.resource::<AssetServer>().clone();
-        let mut field = world.resource_scope(|world, mut materials: Mut<Assets<Surface>>| {
+        let field = world.resource_scope(|world, mut materials: Mut<Assets<Surface>>| {
             Artwork::load_shared(
                 &common.files,
-                common.skits.clone(),
                 common.data.experience.clone().into(),
                 &BTreeMap::new(),
                 &server,
@@ -233,7 +231,6 @@ impl Warm {
                 &resident,
             )
         })?;
-        field.subtitles = subtitle_cues(&common.files)?;
         super::pause::prepare(world, &field);
         let battle = world.resource_scope(|world, mut materials: Mut<Assets<Surface>>| {
             let mut hud = BattleHud::load(
