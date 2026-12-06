@@ -181,7 +181,7 @@ impl Playing {
                 action: None,
                 actor: line.speaker,
                 sound,
-                priority: VoicePriority::Announcement,
+                priority: VoicePriority::Conversation,
                 position: speaker.audio_position(),
                 centered: true,
             });
@@ -422,7 +422,7 @@ mod tests {
                         ..
                     } = cue
                     {
-                        assert_eq!(priority, VoicePriority::Announcement);
+                        assert_eq!(priority, VoicePriority::Conversation);
                         assert!(centered);
                         heard.push((tick, actor, sound));
                     }
