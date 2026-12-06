@@ -123,6 +123,14 @@ fn enemy_retreat_returns_after_departure_without_rewards_or_escape_history() -> 
             enemy.equipment.max_hp = 2;
             let decision = EnemyDecisionDefinition {
                 enemy_id: resonance_battle::EnemyId(0),
+                engagement: resonance_content::battle_action::Engagement {
+                    nearby: 300.,
+                    small_party_limit: 2,
+                    normal_capacity: 3,
+                    unrestricted_difficulty: 2,
+                    unrestricted_capacity: 8,
+                    back_row_roll: 100.try_into().unwrap(),
+                },
                 disabled_choices: Vec::new(),
                 strategy: TargetPolicy::Nearest,
                 difficulty: resonance_battle::Difficulty::Normal,
@@ -148,6 +156,7 @@ fn enemy_retreat_returns_after_departure_without_rewards_or_escape_history() -> 
                 back_row: vec![],
                 walk_speed: 1.,
                 walk_override: None,
+                cast_override: None,
                 behavior: Some(EnemyBehavior::Retreat {
                     hp_percent: 50,
                     after_ticks: 3600,
@@ -506,7 +515,7 @@ fn escape_notices_and_fades_finish_at_their_own_pace() -> Result<()> {
 }
 
 #[test]
-fn battle_events_pause_combat_and_release_the_boss_hold_at_rescue_entry() -> Result<()> {
+fn battle_events_pause_combat_and_release_the_boss_hold_on_its_own_timer() -> Result<()> {
     use crate::battle::event::{Plan, Prepared};
     use std::sync::Arc;
     let prepared = |delay: u16| -> Result<Prepared> {
@@ -525,10 +534,17 @@ fn battle_events_pause_combat_and_release_the_boss_hold_at_rescue_entry() -> Res
         .actor_ids()
         .find(|id| f.battle.actors()[id.index()].side == Side::Enemy)
         .unwrap();
+    // A mod can release the boss before the rescue script interrupts the fight.
+    let rescue_ticks = 48;
+    let hold = resonance_content::battle_action::EventHpHold {
+        hold_ticks: 40,
+        hp_floor_percent: 60,
+        attack_reduction_percent: 25,
+    };
     f.lifecycle = Lifecycle::new(None).with_events(
-        Plan::vidarr(prepared(20)?, prepared(4)?),
+        Plan::vidarr(prepared(20)?, prepared(4)?, rescue_ticks),
         f.field.clone(),
-        boss,
+        (boss, hold),
         &f.battle,
     )?;
     f.battle.set_actor_vitals(boss, 20, 101, 0, 0)?;
@@ -545,15 +561,21 @@ fn battle_events_pause_combat_and_release_the_boss_hold_at_rescue_entry() -> Res
             &mut display,
         )?;
         assert_eq!(f.lifecycle.event().is_some(), tick < 19);
+        if tick == 0 {
+            assert_eq!(frame.camera.unwrap().focus, [0., 0., -500.]);
+        }
         assert_eq!(
             frame.event_fade.as_ref().map_or(0, |fade| fade.alpha),
             255_u16.saturating_sub((tick + 1) * 16) as u8
         );
         assert_eq!(frame.event_dissolve, if tick == 19 { 255 } else { 0 });
         assert_eq!(f.battle.ledger().combat_ticks, 0);
-        assert_eq!(f.battle.actors()[boss.index()].hp, 50);
+        assert_eq!(f.battle.actors()[boss.index()].hp, 60);
     }
-    for tick in 1..=600 {
+    for tick in 1..=rescue_ticks {
+        if tick == hold.hold_ticks + 1 {
+            f.battle.set_actor_vitals(boss, 20, 101, 0, 0)?;
+        }
         let frame = f.lifecycle.step(
             &mut f.battle,
             Input::default(),
@@ -561,7 +583,10 @@ fn battle_events_pause_combat_and_release_the_boss_hold_at_rescue_entry() -> Res
             &mut display,
         )?;
         if tick <= 32 {
-            assert_eq!(frame.event_dissolve, 255_u16.saturating_sub(tick * 8) as u8);
+            assert_eq!(frame.event_dissolve, 255_u32.saturating_sub(tick * 8) as u8);
+        }
+        if tick > hold.hold_ticks {
+            assert_eq!(f.battle.actors()[boss.index()].hp, 20);
         }
     }
     assert!(f.lifecycle.event().is_none());
@@ -570,9 +595,8 @@ fn battle_events_pause_combat_and_release_the_boss_hold_at_rescue_entry() -> Res
             f.battle.ledger().combat_ticks,
             f.battle.ledger().elapsed_ticks
         ),
-        (600, 600)
+        (rescue_ticks, rescue_ticks)
     );
-    f.battle.set_actor_vitals(boss, 20, 101, 0, 0)?;
     let frame = f.lifecycle.step(
         &mut f.battle,
         Input::default(),
@@ -585,7 +609,7 @@ fn battle_events_pause_combat_and_release_the_boss_hold_at_rescue_entry() -> Res
             f.battle.ledger().combat_ticks,
             f.battle.ledger().elapsed_ticks
         ),
-        (600, 601)
+        (rescue_ticks, rescue_ticks + 1)
     );
     assert_eq!(f.battle.actors()[boss.index()].hp, 20);
     for tick in 0..6 {
@@ -611,7 +635,7 @@ fn battle_events_pause_combat_and_release_the_boss_hold_at_rescue_entry() -> Res
                 f.battle.ledger().combat_ticks,
                 f.battle.ledger().elapsed_ticks
             ),
-            (600, 602)
+            (rescue_ticks, rescue_ticks + 2)
         );
     }
     let frame = f.lifecycle.step(
@@ -640,7 +664,7 @@ fn battle_events_pause_combat_and_release_the_boss_hold_at_rescue_entry() -> Res
             f.battle.ledger().combat_ticks,
             f.battle.ledger().elapsed_ticks
         ),
-        (601, 603)
+        (rescue_ticks + 1, rescue_ticks + 3)
     );
     Ok(())
 }

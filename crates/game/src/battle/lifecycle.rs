@@ -94,7 +94,6 @@ pub struct Lifecycle {
     order: QuickOrder,
     order_age: u8,
     order_revision: u32,
-    order_issuer: Option<resonance_battle::ActorId>,
     events: Option<super::event::Sequence>,
     entry_color: [u8; 3],
     entry_alpha: u8,
@@ -119,7 +118,6 @@ impl Lifecycle {
             order: self.order,
             order_age: self.order_age,
             order_revision: self.order_revision,
-            order_issuer: self.order_issuer,
             events: self
                 .events
                 .as_ref()
@@ -136,7 +134,6 @@ impl Lifecycle {
             order: QuickOrder::Cancel,
             order_age: 0,
             order_revision: 0,
-            order_issuer: None,
             events: None,
             entry_color: [0; 3],
             entry_alpha: 255,
@@ -159,7 +156,10 @@ impl Lifecycle {
         mut self,
         plan: super::event::Plan,
         party: resonance_events::party::Party,
-        boss: resonance_battle::ActorId,
+        boss: (
+            resonance_battle::ActorId,
+            resonance_content::battle_action::EventHpHold,
+        ),
         battle: &Battle,
     ) -> Result<Self> {
         self.events = Some(super::event::Sequence::new(plan, party, boss, battle)?);
@@ -220,7 +220,7 @@ impl Lifecycle {
                 if let Some(actor) = events.take_reserve_activation()? {
                     battle.activate_event_party_member(actor)?;
                 }
-                battle.hold_event_boss_hp(events.holds_hp().then_some(events.boss))?;
+                battle.hold_event_boss_hp(events.boss_hold(battle.ledger().combat_ticks))?;
             }
             let cues = if event_visit != super::event::Visit::Combat {
                 self.command.close();
@@ -309,16 +309,6 @@ impl Lifecycle {
                     symphonia_constants::EffectId::Navigate.raw(),
                 ));
             }
-            self.order_issuer = battle.actor_ids().find(|id| {
-                let actor = &battle.actors()[id.index()];
-                actor.side == resonance_battle::Side::Party
-                    && actor.control_slot == input.command.controller
-                    && actor.available()
-                    && matches!(
-                        actor.control,
-                        resonance_battle::Control::Manual | resonance_battle::Control::SemiAuto
-                    )
-            });
             self.order = order;
             self.order_age = 0;
             self.order_revision = self.order_revision.wrapping_add(1);
@@ -338,10 +328,8 @@ impl Lifecycle {
                 && candidate.active_order() != self.order
             {
                 candidate.apply_order(battle, self.order)?;
-                if let Some(actor) = self.order_issuer.take()
-                    && phase == BattlePhase::Combat
-                {
-                    battle.record_strategy_order(actor);
+                if phase == BattlePhase::Combat {
+                    battle.record_strategy_order(self.order != QuickOrder::Cancel);
                 }
             }
             self.order_age = self.order_age.saturating_add(1).min(ORDER_RESELECT_DELAY);
