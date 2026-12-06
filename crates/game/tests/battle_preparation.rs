@@ -109,7 +109,12 @@ fn assert_stored_spell_art(effect: &battle::encounter::RenderEffect, palette: u8
 
 /// Begin a fresh capture of the original game and use the menu rules prepared by that session.
 fn installed_session() -> Result<(Files, SessionData, Arc<MenuData>)> {
-    let library = resonance_content::library::Library::open(&common::asset_root(), &[])?;
+    let overlays = std::env::var_os("RESONANCE_TEST_OVERLAY")
+        .map(std::path::PathBuf::from)
+        .into_iter()
+        .collect::<Vec<_>>();
+    let library =
+        resonance_content::library::Library::open_paths(&common::asset_root(), &overlays)?;
     let files = resonance_content::preparation::capture(
         &library,
         &[],
@@ -324,7 +329,7 @@ fn single_party_fixture(
 
 fn prepare_enemy_fixture(
     files: &Files,
-    enemy: u8,
+    enemy: u16,
     variant: usize,
     resource: u32,
 ) -> Result<battle::encounter::PreparedEnemyMember> {
@@ -421,7 +426,7 @@ fn files() -> Files {
             resonance_content::battle_projectile::PATH,
             &serde_json::json!({
                 "version": resonance_content::battle_projectile::VERSION,
-                "resident_spells": {}, "support_durations": {}, "fire_ball": null,
+                "resident_spells": {}, "support_spells": {},
                 "records": [{
                     "lifetime": 20, "clamp_ground": true, "active": null,
                     "ground_effect": {"bank": 0, "member": 0},

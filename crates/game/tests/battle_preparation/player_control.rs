@@ -1,5 +1,4 @@
 use super::*;
-use battle::party::Character;
 use resonance_content::arte;
 use std::collections::BTreeMap;
 
@@ -29,7 +28,11 @@ fn technique_metadata_shares_identity_and_validates_player_and_ai_ranges() -> Re
     let guard_id = technique_id(&files, 34)?;
     let mut entries = BTreeMap::new();
     let original = files.catalogue::<arte::document::Entry>()?;
-    let allowed = vec![technique.clone(), crate::menu_fixture::arte(2), guard_key];
+    let allowed = vec![
+        technique.clone(),
+        crate::menu_fixture::arte(2),
+        guard_key.clone(),
+    ];
     for key in &allowed {
         let mut entry = original.get(key)?.clone();
         entry.rules = Default::default();
@@ -48,7 +51,7 @@ fn technique_metadata_shares_identity_and_validates_player_and_ai_ranges() -> Re
             &files,
             &catalogue(entries)?,
             &character,
-            Some(Character::Lloyd),
+            Some(&guard_key),
             actions,
         )
     };
@@ -95,7 +98,7 @@ fn technique_metadata_shares_identity_and_validates_player_and_ai_ranges() -> Re
             &files,
             &catalogue(&entries)?,
             &crate::menu_fixture::character(2),
-            Some(Character::Colette),
+            None,
             &actions
         )
         .is_err()

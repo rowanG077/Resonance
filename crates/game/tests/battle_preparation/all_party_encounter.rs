@@ -64,9 +64,11 @@ fn all_costumes_prepare_bodies_actions_and_celebrations() -> Result<()> {
         >>("bindings/costumes.jsonc")?
         .clone();
     let mut available = std::collections::BTreeSet::new();
+    let mut selectors = std::collections::BTreeSet::new();
     for (owner, bindings) in &costumes {
-        for (_, key) in bindings.iter() {
+        for (selector, key) in bindings.iter() {
             if definitions.get(key)?.battle.is_some() {
+                selectors.insert(selector);
                 available.insert((owner.clone(), key.clone()));
             }
         }
@@ -76,7 +78,7 @@ fn all_costumes_prepare_bodies_actions_and_celebrations() -> Result<()> {
             assert!(available.contains(&(title.character.clone(), costume.clone())));
         }
     }
-    for costume in 0_u32..5 {
+    for costume in selectors {
         for formation in [&[1, 2, 3, 4][..], &[5, 6, 7, 8], &[9]] {
             let mut party = Party::new(&fixture.session, Default::default())?;
             party.formation = native_members(&fixture.files, formation)?
@@ -650,6 +652,7 @@ fn both_arte_paths_learn_the_missing_branch_on_use() -> Result<()> {
 #[ignore = "requires current party and elemental arte publications; CPU only"]
 fn elemental_variants_execute_from_equipment_and_permanent_learning() -> Result<()> {
     use resonance_content::arte::elemental;
+    use symphonia_constants::PartyCharacterId;
 
     let mut fixture = ColdEncounter::load()?;
     let mut cases = Vec::new();
@@ -663,10 +666,14 @@ fn elemental_variants_execute_from_equipment_and_permanent_learning() -> Result<
                 &fixture.files,
                 u32::from(variant.id),
             )?;
-            if fixture.session.characters[&owner]
-                .allowed_techniques
-                .contains(&key)
-            {
+            let allowed = &fixture.session.characters[&owner].allowed_techniques;
+            let expected = if variant.id == elemental::DECISIVE_SLICE {
+                character == PartyCharacterId::Zelos.raw()
+            } else {
+                allowed.contains(&native_key(&fixture.files, u32::from(variant.base))?)
+            };
+            assert_eq!(allowed.contains(&key), expected, "{owner} / {key}");
+            if expected {
                 for learned in [false, true] {
                     for airborne in [false, true] {
                         if !airborne || variant.id == elemental::RISING_PHOENIX {
@@ -701,7 +708,7 @@ fn elemental_variants_execute_from_equipment_and_permanent_learning() -> Result<
         member.shortcuts[0] = Some(selected);
         member
             .technique_uses
-            .insert(native_key(&fixture.files, u32::from(variant.base))?, 207);
+            .insert(native_key(&fixture.files, u32::from(variant.base))?, 200);
         if airborne {
             let (_, recipe) = fixture.menus.ex_skills.characters[&owner_key]
                 .compounds
@@ -802,6 +809,7 @@ fn elemental_variants_execute_from_equipment_and_permanent_learning() -> Result<
         )?;
         let mut handle = None;
         let mut completed = false;
+        let mut projectile = false;
         let mut phoenix_effect = false;
         let mut landing_sound = false;
         for tick in 0..240 {
@@ -823,9 +831,13 @@ fn elemental_variants_execute_from_equipment_and_permanent_learning() -> Result<
                         handle = Some(started);
                     }
                     Cue::Completed { action } if Some(action) == handle => completed = true,
+                    Cue::ProjectileStarted { action, .. } if Some(action) == handle => {
+                        projectile = true;
+                    }
                     Cue::ActionEffect { request, .. } if request.owner == owner => {
+                        // Steam member 29, tracks 2 (ground) and 3 (air).
                         phoenix_effect |=
-                            request.appearance.member == if airborne { 137 } else { 136 };
+                            request.appearance.member == if airborne { 138 } else { 137 };
                     }
                     Cue::Sound { actor, sound, .. } if actor == owner && sound == landing => {
                         assert!(battle.actors()[owner.index()].position[1] <= 0.1);
@@ -846,8 +858,19 @@ fn elemental_variants_execute_from_equipment_and_permanent_learning() -> Result<
             battle.activity(owner)
         );
         if phoenix {
-            assert!(phoenix_effect && landing_sound);
+            assert!(phoenix_effect, "missing Rising Phoenix effect");
+            assert!(landing_sound, "missing Rising Phoenix landing sound");
             assert!(battle.actors()[enemy.index()].hp < 20000);
+        }
+        if matches!(
+            variant.id,
+            elemental::LIGHTNING_TIGER
+                | elemental::LIGHTNING_THRUST
+                | elemental::PUNISHING_GALE
+                | elemental::DECIMATING_STORM
+                | elemental::STORM_DANCE
+        ) {
+            assert!(projectile, "{} missed its extra attack", variant.name);
         }
         assert_eq!(
             battle.technique_uses(owner, technique_id(&fixture.files, variant.id)?),
@@ -855,7 +878,7 @@ fn elemental_variants_execute_from_equipment_and_permanent_learning() -> Result<
         );
         assert_eq!(
             battle.technique_uses(owner, technique_id(&fixture.files, variant.base)?),
-            Some(if learned { 207 } else { 208 })
+            Some(if learned { 200 } else { 201 })
         );
         assert!(!assets.files.diagnostics().has_errors());
         assert!(!battle.is_diagnostic());
@@ -933,8 +956,20 @@ fn every_combined_unison_recipe_executes() -> Result<()> {
                     }
                 }
             }
+            // Rock Pillar includes one unused recipe whose two selectors have
+            // no distinct legal owners in the native roster.
+            let unused = if row.native.is_some_and(|source| source.scene == 321) {
+                let matching = fixture
+                    .files
+                    .document::<resonance_content::battle_rules::NativeMatching>(
+                        resonance_content::battle_rules::UNISON_MATCHING,
+                    )?;
+                &recipe[0] == matching.target(213)? && &recipe[1] == matching.target(214)?
+            } else {
+                false
+            };
             anyhow::ensure!(
-                cases > before,
+                cases > before || unused,
                 "no legal owners for {} {recipe:?}",
                 row.name
             );
@@ -1050,7 +1085,14 @@ fn execute_combination(
     let [x, _, z] = battle.actors()[enemy.index()].position;
     battle.restore_fixture_placement(ActorId::from_index(0)?, [x - 100., 0., z], Some(90.))?;
     battle.restore_fixture_target(ActorId::from_index(0)?, enemy)?;
-    battle.hold_event_boss_hp(Some(enemy))?;
+    battle.hold_event_boss_hp(Some((
+        enemy,
+        resonance_content::battle_action::EventHpHold {
+            hold_ticks: u32::MAX,
+            hp_floor_percent: 50,
+            attack_reduction_percent: 0,
+        },
+    )))?;
     let mut selected = 0;
     let mut combined = false;
     let mut damage = false;
@@ -1084,6 +1126,13 @@ fn execute_combination(
         effects.advance(&frame, false)?;
         let phase = frame.unison.as_ref().map(|run| run.phase);
         if phase == Some(UnisonPhase::CombinationPose) {
+            if let Some(native) = row.native {
+                let expected = match native.scene {
+                    306 | 322 | 325 => [-75., 75.],
+                    _ => [75., -75.],
+                };
+                assert_eq!(slots.map(|i| frame.actors[i].position[0]), expected);
+            }
             target_prelude_clip = frame
                 .models
                 .iter()
@@ -1209,7 +1258,8 @@ fn colette_saved_wing_state_selects_floating_backstep() -> Result<()> {
 #[test]
 #[ignore = "requires cooked party attacks and voices; CPU only"]
 fn colettes_battle_voice_follows_her_saved_story_state() -> Result<()> {
-    use resonance_content::sound::Role;
+    use resonance_battle::{Character, Sound};
+    use resonance_content::battle_normal::{Event, document::Role};
 
     let mut fixture = ColdEncounter::load()?;
     let audio = resonance_content::battle_audio::document::Catalogue::capture(
@@ -1220,13 +1270,40 @@ fn colettes_battle_voice_follows_her_saved_story_state() -> Result<()> {
             .snapshot(),
         &|| false,
     )?;
-    let swing = audio.bind(audio.bindings.sounds.target(60)?, Role::Effect)?;
-    let grunt = audio.bind(audio.bindings.sounds.target(622)?, Role::ActionVoice)?;
     let mut party = Party::new(&fixture.session, Default::default())?;
     party.formation = native_members(&fixture.files, &[2, 1])?;
     party.field_leader = Some(native_key(&fixture.files, 2)?);
     party.settings.battle_controls[0] = 0;
     let colette = resonance_battle::ActorId::from_index(0)?;
+    let table = resonance_content::battle_rules::party(&fixture.files)?;
+    let events = &table
+        .native_normal(Character::Colette, Role::Neutral)?
+        .events;
+    let swing = events
+        .iter()
+        .find_map(|(_, event)| match event {
+            Event::Sound { cue: id, .. } => Some(Sound::Cue(*id)),
+            _ => None,
+        })
+        .context("missing neutral chakram sound")?;
+    let voice = events
+        .iter()
+        .find_map(|(_, event)| match event {
+            Event::Voice(sound) => *sound,
+            _ => None,
+        })
+        .context("missing neutral Colette voice")?;
+    assert!(matches!(
+        (swing, voice),
+        (Sound::Cue(60), Sound::Cue(622)) | (Sound::Cue(826), Sound::Stream(33024))
+    ));
+    let mut selected = resonance_content::battle_audio::Selection::default();
+    let swing = audio
+        .collect(&mut selected, fixture.files.diagnostics(), swing)?
+        .context("missing bound chakram sound")?;
+    let grunt = audio
+        .collect(&mut selected, fixture.files.diagnostics(), voice)?
+        .context("missing bound Colette voice")?;
     for (state, voiced) in [(301, false), (1001, true)] {
         fixture.colette_state = state;
         let (_, prepared) = fixture.prepare_formation(&party, 399)?;
@@ -1437,7 +1514,18 @@ fn ordinary_attachments_prepare_all_instances_and_selected_motions() -> Result<(
                         })
                 });
                 let [start, later] = poses;
-                assert_ne!(start?, later?, "enemy {monster} attachment is frozen");
+                let (start, later) = (start?, later?);
+                if monster == 200
+                    && accessory.skeleton.bones.len() == 1
+                    && accessory.skeleton.bones[0].name == "DEFAULT1"
+                {
+                    // Steam be13_anm022_000 has no keys. The parent supplies movement.
+                    assert_eq!(motion.duration_frames, 59.);
+                    assert!(accessory.attachment.is_some());
+                    assert_eq!(start, later);
+                } else {
+                    assert_ne!(start, later, "enemy {monster} attachment is frozen");
+                }
             }
         }
         let mut core = prepared.core;

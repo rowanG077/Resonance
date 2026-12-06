@@ -13,11 +13,76 @@ const SEED: u64 = 0x2345;
 const ENCOUNTER_COMPLETION_BUDGET: u32 = 600;
 const SPELL_COMPLETION_BUDGET: u32 = 1000;
 
+#[test]
+#[ignore = "requires current Steam encounters and stored scenes at RESONANCE_TEST_ASSETS"]
+fn steam_enemy_casts_prepare_their_native_scenes() -> Result<()> {
+    use resonance_content::{action, arte::document::Entry, monster::Monster};
+
+    // Mithos's Tetraspell and Abyssion's Indignation Judgment.
+    for (formation, enemy, row, arte, scene) in [(79, 239, 22, 97, 298), (86, 234, 20, 96, 297)] {
+        let fixture = prepare(formation, false)?;
+        let monster = fixture.library.native_key::<Monster>(enemy)?;
+        let prepared = &fixture.prepared;
+        let owner = prepared
+            .results
+            .enemies
+            .iter()
+            .find(|enemy| enemy.reward.monster == monster)
+            .with_context(|| format!("{monster} missing from formation {formation}"))?;
+        let cast = prepared
+            .core
+            .enemy_choices(owner.actor)
+            .and_then(|choices| choices.get(row))
+            .and_then(|choice| prepared.feedback.casting.get(&choice.action))
+            .with_context(|| format!("{monster} row {row} has no prepared cast"))?;
+        let (_, entry) = fixture
+            .library
+            .catalogue::<Entry>()?
+            .entry(usize::from(cast.catalogue.0))?;
+        let action = fixture
+            .library
+            .catalogue::<action::Definition>()?
+            .get(&entry.action)?;
+        let action::Execution::NativeRecipe { original_arte } = action.execution else {
+            anyhow::bail!("{monster} row {row} has no native recipe");
+        };
+        assert_eq!(original_arte, arte, "{monster} row {row}");
+        assert_eq!(entry.rules.casting.action, Some(scene));
+        ensure!(
+            fixture.has_scene_artwork(u32::from(scene))?,
+            "{monster} lacks scene {scene} artwork"
+        );
+    }
+    Ok(())
+}
+
 struct Fixture {
     prepared: Prepared,
     party: Vec<ActorId>,
     library: resonance_content::library::Library,
     phantom_cast: Option<(ActorId, resonance_battle::ActionKey)>,
+}
+
+impl Fixture {
+    fn has_scene_artwork(&self, scene: u32) -> Result<bool> {
+        use resonance_content::{battle_scene::document, resources::NativeBindings};
+        let key = self
+            .library
+            .document::<NativeBindings<document::Definition>>(document::TECHNIQUES)?
+            .target(scene)?;
+        let expected = self
+            .library
+            .catalogue::<document::Definition>()?
+            .get(key)?
+            .effects
+            .as_deref()
+            .context("native scene has no effects")?;
+        Ok(self
+            .prepared
+            .effects
+            .iter()
+            .any(|effect| effect.source.document.as_deref() == Some(expected)))
+    }
 }
 
 fn prepare(formation: u16, solo_regal: bool) -> Result<Fixture> {
