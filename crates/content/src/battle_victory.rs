@@ -107,8 +107,51 @@ pub struct Group {
     pub participants: Vec<crate::characters::Key>,
     /// Restrict selection to this battle leader, independently of the speaker.
     pub required_leader: Option<crate::characters::Key>,
-    pub condition: Condition,
+    #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
+    pub requirements: Requirements,
     pub selection: SelectionRule,
+}
+
+/// A condition can require a fallen companion independently of the roster check.
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    Default,
+    PartialEq,
+    Eq,
+    Serialize,
+    Deserialize,
+    symphonia_script::AssetSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum Availability {
+    AllActive,
+    #[default]
+    SurvivorsActive,
+    Present,
+}
+
+/// Eligibility and timing of ordinary dialogue exchanges.
+#[derive(
+    Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, symphonia_script::AssetSchema,
+)]
+#[serde(deny_unknown_fields)]
+pub struct Requirements {
+    /// All of these tests must pass before the exchange can be drawn.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub conditions: Vec<Condition>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub seen: Vec<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub before_story: Option<u32>,
+    #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
+    pub availability: Availability,
+    #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
+    pub draw_before_speech: bool,
+    /// Use the order produced by exchange sort instead of resolving ties by ID.
+    #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
+    pub exchange_sort: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, symphonia_script::AssetSchema)]
@@ -245,44 +288,48 @@ mod selection_tests {
     }
 }
 
-/// Narrative context for a dialogue. Participant availability is checked separately.
-#[derive(
-    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, symphonia_script::AssetSchema,
-)]
-#[serde(rename_all = "snake_case")]
+/// Independent victory checks. Affection ranks are zero-based, with Lloyd's
+/// closest companion at rank zero.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum Condition {
-    Always,
-    SheenaAffinity,
-    RaineFallen,
-    SheenaFallen,
-    RaineAndSheenaFallen,
-    GenisAffinity,
-    EnemyScanned,
-    LloydOutmatched,
-    ZelosAffinity,
     Flawless,
-    PreseaDistantBeforeRecovery,
-    PreseaCloseAfterRecovery,
-    GenisAndKratosDistantFlawless,
-    GenisAndZelosDistantFlawless,
-    ChildhoodFriendsInjured,
-    ColetteAffinity,
-    LloydPoisoned,
-    ColetteHighParticipationFlawless,
-    ColetteFallen,
-    GenisJealous,
-    PreseaSheenaRainePoisoned,
-    GenisInjured,
-    RegalRecovered,
-    KratosFallen,
-    GenisFallenBeforePreseaRecovery,
-    PreseaDistantAfterRecoveryFlawless,
-    LloydManualPartyAutomatic,
+    EnemyScanned,
+    NoKills(crate::characters::Key),
+    MinimumLevelDifference(i8),
+    MinimumEnemies(u8),
+    RankBelow {
+        character: crate::characters::Key,
+        rank: u8,
+    },
+    RankAtLeast {
+        character: crate::characters::Key,
+        rank: u8,
+    },
+    ParticipationAtLeast {
+        character: crate::characters::Key,
+        battles: u16,
+    },
+    HpAtMost {
+        character: crate::characters::Key,
+        percent: u8,
+    },
+    Poisoned(crate::characters::Key),
+    Fallen(crate::characters::Key),
+    Active(crate::characters::Key),
+    Manual(crate::characters::Key),
+    Automatic(crate::characters::Key),
+    PreseaRecovered(bool),
+    RegalRecovered(bool),
 }
 
 impl Group {
     pub fn validate(&self) -> Result<()> {
         self.selection.validate()?;
+        ensure!(
+            self.requirements.seen.iter().all(|id| (1..64).contains(id)),
+            "invalid victory history group"
+        );
         ensure!(
             (1..64).contains(&self.id) && (1..=4).contains(&self.participants.len()),
             "invalid victory group identity or participant count"
