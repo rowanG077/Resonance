@@ -536,6 +536,7 @@ impl Battle {
                     priority: crate::VoicePriority::Announcement,
                     position: actor.audio_position(),
                     centered: true,
+                    timing: Default::default(),
                 }),
                 EntranceCue::PartyVoice(sound) => {
                     let speaker = opening.speaker.expect("prepared entrance speaker");
@@ -546,6 +547,7 @@ impl Battle {
                         priority: crate::VoicePriority::Announcement,
                         position: opening.party_anchor,
                         centered: true,
+                        timing: Default::default(),
                     });
                 }
                 EntranceCue::PartyActiveExpression => {
@@ -626,6 +628,7 @@ impl Battle {
                             priority: crate::VoicePriority::Announcement,
                             position: self.actors[opening.actor.index()].audio_position(),
                             centered: true,
+                            timing: Default::default(),
                         });
                     }
                     voice.ticks + OPENING_TAIL

@@ -1,6 +1,16 @@
 use crate::{ActorId, Cue, Sound};
 use anyhow::{Result, ensure};
 
+/// When the recording should become audible after the actor reserves its channel.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum VoiceTiming {
+    #[default]
+    Immediate,
+    EnemyDefeat {
+        final_enemy: bool,
+    },
+}
+
 /// The audio owner arbitrates these requests independently of gameplay.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum VoicePriority {
@@ -76,6 +86,7 @@ impl crate::Battle {
             priority,
             position: self.actors[actor.index()].audio_position(),
             centered: false,
+            timing: Default::default(),
         };
         self.record_voice_requests(std::slice::from_ref(&cue));
         cue

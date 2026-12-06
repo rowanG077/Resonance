@@ -654,6 +654,7 @@ pub enum Cue {
         sound: crate::Sound,
         position: [f32; 3],
         centered: bool,
+        timing: crate::VoiceTiming,
     },
     EnemyDefeatedReaction {
         actor: ActorId,
