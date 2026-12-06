@@ -120,12 +120,23 @@ impl Scenario {
         }
     }
 
+    pub fn native_field(&self, map: u32) -> Result<resonance_content::field::document::Key> {
+        let root = &self.app.world().resource::<crate::RunOptions>().assets;
+        let library = self
+            .app
+            .world()
+            .resource::<crate::loading::Resident>()
+            .library(root)?;
+        library.native_key::<resonance_content::field::document::Definition>(map)
+    }
+
     pub fn enter(&mut self, map: u32) -> Result<()> {
         self.request_scene(map)?;
         self.wait_for_scene(map)
     }
 
     pub fn request_scene(&mut self, map: u32) -> Result<()> {
+        let field = self.native_field(map)?;
         self.app
             .insert_resource(TimeUpdateStrategy::ManualDuration(Duration::ZERO));
         if self
@@ -133,21 +144,11 @@ impl Scenario {
             .world()
             .contains_resource::<crate::new_game::Session>()
         {
-            self.app
-                .world_mut()
-                .resource_mut::<crate::new_game::Session>()
-                .events_mut()
-                .world
-                .request_destination(resonance_events::SceneDestination {
-                    map,
-                    position: if map >= 3000 {
-                        [2., 0., 0.]
-                    } else {
-                        [-100., -100., 0.]
-                    },
-                    heading: 0.,
-                })
-                .map_err(anyhow::Error::msg)?;
+            self.request_destination(resonance_events::SceneDestination::Field {
+                field,
+                position: [-100., -100., 0.],
+                heading: 0.,
+            })?;
         } else {
             ensure!(map == 332, "the residency fixture starts in field 332");
             let common = self
@@ -164,29 +165,105 @@ impl Scenario {
                 crate::test_support::field_checkpoint(&common.files)?,
                 &save,
             )?;
-            crate::transition_metrics::begin(self.app.world_mut(), Place::Title, Place::Field(map));
+            crate::transition_metrics::begin(
+                self.app.world_mut(),
+                Place::Title,
+                Place::Field(field),
+            );
             self.app
                 .insert_resource(crate::new_game::Request(Some(std::fs::read(save)?)));
         }
         Ok(())
     }
 
+    fn request_destination(
+        &mut self,
+        destination: resonance_events::SceneDestination,
+    ) -> Result<()> {
+        self.app
+            .insert_resource(TimeUpdateStrategy::ManualDuration(Duration::ZERO));
+        let mut session = self
+            .app
+            .world_mut()
+            .resource_mut::<crate::new_game::Session>();
+        let events = session.events_mut();
+        let resources = events.resources().clone();
+        events
+            .world
+            .request_destination(destination, &resources)
+            .map_err(anyhow::Error::msg)
+    }
+
+    pub fn request_world(&mut self) -> Result<()> {
+        let root = &self.app.world().resource::<crate::RunOptions>().assets;
+        let library = self
+            .app
+            .world()
+            .resource::<crate::loading::Resident>()
+            .library(root)?;
+        let key = library.native_key::<resonance_content::overworld::landmarks::Landmark>(2)?;
+        self.request_destination(resonance_events::SceneDestination::Landmark { key, direction: 0 })
+    }
+
+    pub fn enter_world(&mut self) -> Result<()> {
+        self.request_world()?;
+        self.wait_for_world()
+    }
+
+    pub fn native_cinematic(&mut self, original: u16) -> Result<()> {
+        let root = &self.app.world().resource::<crate::RunOptions>().assets;
+        let library = self
+            .app
+            .world()
+            .resource::<crate::loading::Resident>()
+            .library(root)?;
+        let key = library
+            .native_key::<resonance_content::overworld::document::cinematics::Presentation>(
+                u32::from(original),
+            )?;
+        let mut session = self
+            .app
+            .world_mut()
+            .resource_mut::<crate::new_game::Session>();
+        let events = session.events_mut();
+        let resources = events.resources().clone();
+        events
+            .world
+            .request_world_target(
+                resonance_events::WorldTarget::Cinematic {
+                    key,
+                    original: Some(original),
+                    following: resonance_events::SceneDestination::ResumeWorld,
+                },
+                &resources,
+            )
+            .map(|_| ())
+            .map_err(anyhow::Error::msg)
+    }
+
     pub fn wait_for_scene(&mut self, map: u32) -> Result<()> {
+        self.wait_for_place(Place::Field(self.native_field(map)?))
+    }
+
+    pub fn wait_for_world(&mut self) -> Result<()> {
+        self.wait_for_place(Place::World)
+    }
+
+    fn wait_for_place(&mut self, target: Place) -> Result<()> {
         self.wait("scene admission timed out", |app| {
             app.world()
                 .get_resource::<crate::new_game::Session>()
                 .is_some_and(|session| {
-                    session.map_id() == map
-                        && session.events().world.field_transition.is_none()
+                    (match &target {
+                        Place::Field(field) => session.field_key() == Some(field),
+                        Place::World => session.overworld().is_some(),
+                        _ => false,
+                    }) && session.events().world.field_transition.is_none()
                         && session.events().world.world_transition.is_none()
                 })
                 && scene_ready(app)
         })?;
-        self.wait_for_transition(if map >= 3000 {
-            Place::World
-        } else {
-            Place::Field(map)
-        })?;
+        self.wait_for_transition(target)?;
         self.wait("scene fade did not finish", |app| {
             !app.world()
                 .contains_resource::<crate::new_game::scene_fade::Fade>()
@@ -198,7 +275,7 @@ impl Scenario {
         self.wait("scene frame submission timed out", |app| {
             app.world()
                 .resource::<Trace>()
-                .completed_since(sequence, destination)
+                .completed_since(sequence, destination.clone())
                 .is_some()
         })?;
         self.transition_sequence = self
@@ -235,6 +312,15 @@ impl Scenario {
     ) -> Result<resonance_events::battle::Request> {
         let realtime = matches!(clock, TimeUpdateStrategy::Automatic);
         self.app.insert_resource(clock);
+        let session = self.app.world().resource::<crate::new_game::Session>();
+        let library = session
+            .events()
+            .resources()
+            .namespace()
+            .map_err(anyhow::Error::msg)?;
+        let formation = library.native_key::<resonance_content::battle_rules::Formation>(1)?;
+        let arena =
+            library.native_key::<resonance_content::battle_stage::document::Definition>(13)?;
         let request = self
             .app
             .world_mut()
@@ -242,8 +328,9 @@ impl Scenario {
             .events_mut()
             .world
             .request_battle(resonance_events::battle::Setup {
-                encounter: resonance_events::battle::Encounter::Formation(1),
-                arena: 13,
+                encounter: resonance_events::battle::Encounter::Formation(formation),
+                arena,
+                native_arena: Some(13),
                 route: [0; 5],
                 music: None,
                 defeat: resonance_events::battle::DefeatPolicy::ResumeEvent,
@@ -289,7 +376,7 @@ impl Scenario {
         })?;
         let session = self.app.world().resource::<crate::new_game::Session>();
         self.wait_for_transition(if session.is_field() {
-            Place::Field(session.map_id())
+            Place::Field(session.field_key().unwrap().clone())
         } else {
             Place::World
         })
