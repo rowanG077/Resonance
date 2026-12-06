@@ -1,15 +1,28 @@
 use super::*;
-use resonance_battle::{ActorAvailability, BattleResult, Cue};
+use resonance_battle::{ActorAvailability, ActorSet, BattleResult, Cue};
 use resonance_content::{
     arte, diagnostics::Diagnostics, menu_data::MenuData, session::SessionData,
 };
 use resonance_events::{battle::DefeatPolicy, party::Party};
 use resonance_game::battle::{
-    encounter::PrepareOptions, lifecycle::victory_selection, party::Character, results,
+    encounter::PrepareOptions,
+    lifecycle::{self, victory_selection},
+    party::Character,
+    results,
 };
 
-/// Real result resources exercise selected group playback and persistence with
-/// a knocked-out participant. Combat recognition has native lifecycle coverage.
+struct Display;
+impl results::Presentation for Display {
+    fn request(
+        &mut self,
+        _: lifecycle::Request,
+        _: Option<&results::Results>,
+        _: &Battle,
+    ) -> Result<()> {
+        Ok(())
+    }
+}
+
 #[test]
 #[ignore = "requires prepared battle and audio assets; no devices"]
 fn fallen_companion_results_place_speak_and_preserve_party_state() -> Result<()> {
@@ -86,7 +99,7 @@ fn fallen_companion_results_place_speak_and_preserve_party_state() -> Result<()>
             actor.hp = 0;
         }
     }
-    let mut live = resonance_battle::PreparedBattle::new(
+    let live = resonance_battle::PreparedBattle::new(
         (actors)
             .into_iter()
             .map(|actor| (actor, Default::default()))
@@ -95,62 +108,84 @@ fn fallen_companion_results_place_speak_and_preserve_party_state() -> Result<()>
         1,
     )?
     .finish()?;
-    let diagnostics = Diagnostics::new(true);
-    live.set_diagnostics(diagnostics.clone());
-    assert_eq!(live.recognize_result(), Some(BattleResult::Victory));
-    let mut candidate = results::Candidate::new(
-        prepared.results,
-        live.actors(),
-        party,
-        Default::default(),
-        data,
-        menus,
-        catalogue,
-    )?;
-    let context = candidate.victory_context(&live)?;
-    assert!(
-        context
-            .party
-            .iter()
-            .any(|member| member.character == Character::Raine && member.dead)
-    );
-    let mut draws = [0, 1].into_iter();
-    let selection = victory_selection::select(&context, || draws.next().unwrap());
-    assert_eq!(selection, victory_selection::Selection::Group(group));
-    candidate.select_victory(&live, selection)?;
-    assert_eq!(candidate.selection().unwrap().actor, expected_actor);
     assert_eq!(
         live.actors()[expected_actor.index()].availability,
         ActorAvailability::Dead
     );
-    live.retire_combat()?;
-    candidate.prepare_results(&mut live)?;
-    assert_eq!(live.actors()[0].position, [70., 0., 0.]);
-    assert_eq!(live.actors()[1].position, [-70., 0., 0.]);
-    let leader = &live.actors()[expected_actor.index()];
-    assert_eq!(leader.hp, 0);
-    assert_eq!(leader.availability, ActorAvailability::Active);
-    let mut spoken = false;
-    for _ in 0..600 {
-        let frame = live.step(BattleInput::default())?;
-        for cue in frame.cues {
-            if let Cue::Voice { actor, sound, .. } = cue {
-                spoken |= actor == expected_actor && sound == expected_voice;
+    let mut speaker_busy = ActorSet::default();
+    speaker_busy.insert(expected_actor);
+    // Seed 3 selects Raine's exchange with Sheena in this formation.
+    for (heard_before, voiceover, volume, busy, wait_for_voice) in [
+        (false, true, 100, Some(speaker_busy), true),
+        (true, true, 100, Some(speaker_busy), false),
+        (false, false, 100, Some(speaker_busy), false),
+        (false, true, 0, Some(speaker_busy), false),
+        (false, true, 100, None, false),
+    ] {
+        let diagnostics = Diagnostics::new(true);
+        let mut live = live.clone();
+        live.set_diagnostics(diagnostics.clone());
+        let mut party = party.clone();
+        if heard_before {
+            party.battles.victory_groups |= 1 << group.0;
+        }
+        party.settings.preferences.battle_voiceover = voiceover;
+        party.settings.preferences.volumes.battle_voice = volume;
+        let mut candidate = results::Candidate::new(
+            prepared.results.clone(),
+            live.actors(),
+            party,
+            resonance_events::GameplayRandom::new(3),
+            data.clone(),
+            menus.clone(),
+            catalogue.clone(),
+        )?;
+        let mut lifecycle = lifecycle::Lifecycle::new(None);
+        let mut outcome = None;
+        const FIRST_CONFIRM: u16 = 167;
+        let expected_confirm = FIRST_CONFIRM + u16::from(wait_for_voice);
+        for visit in 0..400 {
+            // Release the channel one visit after the first eligible confirmation.
+            let input = lifecycle::Input {
+                battle: BattleInput {
+                    voice_busy: if visit <= FIRST_CONFIRM {
+                        busy
+                    } else {
+                        Some(ActorSet::default())
+                    },
+                    ..Default::default()
+                },
+                confirm: true,
+                ..Default::default()
+            };
+            let frame = lifecycle.step(&mut live, input, &mut candidate, &mut Display)?;
+            if visit == 86 {
+                assert!(frame.cues.iter().any(|cue| {
+                    matches!(cue, Cue::Voice { actor, sound, .. }
+                        if *actor == expected_actor && *sound == expected_voice)
+                }));
+                assert_eq!(candidate.selection().unwrap().group, Some(group));
+                assert_eq!(live.actors()[0].position, [70., 0., 0.]);
+                assert_eq!(live.actors()[1].position, [-70., 0., 0.]);
+                let speaker = &live.actors()[expected_actor.index()];
+                assert_eq!(
+                    (speaker.hp, speaker.availability),
+                    (0, ActorAvailability::Active)
+                );
+            }
+            if let Some(pending) = candidate.pending_results() {
+                assert_eq!(pending.accepted, visit >= expected_confirm, "visit {visit}");
+            }
+            if frame.outcome.is_some() {
+                outcome = frame.outcome;
+                break;
             }
         }
-        if spoken {
-            break;
-        }
+        let completed = candidate.finish(&live, &outcome.context("missing victory outcome")?)?;
+        assert_eq!(completed.result, BattleResult::Victory);
+        assert_ne!(completed.party.battles.victory_groups & (1 << group.0), 0);
+        assert_eq!(completed.party.members[raine].hp, 0);
+        assert!(!diagnostics.has_errors());
     }
-    assert!(spoken);
-    candidate.accept_victory()?;
-    let outcome = live
-        .finish_result()?
-        .outcome
-        .context("missing victory outcome")?;
-    let result = candidate.finish(&live, &outcome)?;
-    assert_ne!(result.party.battles.victory_groups & (1 << group.0), 0);
-    assert_eq!(result.party.members[raine].hp, 0);
-    assert!(!diagnostics.has_errors());
     Ok(())
 }

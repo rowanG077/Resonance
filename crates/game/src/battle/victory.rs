@@ -523,6 +523,8 @@ mod tests {
             crate::battle::lifecycle::victory_selection::Selection::Solo(0),
         )?;
         candidate.prepare_results(battle)?;
+        battle.publish(Vec::new());
+        candidate.start_victory_performance(battle)?;
         let opening = battle.publish(Vec::new());
         assert!(opening.model_requests.iter().any(|request| matches!(
             request,

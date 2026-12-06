@@ -6,6 +6,7 @@ use anyhow::{Result, ensure};
 pub enum VoiceTiming {
     #[default]
     Immediate,
+    Victory,
     EnemyDefeat {
         final_enemy: bool,
     },
@@ -148,8 +149,16 @@ impl crate::Battle {
             self.phase() == crate::BattlePhase::Results,
             "result voice outside results"
         );
-        self.actor(actor)?;
-        self.request_voice(actor, line, VoicePriority::Announcement);
+        let position = self.actor(actor)?.audio_position();
+        self.pending_cues.push(Cue::Voice {
+            actor,
+            action: None,
+            sound: line,
+            priority: VoicePriority::Announcement,
+            position,
+            centered: false,
+            timing: VoiceTiming::Victory,
+        });
         Ok(())
     }
 }

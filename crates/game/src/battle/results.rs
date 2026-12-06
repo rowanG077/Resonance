@@ -1038,7 +1038,7 @@ impl Candidate {
         Ok(modifiers)
     }
 
-    fn perform(&mut self, battle: &mut Battle) -> Result<()> {
+    pub(super) fn start_victory_performance(&mut self, battle: &mut Battle) -> Result<()> {
         let selection = self
             .selection
             .as_ref()
@@ -1459,9 +1459,6 @@ impl Candidate {
             &self.setup.postures,
             self.setup.colette_state,
         )?);
-        if self.setup.style.celebrate {
-            self.perform(battle)?;
-        }
         Ok(cues)
     }
 
@@ -1509,6 +1506,25 @@ impl Candidate {
             .len();
         self.cook(battle)?;
         Ok(self.results.as_ref().unwrap().notices.len() != before)
+    }
+
+    pub(super) fn first_victory_exchange_playing(
+        &self,
+        voice_busy: Option<resonance_battle::ActorSet>,
+    ) -> bool {
+        let Some(Selection {
+            actor,
+            group: Some(group),
+            ..
+        }) = self.selection
+        else {
+            return false;
+        };
+        let preferences = &self.party.settings.preferences;
+        self.party.battles.victory_groups & (1 << group.0) == 0
+            && preferences.battle_voiceover
+            && preferences.volumes.battle_voice != 0
+            && voice_busy.is_some_and(|busy| busy.contains(actor))
     }
 
     pub fn accept_victory(&mut self) -> Result<()> {
