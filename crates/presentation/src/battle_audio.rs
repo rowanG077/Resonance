@@ -992,6 +992,7 @@ impl Frames {
                     Source::Stream(clip) => {
                         let ticks = match timing {
                             VoiceTiming::Immediate => 0,
+                            VoiceTiming::Victory => 18,
                             VoiceTiming::EnemyDefeat { final_enemy } => {
                                 // A cry during combat starts sooner than the final enemy's line.
                                 if final_enemy { 25 } else { 18 }

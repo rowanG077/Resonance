@@ -72,6 +72,7 @@ pub(crate) const DEFEAT_MUSIC: u16 = 96;
 const VICTORY_FADE_OUT_STEP: u8 = 6;
 const VICTORY_FADE_IN_STEP: u8 = 5;
 const RESULT_FADE_HOLD: u16 = 11;
+const RESULT_PERFORMANCE_AGE: u16 = 40;
 const RESULT_CONFIRM_DELAY: u16 = 120;
 const COMPOUND_EX_CONFIRM_DELAY: u16 = 100;
 const DEFEAT_NOTICE_DELAY: u8 = 90;
@@ -486,6 +487,7 @@ impl Lifecycle {
             self.phase = Phase::VictoryFade;
         }
 
+        let voice_busy = input.battle.voice_busy;
         let mut cues = candidate.world_update(battle, input.battle)?;
         if !entered {
             self.phase = match self.phase {
@@ -519,6 +521,9 @@ impl Lifecycle {
                     Phase::Results { age: 0 }
                 }
                 Phase::Results { age } => {
+                    if age == RESULT_PERFORMANCE_AGE && candidate.result_style().celebrate {
+                        candidate.start_victory_performance(battle)?;
+                    }
                     cues.extend(candidate.result_advancement(battle, age));
                     let visible = age >= RESULT_FADE_HOLD && battle.advance_transition()?;
                     let next = Phase::Results {
@@ -547,6 +552,7 @@ impl Lifecycle {
                                         0
                                     }
                                 })
+                            && !candidate.first_victory_exchange_playing(voice_busy)
                         {
                             candidate.accept_victory()?;
                             battle.begin_transition(

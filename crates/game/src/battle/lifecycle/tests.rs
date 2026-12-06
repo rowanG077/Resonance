@@ -23,6 +23,10 @@ fn fixture(defeated: Option<Side>) -> Result<PreparedFixture> {
             }
             setup.style.play_music = true;
             setup.style.celebrate = true;
+            setup.victory_voices.insert(
+                crate::battle::party::Character::Lloyd,
+                vec![[Some(resonance_battle::Sound::Stream(29)); 2]; 5],
+            );
             setup.enemies[0].reward.gald = 50;
             native_battle(actors)
         },
@@ -347,6 +351,8 @@ fn defeat_plays_music_once_and_finishes_without_constructing_rewards() -> Result
 #[test]
 fn victory_fades_and_confirmation_keep_the_result_opening_readable() -> Result<()> {
     let mut fixture = fixture(Some(Side::Enemy))?;
+    let mut solo_voice = resonance_battle::ActorSet::default();
+    solo_voice.insert(fixture.battle.actor_ids().next().unwrap());
     let mut display = Display {
         pages_remaining: 2,
         ..Default::default()
@@ -356,6 +362,10 @@ fn victory_fades_and_confirmation_keep_the_result_opening_readable() -> Result<(
         let frame = fixture.lifecycle.step(
             &mut fixture.battle,
             Input {
+                battle: BattleInput {
+                    voice_busy: Some(solo_voice),
+                    ..Default::default()
+                },
                 confirm: true,
                 ..Default::default()
             },
@@ -364,6 +374,17 @@ fn victory_fades_and_confirmation_keep_the_result_opening_readable() -> Result<(
         )?;
         assert_eq!(frame.outcome.is_some(), visit == 233);
         assert_eq!(fixture.candidate.pending_results().is_some(), visit >= 45);
+        assert_eq!(
+            frame.cues.iter().any(|cue| matches!(
+                cue,
+                resonance_battle::Cue::Voice {
+                    timing: resonance_battle::VoiceTiming::Victory,
+                    ..
+                }
+            )),
+            visit == 86,
+            "victory voice at visit {visit}",
+        );
         assert_eq!(
             frame.cues.contains(&resonance_battle::Cue::CombatRetired),
             visit == 44,
