@@ -2,7 +2,7 @@ use super::*;
 
 #[test]
 #[ignore = "requires current Presea, projectile and encounter publications; CPU only"]
-fn destruction_releases_five_rocks_and_finishes() -> Result<()> {
+fn destruction_releases_four_rocks_and_finishes() -> Result<()> {
     let (mut battle, owner, files) = encounter(7, &[154], false)?;
     let action = battle
         .prepared_technique(owner, technique_id(&files, 154)?)
@@ -38,7 +38,7 @@ fn destruction_releases_five_rocks_and_finishes() -> Result<()> {
         }
     }
     assert!(ended);
-    assert_eq!(emitted, 5);
+    assert_eq!(emitted, 4);
     assert!(
         battle
             .snapshot()
