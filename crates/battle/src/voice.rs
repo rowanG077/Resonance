@@ -10,6 +10,7 @@ pub enum VoicePriority {
     Reaction,
     Action,
     Announcement,
+    Conversation,
 }
 
 #[cfg(test)]
@@ -125,7 +126,7 @@ impl crate::Battle {
         let mut cues = Vec::new();
         for index in 0..self.actors.len() {
             if self.actors[index].side == crate::Side::Party {
-                self.stop_voice(ActorId(index as u8), VoicePriority::Announcement, &mut cues);
+                self.stop_voice(ActorId(index as u8), VoicePriority::Conversation, &mut cues);
             }
         }
         Ok(cues)

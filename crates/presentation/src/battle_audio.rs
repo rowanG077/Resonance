@@ -138,7 +138,7 @@ impl Playback {
     pub(crate) fn busy_voices(&self) -> resonance_battle::ActorSet {
         let mut busy = resonance_battle::ActorSet::default();
         for voice in &self.voices {
-            if voice.priority == VoicePriority::Announcement
+            if voice.priority >= VoicePriority::Announcement
                 && !voice.complete.load(Ordering::Acquire)
             {
                 busy.insert(voice.actor);
@@ -2116,7 +2116,7 @@ mod tests {
 
     #[test]
     fn kill_voice_waits_for_earlier_speech_and_yields_to_later_speech() -> Result<()> {
-        use VoicePriority::{AfterSpeech, Announcement, Reaction};
+        use VoicePriority::{AfterSpeech, Announcement, Conversation, Reaction};
 
         let actor = ActorId::from_index(0)?;
         let cue = |priority, id| Cue::Voice {
@@ -2131,12 +2131,14 @@ mod tests {
         let kill = [cue(AfterSpeech, 2)];
         // A projectile can defeat an enemy after its owner is knocked out.
         let knockout = [Cue::Defeated { actor }, cue(Announcement, 1)];
+        let conversation = [cue(Conversation, 2)];
         let silent = &knockout[..1];
         for (first, second, playing, kill_waits) in [
             (ordinary.as_slice(), kill.as_slice(), Reaction, true),
             (&kill, &ordinary, Reaction, false),
             (&knockout, &kill, Announcement, true),
             (&kill, &knockout, Announcement, false),
+            (&conversation, &knockout, Conversation, false),
             (silent, &kill, Reaction, true),
             (&kill, silent, Reaction, true),
         ] {
