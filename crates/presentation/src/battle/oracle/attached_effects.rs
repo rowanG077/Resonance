@@ -224,7 +224,7 @@ fn transitioned_joint(
     )?;
     let (scene, effects) = scene_evidence.scene()?;
     ensure!(
-        scene.effects == effects_evidence.entry
+        scene.effects.as_deref() == Some(effects_evidence.entry.as_str())
             && plan["bank"] == effects_evidence.source_digest()?,
         "joint observation has inconsistent scene and effect evidence"
     );

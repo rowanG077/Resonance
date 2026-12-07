@@ -89,14 +89,25 @@ fn authored_rule(source: &Trace, native: &Trace) -> Result<Option<Rule>> {
         .next()
         .context("missing action row")?
         .parse()?;
-    let catalogue = super::content_evidence::action_catalogue(source)?;
+    let definition = if source.case.starts_with("party:") {
+        super::content_evidence::technique(source, u16::try_from(row)?)?
+    } else {
+        Value::Null
+    };
     let party_spell = source.case.starts_with("party:")
-        && catalogue["definitions"][row]["capabilities"]["spell"] == true
+        && definition["capabilities"]["spell"] == true
         && source.setup["input"]["selection_arte"].as_u64() == Some(row as u64);
     if !source.case.starts_with("enemy:") && !party_spell {
         return Ok(None);
     }
-    let execution = &catalogue["actions"]["rows"][row]["execution"];
+    let execution = if source.case.starts_with("enemy:") {
+        let Some(execution) = super::content_evidence::enemy_execution(source, row)? else {
+            return Ok(None);
+        };
+        execution
+    } else {
+        Value::Null
+    };
     let mut rules = Vec::new();
     let mut vertical = None;
     if party_spell || execution["spell"].as_u64().is_some() {
@@ -225,17 +236,18 @@ fn recipient_rule(
     else {
         return Ok(None);
     };
-    let read = |value: &Value| -> Result<Value> {
-        let pin: super::random_inputs::Pin = serde_json::from_value(value.clone())?;
-        Ok(serde_json::from_slice(&pin.read_bytes()?)?)
-    };
-    let formations: resonance_content::battle_rules::Formations =
-        serde_json::from_value(read(&proof["formations"])?)?;
-    let formation_enemies = serde_json::from_value(read(&proof["formation_enemies"])?)?;
-    let formations = serde_json::to_value(formations.prepare(&formation_enemies)?)?;
-    let formation = source.setup["formation"]
-        .as_u64()
-        .context("missing reaction formation")? as usize;
+    let formation_evidence = super::content_evidence::Evidence::parse(&proof["formation"])?;
+    ensure!(
+        source.setup["detached_contacts"]["source"]["sha256"]
+            == formation_evidence.source_digest()?,
+        "reaction formation source differs"
+    );
+    let formation = formation_evidence.formation(u16::try_from(
+        source.setup["formation"]
+            .as_u64()
+            .context("missing reaction formation")?,
+    )?)?;
+    let slots = formation.slots()?;
     let source_slot = source.setup["source_actor_map"]
         .as_array()
         .and_then(|actors| actors.iter().find(|actor| actor["actor"] == target))
@@ -253,15 +265,21 @@ fn recipient_rule(
     else {
         return Ok(None);
     };
-    let spawns = &formations["records"][formation]["actors"];
-    let Some(resource) = spawns[index]["resource"].as_u64() else {
+    let Some(&(resource, spawn)) = slots.actors.get(index) else {
         return Ok(None);
     };
+    let bindings: resonance_content::resources::NativeBindings<
+        resonance_content::battle_enemy::document::Entry,
+    > = formation_evidence.json(resonance_content::battle_enemy::document::MAPPINGS)?;
+    let original_enemy = u32::try_from(
+        binding["enemy"]
+            .as_u64()
+            .context("missing recipient enemy")?,
+    )?;
     ensure!(
-        spawns.as_array().map(Vec::len) == Some(enemies.len())
+        slots.actors.len() == enemies.len()
             && enemies[index]["kind"] == resource
-            && formations["records"][formation]["resources"][resource as usize]["enemy"]
-                == binding["enemy"],
+            && &spawn.enemy == bindings.target(original_enemy)?,
         "reaction recipient differs from observed formation"
     );
     let evidence = super::content_evidence::Evidence::parse(&binding["content"])?;
@@ -279,7 +297,7 @@ fn recipient_rule(
             })),
         "reaction recipient package differs"
     );
-    let definition = serde_json::to_value(definition)?;
+    let definition = serde_json::to_value(definition.rules)?;
     let profile = &definition["profile"];
     if !["immunities", "intrinsic_conditions"]
         .iter()
