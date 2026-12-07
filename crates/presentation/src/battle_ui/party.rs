@@ -430,7 +430,7 @@ impl Artwork {
         let mut patterned_digits = Batch::default();
         let mut reserved_commands = Batch::default();
         let mut cast_targets = Vec::new();
-        for (((id, actor), &character), &queued) in actors
+        for (((id, actor), character), &queued) in actors
             .into_iter()
             .zip(party.characters)
             .zip(party.queued_techniques)
@@ -438,7 +438,6 @@ impl Artwork {
             if actor.availability == resonance_battle::ActorAvailability::Absent {
                 continue;
             }
-            let character = character.index();
             let slot = actor.control_slot.index();
             let x = left(slot);
             let portrait = self.party_portrait(
@@ -448,7 +447,9 @@ impl Artwork {
                     .and_then(|n| n.frame.actors.get(id))
                     .map(|a| (a, time.visit)),
             );
-            if self.art.portraits[character].is_some() {
+            if let Some(character) = self.character_role(character)?.map(|role| role.index())
+                && self.art.portraits[character].is_some()
+            {
                 let source_top = f32::from(portrait.row) * 64.;
                 let top = TOP + 8. + portrait.offset_y;
                 let portraits = if actor.conditions.effective().contains(Condition::Petrified) {
@@ -727,7 +728,10 @@ mod tests {
         artwork.render_party(
             &frame,
             PartyHudInput {
-                characters: &[Character::Lloyd, Character::Colette],
+                characters: &fixtures::party_keys(
+                    &artwork,
+                    &[Character::Lloyd, Character::Colette],
+                )?,
                 queued_techniques: &[true, false],
                 names: &[None; 2],
             },
@@ -836,7 +840,7 @@ mod tests {
         use resonance_content::diagnostics::Diagnostics;
 
         let edit = |document: &mut serde_json::Value| {
-            document["portraits"]["lloyd"] = serde_json::json!("ui/dialogue.json");
+            document["portraits"]["lloyd"] = serde_json::json!("ui/dialogue.jsonc");
         };
         let path = resonance_content::battle_ui::document::PATH;
         assert!(test_artwork_with(path, edit, &Diagnostics::new(true)).is_err());
@@ -880,12 +884,15 @@ mod tests {
             artwork.render(
                 (&frame, &frame),
                 PartyHudInput {
-                    characters: &[
-                        Character::Lloyd,
-                        Character::Sheena,
-                        Character::Zelos,
-                        Character::Kratos,
-                    ],
+                    characters: &fixtures::party_keys(
+                        &artwork,
+                        &[
+                            Character::Lloyd,
+                            Character::Sheena,
+                            Character::Zelos,
+                            Character::Kratos,
+                        ],
+                    )?,
                     queued_techniques: &[queued, false, false, false],
                     names: &[Some("Custom Name"), None, None, None],
                 },

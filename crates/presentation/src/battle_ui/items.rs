@@ -385,7 +385,7 @@ impl Artwork {
         duration: u16,
         frame: &BattleFrame,
     ) -> Result<()> {
-        let name = self.menu_data.item_text(item)?.name.clone();
+        let name = self.menu_data.item_ui_text(item)?.name.clone();
         self.notice_with_icon(actor, &name, duration, frame, notice::Icon::Item)
     }
 

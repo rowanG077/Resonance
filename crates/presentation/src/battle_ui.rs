@@ -87,7 +87,7 @@ fn enemy_group_count(enemies: &[EnemyHud]) -> usize {
 /// Party-owned state consumed by the ordinary battle HUD rows.
 #[derive(Clone, Copy)]
 pub(crate) struct PartyHudInput<'a> {
-    pub characters: &'a [Character],
+    pub characters: &'a [resonance_content::characters::Key],
     pub queued_techniques: &'a [bool],
     pub names: &'a [Option<&'a str>],
 }
@@ -127,9 +127,10 @@ pub(crate) struct Artwork {
     resolution: crate::Resolution,
     art: Art,
     ui: UiLayers,
-    font: BitmapFont,
-    dialogue: DialogueArt,
+    font: std::sync::Arc<BitmapFont>,
+    dialogue: std::sync::Arc<DialogueArt>,
     menu_data: std::sync::Arc<resonance_content::menu_data::MenuData>,
+    session: std::sync::Arc<resonance_content::session::SessionData>,
     windows: menu::MenuArtwork,
     settings: resonance_content::menu_data::CustomizeSettings,
     results: Option<results::Results>,
@@ -186,6 +187,17 @@ impl HudTime<'_> {
 }
 
 impl Artwork {
+    fn character_role(
+        &self,
+        key: &resonance_content::characters::Key,
+    ) -> Result<Option<Character>> {
+        Ok(self
+            .session
+            .catalogue::<resonance_content::characters::Entry>()?
+            .get(key)?
+            .native_role)
+    }
+
     pub(crate) fn displayed_vitals(&self, actor: usize) -> Option<[i32; 2]> {
         self.numbers
             .actors
@@ -226,11 +238,11 @@ impl Artwork {
         resident: &Resident,
     ) -> Result<Self> {
         let [white, nearest] = resident.images(image_assets);
-        let dialogue: DialogueArt = serde_json::from_slice(&read("ui/dialogue.json")?)?;
-        dialogue.prepare_images(&read)?;
-        dialogue.validate()?;
-        let font: BitmapFont = serde_json::from_slice(&read(&dialogue.font)?)?;
-        font.validate()?;
+        let library = session
+            .namespace
+            .as_ref()
+            .context("battle HUD has no captured namespace")?;
+        let (dialogue, font) = dialogue_art(library, &read)?;
         art.validate_required_dialogue(&font)?;
         command_strip::validate_font(&art.commands, &font)?;
         font.validate_text("Cancel orders")?;
@@ -379,6 +391,7 @@ impl Artwork {
         });
         let windows = menu::MenuArtwork::load(
             &read,
+            library,
             session.experience.clone().into(),
             server,
             materials,
@@ -395,6 +408,7 @@ impl Artwork {
             font,
             dialogue,
             menu_data,
+            session,
             windows,
             settings: Default::default(),
             results: None,
@@ -1114,7 +1128,7 @@ fn test_artwork_with(
         },
     ))
     .init_asset::<Image>()
-    .register_asset_loader(bevy::image::ImageLoader::new(
+    .register_asset_loader(crate::texture::Loader(
         bevy::image::CompressedImageFormats::NONE,
     ));
     let server = app.world().resource::<AssetServer>().clone();
@@ -1132,10 +1146,10 @@ fn test_artwork_with(
                     resonance_content::menu_data::WORLD_MAP_PATH,
                     resonance_content::menu_data::PRESENTATION_PATH,
                     resonance_content::menu_data::MONSTER_BOOK_PATH,
-                    resonance_content::characters::PATH,
-                    resonance_content::items::PATH,
                 ]
-                .contains(&path),
+                .contains(&path)
+                    && !path.ends_with("/character.jsonc")
+                    && !path.ends_with("/item.jsonc"),
                 "HUD reread a prepared descriptor"
             );
             Ok(files.read(path)?.to_vec())
@@ -1215,7 +1229,7 @@ fn required_fonts_decode_before_hud_activation() -> Result<()> {
     assert!(
         test_artwork_with(
             resonance_content::battle_ui::document::FONT,
-            |font| font["texture"] = serde_json::json!("ui/dialogue.json"),
+            |font| font["texture"] = serde_json::json!("ui/dialogue.jsonc"),
             &diagnostics
         )
         .is_err()

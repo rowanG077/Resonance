@@ -104,9 +104,13 @@ impl Artwork {
         formation: Option<FormationNotice>,
         time: HudTime,
         pending: Option<resonance_battle::item::Release>,
-        characters: &[Character],
+        characters: &[resonance_content::characters::Key],
         commands: &mut Commands,
     ) -> Result<()> {
+        let characters_catalogue = self
+            .session
+            .catalogue::<resonance_content::characters::Entry>()?;
+        let menu_data = &self.menu_data;
         let pending = pending
             .filter(|_| {
                 state.is_some_and(|state| {
@@ -116,11 +120,10 @@ impl Artwork {
             .map(|release| -> Result<_> {
                 let character = characters
                     .get(release.user.index())
-                    .copied()
                     .context("pending item user has no prepared character")?;
                 Ok((
-                    character,
-                    self.menu_data.item_text(release.item)?.name.as_str(),
+                    characters_catalogue.get(character)?.native_role,
+                    menu_data.item_ui_text(release.item)?.name.as_str(),
                 ))
             })
             .transpose()?;
@@ -409,7 +412,7 @@ pub(super) fn label(
 fn draw(
     state: Option<&Frame>,
     time: Phase,
-    pending: Option<(Character, &str)>,
+    pending: Option<(Option<Character>, &str)>,
     art: &Art,
     font: &BitmapFont,
     motion: &mut Motion,
@@ -582,10 +585,14 @@ fn draw(
         )?;
     }
     if let Some((character, name)) = pending {
-        let face = *a
-            .faces
-            .get(character.index())
-            .context("pending item character is missing")?;
+        let face = character
+            .map(|character| {
+                a.faces
+                    .get(character.index())
+                    .copied()
+                    .context("pending item character is missing")
+            })
+            .transpose()?;
         let width = name.chars().count() as f32 * 9.;
         let x = 405. - width / 2.;
         panels.quad(
@@ -593,7 +600,9 @@ fn draw(
             [0.5; 4],
             hud_color(a.pending_item_color),
         );
-        sprite(&mut sprites, [x - 32., 204., 32., 32.], face, WHITE);
+        if let Some(face) = face {
+            sprite(&mut sprites, [x - 32., 204., 32., 32.], face, WHITE);
+        }
         for (offset, color) in [(2., a.shadow_color), (0., a.text_color)] {
             label(
                 &mut labels,
@@ -695,7 +704,11 @@ mod tests {
         assert_eq!(disabled[1].positions.len(), visible[1].positions.len() + 4);
         state.selected = Command::Items;
         let next = Phase { tick: 1, ..start };
-        let items = sample(Some(&state), next, Some((Character::Lloyd, "Apple Gel")))?;
+        let items = sample(
+            Some(&state),
+            next,
+            Some((Some(Character::Lloyd), "Apple Gel")),
+        )?;
         assert!(items[2] != visible[2]);
         assert!(
             sample(None, next, None)?

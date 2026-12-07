@@ -68,8 +68,9 @@ impl Artwork {
         self.unison.combination_names = catalogue
             .combinations
             .iter()
-            .map(|row| (UnisonRecipeId(row.id), row.name.clone()))
-            .collect();
+            .enumerate()
+            .map(|(index, row)| Ok((UnisonRecipeId(u8::try_from(index + 1)?), row.name.clone())))
+            .collect::<Result<_>>()?;
         Ok(())
     }
 
@@ -224,8 +225,10 @@ impl Artwork {
                         .filter(|actor| actor.side == Side::Party)
                         .zip(party.characters)
                         .find(|(actor, _)| actor.control_slot.index() == slot)
-                        .map(|(_, &character)| character);
-                    if let Some(character) = character {
+                        .map(|(_, character)| character);
+                    if let Some(character) = character
+                        && let Some(character) = self.character_role(character)?
+                    {
                         let [dx, dy] = FACE_OFFSETS[slot];
                         face(&mut batches, character, [x + dx, y + dy], tint);
                     }
@@ -240,7 +243,19 @@ impl Artwork {
                 let x = (684. - (f32::from(row.age) + time.feedback) * 24.).max(624. - width);
                 let y = 104. + index as f32 * 32.;
                 label(&mut batches[TEXT], &self.font, &row.name, [x, y])?;
-                let left = row_faces(&mut batches, &row.actors, party.characters, [x, y])?;
+                let left = row_faces(
+                    &mut batches,
+                    &row.actors,
+                    |index| {
+                        self.character_role(
+                            party
+                                .characters
+                                .get(index)
+                                .context("Unison row actor is outside party")?,
+                        )
+                    },
+                    [x, y],
+                )?;
                 let right = x + width + (row.actors.len() + 1) as f32 * 32.;
                 party::backdrop(
                     &mut batches[1],
@@ -261,14 +276,14 @@ impl Artwork {
 fn row_faces(
     batches: &mut [Batch],
     actors: &[ActorId],
-    characters: &[Character],
+    character: impl Fn(usize) -> Result<Option<Character>>,
     [x, y]: [f32; 2],
 ) -> Result<f32> {
     let mut left = x;
     for actor in actors {
-        let character = *characters
-            .get(actor.index())
-            .context("Unison row actor is outside party")?;
+        let Some(character) = character(actor.index())? else {
+            continue;
+        };
         left -= notice::face_art(character).0;
         face(
             batches,
@@ -340,7 +355,7 @@ mod tests {
         ] {
             let party = [pair[1].0, pair[0].0];
             let mut batches = vec![Batch::default(); FACES + Character::ALL.len()];
-            let left = row_faces(&mut batches, &actors, &party, [320., 240.])?;
+            let left = row_faces(&mut batches, &actors, |i| Ok(Some(party[i])), [320., 240.])?;
             assert_eq!(left, 248.);
             for (character, u0, u1, x0, x1) in pair {
                 let batch = &batches[FACES + character.index()];
