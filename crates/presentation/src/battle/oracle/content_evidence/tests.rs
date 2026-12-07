@@ -99,20 +99,26 @@ fn original_template_receipt_is_independent_of_current_order() -> Result<()> {
 
 #[test]
 #[ignore = "requires RESONANCE_TEST_ASSETS; reads one enemy without cooking"]
-fn enemy_evidence_expands_named_attacks_and_projectiles() -> Result<()> {
+fn enemy_evidence_retains_named_rules_and_selected_native_actions() -> Result<()> {
     use resonance_content::{battle_enemy, library::Library, prepared::Files};
     let root = std::env::var_os("RESONANCE_TEST_ASSETS").context("set RESONANCE_TEST_ASSETS")?;
     let work = tempfile::tempdir()?;
     let diagnostics = Diagnostics::new(true);
     let mut snapshot = Library::open(Path::new(&root), &[])?.snapshot();
-    let entry = snapshot.resolve(battle_enemy::document::MAPPINGS, 0, Some("enemy.json"))?;
-    let expected = battle_enemy::document::capture(&mut snapshot, 0, &diagnostics, &|| false)?;
+    let key = snapshot
+        .document::<resonance_content::resources::NativeBindings<battle_enemy::document::Entry>>(
+            battle_enemy::document::MAPPINGS,
+        )?
+        .target(0)?
+        .clone();
+    let entry = key.entry_path();
+    let expected = battle_enemy::document::capture(&mut snapshot, &key, &diagnostics, &|| false)?;
     let captured = Files::from_snapshot(snapshot, || false, diagnostics)?;
     let mut files = BTreeMap::new();
     for (path, bytes) in captured.iter() {
         files.insert(path, pin(work.path(), path, bytes)?);
     }
-    // This fixture checks current rule expansion; it does not claim native-byte parity.
+    // Compare the actual selected inputs, without claiming native-byte parity.
     let source = pin(
         work.path(),
         "fixture-source.bin",
@@ -122,23 +128,38 @@ fn enemy_evidence_expands_named_attacks_and_projectiles() -> Result<()> {
         "version": 1, "entry": entry, "files": files, "source": source
     }))?;
     let (actual, _) = evidence.enemy(0)?;
-    let actual = serde_json::to_value(actual)?;
-    assert_eq!(actual, serde_json::to_value(expected.definition)?);
-    assert!(
-        actual["actions"]["rows"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|row| {
-                row["execution"]["attack"]["events"]
-                    .as_array()
-                    .is_some_and(|events| {
-                        events
-                            .iter()
-                            .any(|event| event[1]["projectile"].is_object())
-                    })
-            })
+    assert_eq!(
+        serde_json::to_value(&actual.rules)?,
+        serde_json::to_value(expected.definition)?
     );
+    assert_eq!(actual.actions.len(), expected.actions.len());
+    assert_eq!(
+        actual.native_executions.len(),
+        expected
+            .actions
+            .values()
+            .filter(|action| action.native_enemy.is_some())
+            .count()
+    );
+    for (key, action) in &expected.actions {
+        assert_eq!(
+            serde_json::to_value(&actual.actions[key])?,
+            serde_json::to_value(&action.definition)?
+        );
+        assert_eq!(
+            serde_json::to_value(actual.native_executions.get(key))?,
+            serde_json::to_value(&action.native_enemy)?
+        );
+    }
+    assert!(actual.native_executions.values().any(|execution| {
+        serde_json::to_value(execution).unwrap()["attack"]["events"]
+            .as_array()
+            .is_some_and(|events| {
+                events
+                    .iter()
+                    .any(|event| event[1]["projectile"].is_object())
+            })
+    }));
     assert!(
         evidence.enemy(1).is_err(),
         "enemy ID must match the pinned owner"

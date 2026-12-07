@@ -8,12 +8,14 @@ use resonance_battle::{
     EffectFollow, Effects, ParticleId, ProjectileId, ResourceId, Side,
 };
 use resonance_content::{
-    arte::{Catalogue, RegalArteFamily, TechniqueTarget},
+    arte::{self, Catalogue, RegalArteFamily, TechniqueTarget},
     battle_action::{EnemyEvent, EnemyExecution, TargetPolicy},
-    battle_enemy,
+    battle_enemy, battle_rules, battle_stage, characters, costumes,
     diagnostics::Diagnostics,
+    ex_skills, items,
     menu_data::MenuData,
     prepared::Files,
+    resources::{Key, NativeBindings, Resource},
     session::SessionData,
 };
 use resonance_events::{
@@ -28,6 +30,7 @@ use std::{
     path::Path,
     sync::Arc,
 };
+use symphonia_constants::CommonEffect;
 mod acid_rain;
 mod attached_effects;
 mod ballistic_particles;
@@ -383,28 +386,32 @@ impl Oracle {
         Ok(Self {
             menus,
             session,
-            catalogue: resonance_content::arte::Catalogue::load(&retained)?,
+            catalogue: arte::Catalogue::load(&retained)?,
             retained,
         })
     }
 
-    /// Enumerate authored entries, never the subset the native dispatcher accepts.
+    /// Enumerate explicit original bindings through the current named content.
     pub fn cases(&self) -> Result<Vec<Case>> {
         let mut cases = Vec::new();
-        for (index, entries) in self
-            .catalogue
-            .learning
-            .iter()
-            .take(self.session.characters.len())
-            .enumerate()
-        {
-            let character = u8::try_from(index + 1)?;
-            for &id in entries {
-                if id == 0 {
-                    continue;
-                }
-                let arte = u16::from(id);
-                let capability = self.catalogue.definition(usize::from(arte))?.capabilities;
+        let library = self
+            .retained
+            .library()
+            .context("named library is required")?;
+        let originals =
+            library.document::<NativeBindings<arte::document::Entry>>("bindings/artes.jsonc")?;
+        for (owner, entries) in self.catalogue.learning() {
+            let Some(role) = library
+                .catalogue::<characters::Entry>()?
+                .get(owner)?
+                .native_role
+            else {
+                continue;
+            };
+            let character = role as u8;
+            for (id, key) in originals.iter().filter(|(_, key)| entries.contains(key)) {
+                let arte = u16::try_from(id)?;
+                let capability = self.catalogue.definition(key)?.capabilities;
                 let context = if arte == SACRED_LIGHT {
                     ContextKind::Presentation
                 } else if capability.revives {
@@ -438,39 +445,39 @@ impl Oracle {
             .library()
             .context("named library is required")?;
         let mut snapshot = library.snapshot();
-        let enemies: resonance_content::library::Mappings = snapshot.json(
+        let enemies: NativeBindings<battle_enemy::document::Entry> = snapshot.json(
             battle_enemy::document::MAPPINGS,
             resonance_content::preparation::JSON_LIMIT,
         )?;
-        let placements = resonance_content::battle_rules::unison(&self.retained)?;
-        for (id, _) in enemies.iter() {
+        for (id, key) in enemies.iter() {
             let enemy = u8::try_from(id)?;
             let captured = battle_enemy::document::capture(
                 &mut snapshot,
-                enemy,
+                key,
                 &Diagnostics::new(true),
                 &|| false,
             )?;
             let definition = captured.definition;
             let body = captured.artwork.context("enemy artwork is missing")?.source;
             for (row, action) in definition.actions.rows.iter().enumerate() {
-                let attack = match &action.execution {
+                let selected = action
+                    .execution
+                    .as_ref()
+                    .and_then(|key| captured.actions.get(key));
+                let execution = selected.and_then(|action| action.native_enemy.as_deref());
+                let attack = match execution {
                     Some(
                         EnemyExecution::Attack(attack) | EnemyExecution::Physical { attack, .. },
                     ) => Some(attack),
                     _ => None,
                 };
-                let offensive_spell = match &action.execution {
-                    Some(EnemyExecution::Spell(native)) => placements
-                        .placements
-                        .iter()
-                        .find(|(_, placement)| placement.native_id == *native)
-                        .map(|(&id, _)| self.catalogue.definition(usize::from(id)))
-                        .transpose()?
-                        .is_some_and(|definition| definition.capabilities.offensive),
+                let offensive_spell = match selected.map(|action| &action.definition.execution) {
+                    Some(resonance_content::action::Execution::NativeRecipe { original_arte }) => {
+                        self.arte(*original_arte)?.capabilities.offensive
+                    }
                     _ => false,
                 };
-                let context = if matches!(action.execution, Some(EnemyExecution::LeaveArena)) {
+                let context = if matches!(execution, Some(EnemyExecution::LeaveArena)) {
                     ContextKind::Departure
                 } else if offensive_spell {
                     ContextKind::Attack
@@ -549,7 +556,42 @@ impl Oracle {
             .library()
             .context("named library is required")?
             .snapshot();
-        battle_enemy::document::capture(&mut snapshot, id, &Diagnostics::new(true), &|| false)
+        let key = self.original::<battle_enemy::document::Entry>(u32::from(id))?;
+        battle_enemy::document::capture(&mut snapshot, &key, &Diagnostics::new(true), &|| false)
+    }
+
+    fn arte(&self, original: u16) -> Result<&arte::Definition> {
+        self.catalogue
+            .definition(&self.original::<arte::document::Entry>(u32::from(original))?)
+    }
+
+    fn original<T: Resource>(&self, original: u32) -> Result<Key<T>> {
+        self.retained
+            .library()
+            .context("named library is required")?
+            .native_key::<T>(original)
+    }
+
+    fn technique(&self, original: u16) -> Result<resonance_battle::TechniqueId> {
+        let key = self.original::<arte::document::Entry>(u32::from(original))?;
+        Ok(resonance_battle::TechniqueId(u16::try_from(
+            self.retained
+                .catalogue::<arte::document::Entry>()?
+                .resolve(&key)?,
+        )?))
+    }
+
+    fn original_slots<T: Resource, const N: usize>(
+        &self,
+        originals: [u32; N],
+    ) -> Result<[Option<Key<T>>; N]> {
+        let mut slots = std::array::from_fn(|_| None);
+        for (slot, original) in slots.iter_mut().zip(originals) {
+            if original != 0 {
+                *slot = Some(self.original::<T>(original)?);
+            }
+        }
+        Ok(slots)
     }
 
     pub fn run(&mut self, case: &Case, source: &Trace, max_updates: u32) -> Result<Trace> {
@@ -573,8 +615,13 @@ impl Oracle {
                 }
                 Binding::Enemy { enemy, row } => {
                     let captured = self.enemy(enemy)?;
-                    let definition = captured.definition;
-                    let attack = match &definition.actions.rows[row].execution {
+                    let definition = &captured.definition;
+                    let execution = definition.actions.rows[row]
+                        .execution
+                        .as_ref()
+                        .and_then(|key| captured.actions.get(key))
+                        .and_then(|action| action.native_enemy.as_deref());
+                    let attack = match execution {
                         Some(
                             EnemyExecution::Attack(attack)
                             | EnemyExecution::Physical { attack, .. },
@@ -699,8 +746,14 @@ impl Oracle {
             let Binding::Enemy { enemy, row } = case.binding else {
                 anyhow::bail!("scripted interruption requires an enemy action");
             };
-            let definition = self.enemy(enemy)?.definition;
-            let attack = match &definition.actions.rows[row].execution {
+            let captured = self.enemy(enemy)?;
+            let definition = &captured.definition;
+            let execution = definition.actions.rows[row]
+                .execution
+                .as_ref()
+                .and_then(|key| captured.actions.get(key))
+                .and_then(|action| action.native_enemy.as_deref());
+            let attack = match execution {
                 Some(EnemyExecution::Attack(attack) | EnemyExecution::Physical { attack, .. }) => {
                     attack
                 }
@@ -748,8 +801,9 @@ impl Oracle {
             !guard_input || support.is_some(),
             "guard input needs support-state observations"
         );
-        let formation: u16 = field(setup, "formation")?;
-        let arena: u16 = field(setup, "arena")?;
+        let formation = self.original::<battle_rules::Formation>(field(setup, "formation")?)?;
+        let native_arena: u16 = field(setup, "arena")?;
+        let arena = self.original::<battle_stage::document::Definition>(u32::from(native_arena))?;
         let source_seed: u64 = field(setup, "seed")?;
         // Independent random streams can use explicit seeds to exercise the same
         // stochastic branch. Keep the captured source seed unchanged.
@@ -761,7 +815,7 @@ impl Oracle {
             Binding::Enemy { .. } => None,
         };
         let support_input = input_arte
-            .map(|arte| self.catalogue.definition(usize::from(arte)))
+            .map(|arte| self.arte(arte))
             .transpose()?
             .is_some_and(|definition| {
                 definition.capabilities.healing
@@ -1005,57 +1059,102 @@ impl Oracle {
             );
         }
         let mut party = Party::new(&self.session, Default::default())?;
-        party.formation = field(setup, "party")?;
-        party.field_leader = *party.formation.first().context("source party is empty")?;
+        let source_formation = field::<Vec<u32>>(setup, "party")?
+            .into_iter()
+            .map(|id| self.original::<characters::Entry>(id))
+            .collect::<Result<Vec<_>>>()?;
         party.settings.battle_controls = [0; 4];
         party.settings.preferences.battle_rank = field(setup, "battle_rank")?;
         for member in &mut party.members {
             member.techniques.clear();
             member.disabled_techniques.clear();
-            member.shortcuts = [0; 4];
-            member.assist_shortcuts = [None; 2];
+            member.shortcuts = std::array::from_fn(|_| None);
+            member.assist_shortcuts = std::array::from_fn(|_| None);
         }
         for member in setup["party_members"]
             .as_array()
             .context("source party equipment/progression is missing")?
         {
-            let character: u8 = field(member, "character")?;
+            let character = self.original::<characters::Entry>(field(member, "character")?)?;
+            party
+                .acquire_member(&self.session, &character)
+                .map_err(anyhow::Error::msg)?;
+            let index = party.member_index(&character).map_err(anyhow::Error::msg)?;
             let prepared = party
                 .members
-                .get_mut(usize::from(
-                    character
-                        .checked_sub(1)
-                        .context("invalid source character")?,
-                ))
+                .get_mut(index)
                 .context("invalid source character")?;
-            prepared.equipment = field(member, "equipment")?;
-            prepared.costume = field(member, "costume")?;
+            prepared.disabled_techniques.clear();
+            prepared.shortcuts = std::array::from_fn(|_| None);
+            prepared.assist_shortcuts = std::array::from_fn(|_| None);
+            prepared.equipment =
+                self.original_slots::<items::Entry, 6>(field(member, "equipment")?)?;
+            let costumes = self
+                .retained
+                .document::<BTreeMap<characters::Key, NativeBindings<costumes::Entry>>>(
+                    "bindings/costumes.jsonc",
+                )?;
+            prepared.costume = costumes
+                .get(&character)
+                .context("missing native costume owner")?
+                .target(field(member, "costume")?)?
+                .clone();
             prepared.level = field(member, "level")?;
             prepared.base_stats = field(member, "base_stats")?;
             prepared.luck = field(member, "luck")?;
             prepared.technique_balance = field(member, "technique_balance")?;
-            prepared.ex_skills = field(member, "ex_skills")?;
+            prepared.ex_skills =
+                self.original_slots::<ex_skills::Skill, 4>(field(member, "ex_skills")?)?;
             prepared.ex_gems = field(member, "ex_gems")?;
-            prepared.compound_ex_skills = field(member, "compound_ex_skills")?;
-            prepared.techniques = field(member, "techniques")?;
+            let compounds = self
+                .retained
+                .document::<BTreeMap<characters::Key, NativeBindings<ex_skills::Skill>>>(
+                    "bindings/compound-ex-skills.jsonc",
+                )?;
+            prepared.compound_ex_skills = field::<Vec<u32>>(member, "compound_ex_skills")?
+                .into_iter()
+                .map(|id| {
+                    Ok(compounds
+                        .get(&character)
+                        .context("missing native compound owner")?
+                        .target(id)?
+                        .clone())
+                })
+                .collect::<Result<_>>()?;
+            prepared.techniques = field::<Vec<u32>>(member, "techniques")?
+                .into_iter()
+                .map(|id| self.original::<arte::document::Entry>(id))
+                .collect::<Result<_>>()?;
             if let Some(counts) = member.get("technique_uses") {
-                prepared.technique_uses = serde_json::from_value(counts.clone())?;
+                prepared.technique_uses =
+                    serde_json::from_value::<BTreeMap<u32, u16>>(counts.clone())?
+                        .into_iter()
+                        .map(|(id, count)| Ok((self.original::<arte::document::Entry>(id)?, count)))
+                        .collect::<Result<_>>()?;
             }
             prepared.recent_compound_ex_skills.clear();
             prepared.hp = prepared.base_stats[0];
             prepared.tp = prepared.base_stats[1];
         }
+        party.formation = source_formation;
+        party.field_leader = Some(
+            party
+                .formation
+                .first()
+                .context("source party is empty")?
+                .clone(),
+        );
         if let Binding::Party { character, .. } = case.binding {
-            let arte = input_arte.unwrap();
+            let arte = self.original::<arte::document::Entry>(u32::from(input_arte.unwrap()))?;
+            let character = self.original::<characters::Entry>(u32::from(character))?;
+            let index = party.member_index(&character).map_err(anyhow::Error::msg)?;
             ensure!(
-                party.members[usize::from(character - 1)]
-                    .techniques
-                    .contains(&arte),
+                party.members[index].techniques.contains(&arte),
                 "source owner has not learned the requested arte"
             );
             if technique_selection.is_some() || menu_prelude.is_some() {
                 party.settings.battle_controls = field(&setup["initial_battle"], "party_controls")?;
-                party.members[usize::from(character - 1)].shortcuts[0] = arte;
+                party.members[index].shortcuts[0] = Some(arte);
             }
         }
         party.validate(&self.session)?;
@@ -1065,13 +1164,15 @@ impl Oracle {
             music: u16,
         }
         let event_route: Option<EventRoute> = optional_field(setup, "event_route")?;
+        let source_field =
+            self.original::<resonance_content::field::document::Definition>(field(setup, "map")?)?;
         let options = || -> Result<PrepareOptions> {
             Ok(PrepareOptions {
                 hunting_symbol: None,
                 event_flags: field(setup, "event_flags")?,
                 devils_arms_unlocked: field(setup, "devils_arms_unlocked")?,
                 random_seed: seed,
-                map: field(setup, "map")?,
+                field: Some(source_field.clone()),
                 world_music: field(setup, "world_music")?,
                 story: field(setup, "story")?,
                 colette_state: field(setup, "colette_state")?,
@@ -1089,14 +1190,22 @@ impl Oracle {
             &party,
             Setup {
                 route: event_route.as_ref().map_or([0; 5], |event| event.route),
-                encounter: Encounter::Formation(formation),
-                arena,
+                encounter: Encounter::Formation(formation.clone()),
+                arena: arena.clone(),
+                native_arena: Some(native_arena),
                 defeat: if event_route.is_some() {
                     DefeatPolicy::GameOver
                 } else {
                     DefeatPolicy::ResumeEvent
                 },
-                music: event_route.as_ref().map(|event| event.music),
+                music: event_route
+                    .as_ref()
+                    .map(|event| {
+                        self.original::<resonance_content::music::Definition>(u32::from(
+                            event.music,
+                        ))
+                    })
+                    .transpose()?,
             },
             (&self.retained).diagnostics().clone(),
             &(|| false),
@@ -1189,26 +1298,31 @@ impl Oracle {
                     );
                     match case.binding {
                         Binding::Party { character, .. } => ensure!(
-                            party.formation.get(owner) == Some(&character),
+                            party.formation.get(owner) == Some(&self.original::<characters::Entry>(u32::from(character))?),
                             "source owner is not the selected character"
                         ),
-                        Binding::Enemy { enemy, .. } => ensure!(
-                            participants[owner]
+                        Binding::Enemy { enemy, .. } => {
+                            let key = self.original::<battle_enemy::document::Entry>(u32::from(enemy))?;
+                            let handle = resonance_battle::EnemyId(u32::try_from(self.retained.catalogue::<battle_enemy::document::Entry>()?.resolve(&key)?)?);
+                            ensure!(participants[owner]
                                 .1
                                 .enemy_decision
                                 .as_ref()
-                                .is_some_and(|decision| decision.enemy_id == resonance_battle::EnemyId(enemy)),
-                            "source owner is not the selected enemy"
-                        ),
+                                .is_some_and(|decision| decision.enemy_id == handle),
+                            "source owner is not the selected enemy");
+                        },
                     }
                     let action = match case.binding {
-                        Binding::Party { arte, .. } => participants[owner]
+                        Binding::Party { arte, .. } => {
+                            let handle = self.technique(arte)?;
+                            participants[owner]
                             .1
                             .techniques
                             .iter()
-                            .find(|technique| technique.catalogue == resonance_battle::TechniqueId(arte))
+                            .find(|technique| technique.catalogue == handle)
                             .map(|technique| technique.action)
-                            .context("catalogue arte has no prepared action")?,
+                            .context("catalogue arte has no prepared action")?
+                        },
                         Binding::Enemy { row, .. } => {
                             participants[owner]
                                 .1
@@ -1249,7 +1363,7 @@ impl Oracle {
                             };
                             departure_companions.extend(participants.iter().enumerate()
                                 .filter(|(index, (_, setup))| *index != owner && setup.enemy_decision
-                                    .as_ref().is_some_and(|definition| u16::from(definition.enemy_id.0) == *enemy))
+                                    .as_ref().is_some_and(|definition| definition.enemy_id.0 == *enemy))
                                 .map(|(index, _)| index));
                         }
                         departure_companions.sort_unstable();
@@ -1325,10 +1439,10 @@ impl Oracle {
                                 .validate_initial(actor)?;
                         }
                         if actor.side == Side::Party {
-                            let character = party.formation[index];
+                            let character = &party.formation[index];
                             ensure!(
                                 actor.equipment.stats.level
-                                    == party.members[usize::from(character - 1)].level,
+                                    == party.member(character).context("source party member is missing")?.level,
                                 "source actor level differs from its party progression"
                             );
                         }
@@ -1496,7 +1610,7 @@ impl Oracle {
         .with_holy_song(prepared.holy_song_effect)?
         .with_overlimit_aura(
             resonance_battle::EffectAppearance {
-                member: 46,
+                member: CommonEffect::OverLimitAura.raw(),
                 ..prepared.holy_song_effect
             },
             overlimit_anchors,
@@ -1522,7 +1636,7 @@ impl Oracle {
         core.observe_fixture_contact_damage();
         let input_action = input_arte
             .map(|arte| {
-                core.prepared_technique(owner, resonance_battle::TechniqueId(arte))
+                core.prepared_technique(owner, self.technique(arte)?)
                     .map(|row| row.action)
                     .context("requested input arte is not prepared")
             })
