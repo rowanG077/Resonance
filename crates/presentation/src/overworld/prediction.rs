@@ -39,7 +39,8 @@ pub(super) fn update(
         let mut next = Scene {
             session: scene.session.fork_for_prediction(&mut fork),
             package: scene.package.clone(),
-            models: scene.models.clone(),
+            selected_models: scene.selected_models.clone(),
+            marker_presentations: scene.marker_presentations.clone(),
             alternates: scene.alternates.clone(),
             sky: scene.sky,
             generation: scene.generation.clone(),

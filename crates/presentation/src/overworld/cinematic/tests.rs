@@ -46,6 +46,10 @@ fn prepared_actor_tracks_control_layers_materials_opacity_and_uv_clocks() -> Res
         .unwrap(),
         actors: [(1, vec![part.clone()]), (2, vec![part])].into(),
         dialogue: vec![],
+        return_state: None,
+        sky: true,
+        camera_shake: None,
+        completion: Default::default(),
         presentation: CinematicPresentation {
             fade: CinematicFade {
                 white: false,
@@ -81,10 +85,11 @@ fn prepared_actor_tracks_control_layers_materials_opacity_and_uv_clocks() -> Res
     );
     // The rendering samplers are independent of the scene ID and need no files.
     let mut playback = Playback::new(
-        513,
+        resonance_content::overworld::document::cinematics::Key::new("world/cinematics/fixture")?,
+        None,
         Arc::new(definition),
-        resonance_events::SceneDestination {
-            map: 1,
+        resonance_events::SceneDestination::Field {
+            field: resonance_content::field::document::Key::new("fields/fixture")?,
             position: [0.; 3],
             heading: 0.,
         },
