@@ -75,8 +75,8 @@ pub(super) struct SurfacePose {
 
 pub(super) fn continuous(current: &Scene, next: &Scene) -> bool {
     current.session.travel.state().world == next.session.travel.state().world
-        && current.session.cinematic.as_ref().map(|c| c.id)
-            == next.session.cinematic.as_ref().map(|c| c.id)
+        && current.session.cinematic.as_ref().map(|c| &c.key)
+            == next.session.cinematic.as_ref().map(|c| &c.key)
         && current
             .session
             .travel
@@ -106,10 +106,12 @@ pub(super) fn scroll(
             .cinematic
             .as_ref()
             .is_some_and(|playback| cinematic::uv_scrolls(playback, actor, texture)),
-        Model::Marker(17) => true,
+        Model::Marker(_) => {
+            scene.marker_policy(&instance.model) == super::MarkerPresentation::FieldPoint
+        }
         Model::Actor(effects::PORTAL_MODEL) => matches!(texture, 1 | 2),
         Model::Actor(effects::BARRIER_MODEL) => texture == 0,
-        Model::Actor(203 | 214) => texture == 0,
+        Model::Actor(super::RHEAIRD_EXHAUST | super::SHIP_TRAVEL_EFFECT) => texture == 0,
         _ => instance.wake.is_some() && texture == 0,
     }
 }

@@ -1,15 +1,34 @@
 use super::*;
 use resonance_content::{
-    diagnostics::Diagnostics,
-    library::{FIELDS, Library},
-    overworld::document,
-    preparation,
-    prepared::Files,
+    diagnostics::Diagnostics, library::Library, overworld::document, preparation, prepared::Files,
     skit,
 };
 use std::path::Path;
 
 impl Package {
+    /// Visible party choices and actual retained model values select one world media closure.
+    pub(crate) fn required_models(
+        library: &Library,
+        party: &resonance_events::party::Party,
+        assets: &[symphonia_script::authored::AssetReference],
+    ) -> Result<std::collections::BTreeSet<document::ModelKey>> {
+        Self::model_closure(library, Scene::character_models(library, party)?, assets)
+    }
+
+    pub(super) fn model_closure(
+        library: &Library,
+        selected: BTreeMap<Model, ModelKey>,
+        assets: &[symphonia_script::authored::AssetReference],
+    ) -> Result<std::collections::BTreeSet<ModelKey>> {
+        let mut keys = assets
+            .iter()
+            .filter(|asset| asset.family == "world_model")
+            .map(|asset| document::ModelKey::new(asset.key.clone()))
+            .collect::<Result<Vec<_>>>()?;
+        keys.extend(selected.into_values());
+        document::model_closure(library, &keys)
+    }
+
     pub(crate) fn prepare(
         root: &Path,
         cache: &mut crate::loading::Cache,
@@ -26,30 +45,97 @@ impl Package {
         cancelled: impl Fn() -> bool,
         diagnostics: Diagnostics,
     ) -> Result<Self> {
-        if let Some(world) = cache.common.get().and_then(|common| common.world.as_ref()) {
+        Self::capture_for(
+            library,
+            cache,
+            None,
+            &[],
+            &Default::default(),
+            cancelled,
+            diagnostics,
+        )
+    }
+    pub(crate) fn capture_for(
+        library: &Library,
+        cache: &mut crate::loading::Cache,
+        cinematic: Option<&document::cinematics::Key>,
+        state_assets: &[symphonia_script::authored::AssetReference],
+        models: &std::collections::BTreeSet<document::ModelKey>,
+        cancelled: impl Fn() -> bool,
+        diagnostics: Diagnostics,
+    ) -> Result<Self> {
+        if cinematic.is_none()
+            && let Some(world) = cache.common.get().and_then(|common| common.world.as_ref())
+            && models
+                .iter()
+                .all(|key| world.world.definition.visuals.models.contains_key(key))
+        {
             anyhow::ensure!(!cancelled(), "world preparation cancelled");
-            return Ok(world.clone());
+            let mut world = world.clone();
+            cache.audio.augment_named(
+                &mut world.audio,
+                state_assets.iter().filter(|asset| asset.family == "sound"),
+                &mut library.snapshot(),
+                &cancelled,
+            )?;
+            return Ok(world);
         }
         let mut snapshot = cache.snapshot(library)?;
         let mut inputs =
             Inputs::capture(&mut snapshot, &mut cache.audio, &cancelled, &diagnostics)?;
-        preparation::gameplay(&mut snapshot, &diagnostics, &cancelled)?;
-        preparation::ui(&mut snapshot, &diagnostics, &cancelled)?;
-        let skits = Arc::new(skit::document::capture(&mut snapshot, &cancelled)?);
-        let programs = resonance_game::screen_resources::capture(
-            &mut snapshot,
-            skits.resources.values().map(|skit| skit.script.as_str()),
-            &diagnostics,
-            &cancelled,
-        )?;
-        match cache.common.get() {
-            Some(common) => Arc::make_mut(&mut inputs.audio).use_skits(&common.skit_voices),
-            None => {
-                Arc::make_mut(&mut inputs.audio).capture_skits(&skits, &mut snapshot, &cancelled)?
+        if let Some(key) = cinematic {
+            inputs.package.visuals.cinematics =
+                document::cinematics::capture(&mut snapshot, key, &cancelled)?;
+            let mut references = Vec::new();
+            for scene in inputs.package.visuals.cinematics.values() {
+                for key in scene
+                    .presentation
+                    .actions()
+                    .filter_map(|a| a.sound())
+                    .chain(scene.dialogue.iter().map(|line| &line.voice))
+                {
+                    let reference = symphonia_script::authored::AssetReference {
+                        family: "sound".into(),
+                        key: key.as_str().into(),
+                    };
+                    if !references.contains(&reference) {
+                        references.push(reference);
+                    }
+                }
+            }
+            cache
+                .audio
+                .augment_named(&mut inputs.audio, &references, &mut snapshot, &cancelled)?;
+            let mut resources = crate::new_game::ScriptResources::new(library, |path| {
+                snapshot.read(path, preparation::ASSET_LIMIT)
+            });
+            for line in inputs
+                .package
+                .visuals
+                .cinematics
+                .values()
+                .flat_map(|scene| &scene.dialogue)
+            {
+                resonance_game::authored::Resources::message(&mut resources, &line.text)?;
             }
         }
+        preparation::gameplay(&mut snapshot, &diagnostics, &cancelled)?;
+        preparation::ui(&mut snapshot, &diagnostics, &cancelled)?;
+        let skits = Arc::new(skit::document::capture_metadata(&mut snapshot, &cancelled)?);
+        cache.audio.augment_named(
+            &mut inputs.audio,
+            state_assets.iter().filter(|asset| asset.family == "sound"),
+            &mut snapshot,
+            &cancelled,
+        )?;
+        document::capture_models(
+            &mut snapshot,
+            &mut inputs.package.visuals.models,
+            models,
+            &cancelled,
+        )?;
         let files = Arc::new(Files::from_snapshot(snapshot, &cancelled, diagnostics)?);
-        inputs.prepare(files, skits, programs, &cancelled)
+        inputs.prepare(files, skits, &cancelled)
     }
 }
 
@@ -76,18 +162,6 @@ impl Inputs {
             cancelled,
         )?;
         let choices = definition.audio.resolve(snapshot)?;
-        for scene in package.visuals.cinematics.values() {
-            scene
-                .presentation
-                .validate_sound_selection(|id| choices.effects.contains_key(&id))?;
-            for line in &scene.dialogue {
-                anyhow::ensure!(
-                    choices.voices.contains_key(&line.voice),
-                    "cinematic voice {} is not selected by world audio",
-                    line.voice
-                );
-            }
-        }
         let environment = definition.audio.environment(snapshot)?;
         let audio = audio.capture_resolved(
             &environment,
@@ -108,17 +182,11 @@ impl Inputs {
         self,
         files: Arc<Files>,
         skits: Arc<skit::SkitCatalog>,
-        mut programs: resonance_game::screen_resources::Programs,
         cancelled: &impl Fn() -> bool,
     ) -> Result<Package> {
         anyhow::ensure!(!cancelled(), "world preparation cancelled");
-        programs.extend(self.programs);
-        let fields = files
-            .json::<resonance_content::library::Mappings>(FIELDS)?
-            .iter()
-            .map(|(id, _)| id)
-            .chain([3000])
-            .collect();
+        let programs = self.programs;
+        let fields = files.catalogue()?.clone();
         let world = Arc::new(game::Prepared::from_prepared(
             self.package,
             files,

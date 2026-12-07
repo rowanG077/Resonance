@@ -3,11 +3,104 @@ use super::*;
 use crate::native::MeshMaterial3d;
 
 #[derive(Resource)]
-pub(super) struct Draws(crate::gpu_prepare::Shared);
+pub(super) struct Draws {
+    pub(super) gpu: crate::gpu_prepare::Shared,
+    pub(super) candidate: bool,
+    pub(super) assets_ready: bool,
+}
+
+#[derive(Clone)]
+pub(crate) enum Commit {
+    Transition(Option<resonance_events::Operation>),
+    Loaded,
+}
+
+/// The real destination stays private while the production renderer prepares it.
+#[derive(Resource)]
+pub(crate) struct Candidate {
+    session: crate::new_game::Session,
+    commit: Commit,
+    since: std::time::Instant,
+    _loads: crate::loading::LoadTasks,
+}
+impl Candidate {
+    pub(super) fn scene(&self) -> &Scene {
+        self.session.overworld().unwrap()
+    }
+    pub(crate) fn begin(
+        world: &mut World,
+        session: crate::new_game::Session,
+        commit: Commit,
+    ) -> Result<()> {
+        anyhow::ensure!(
+            session.overworld().is_some(),
+            "world graphics require a world candidate"
+        );
+        anyhow::ensure!(
+            !world.contains_resource::<Draws>() && !world.contains_resource::<Self>(),
+            "world graphics preparation already active"
+        );
+        let loads = world
+            .resource::<crate::loading::Resident>()
+            .scope(session.files());
+        let gpu = crate::gpu_prepare::Shared::new(world);
+        world
+            .resource::<crate::loading::Resident>()
+            .active
+            .store(false, Ordering::Release);
+        world.insert_resource(Self {
+            session,
+            commit,
+            since: std::time::Instant::now(),
+            _loads: loads,
+        });
+        world.insert_resource(Draws {
+            gpu,
+            candidate: true,
+            assets_ready: false,
+        });
+        Ok(())
+    }
+    pub(crate) fn commit(&self) -> &Commit {
+        &self.commit
+    }
+    pub(crate) fn ready(&self, world: &World) -> Result<bool> {
+        anyhow::ensure!(
+            self.since.elapsed().as_secs() < 120,
+            "world graphics preparation timed out"
+        );
+        let report = world.resource::<Draws>().gpu.0.lock().unwrap();
+        if let Some(error) = &report.error {
+            anyhow::bail!("world pipeline: {error}");
+        }
+        Ok(report.completed.load(Ordering::Acquire))
+    }
+    pub(crate) fn take(world: &mut World) -> (crate::new_game::Session, Commit) {
+        let files = world.resource::<Self>().session.files();
+        *world
+            .resource::<crate::loading::Resident>()
+            .files
+            .write()
+            .unwrap() = Some(files);
+        world.remove_resource::<Draws>();
+        let candidate = world.remove_resource::<Self>().unwrap();
+        (candidate.session, candidate.commit)
+    }
+    pub(crate) fn abort(world: &mut World) {
+        if world.remove_resource::<Self>().is_some() {
+            world.remove_resource::<Draws>();
+            super::retire(world);
+            world
+                .resource::<crate::loading::Resident>()
+                .active
+                .store(true, Ordering::Release);
+        }
+    }
+}
 
 impl Draws {
     pub(super) fn fail(&self, scope: &str, error: anyhow::Error) {
-        self.0
+        self.gpu
             .0
             .lock()
             .unwrap()
@@ -55,9 +148,12 @@ fn draw(world: &mut World) {
     for root in roots {
         world.entity_mut(root).insert(Visibility::Hidden);
     }
-    let submitted = world.resource::<Draws>().0.clone();
+    let submitted = world.resource::<Draws>().gpu.clone();
     let mut report = submitted.0.lock().unwrap();
     if report.armed {
+        return;
+    }
+    if world.resource::<Draws>().candidate && !world.resource::<Draws>().assets_ready {
         return;
     }
     if world
@@ -162,7 +258,11 @@ impl Warm {
         )?;
         world.insert_resource(capture::Scene(Scene::new(session, self.package.clone())?));
         let gpu = crate::gpu_prepare::Shared::new(world);
-        world.insert_resource(Draws(gpu));
+        world.insert_resource(Draws {
+            gpu,
+            candidate: false,
+            assets_ready: false,
+        });
         Ok(())
     }
     pub(crate) fn update(&mut self, world: &mut World) -> Result<bool> {
@@ -171,7 +271,7 @@ impl Warm {
             "world boot preparation timed out"
         );
         {
-            let report = world.resource::<Draws>().0.0.lock().unwrap();
+            let report = world.resource::<Draws>().gpu.0.lock().unwrap();
             if let Some(error) = &report.error {
                 anyhow::bail!("world boot pipeline: {error}");
             }

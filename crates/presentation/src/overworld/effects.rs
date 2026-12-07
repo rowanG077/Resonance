@@ -1,10 +1,11 @@
 //! Vehicle artwork clocks advance with travel, including its menu/battle pause.
 use super::*;
+use symphonia_constants::WorldActorId;
 
 pub(super) const WAKE_COUNT: usize = 24;
 pub(super) const WAKE_RATE: f32 = 1. / 12.;
-pub(super) const BARRIER_MODEL: u16 = 215;
-pub(super) const PORTAL_MODEL: u16 = 216;
+pub(super) const BARRIER_MODEL: u16 = WorldActorId::FlightBarrier.raw();
+pub(super) const PORTAL_MODEL: u16 = WorldActorId::WorldPortal.raw();
 const BARRIER_DURATION: u32 = 80;
 
 /// Horizontal cloud loops for the ordinary and endgame skies, in 60 Hz ticks.
@@ -74,12 +75,12 @@ impl Effects {
         }
     }
 
-    pub fn step(
+    pub fn step<'a>(
         &mut self,
         session: &mut game::Session,
-        models: &BTreeMap<Model, Vec<ScenePart>>,
+        parts: &impl Fn(&Model) -> &'a [ScenePart],
     ) -> Result<()> {
-        self.particles.step(session, models)?;
+        self.particles.step(session, parts)?;
         for slot in &mut self.barriers {
             if let Some(barrier) = slot {
                 barrier.age += 1;
@@ -111,7 +112,7 @@ impl Effects {
         let Some(index) = self.wakes.iter().position(Option::is_none) else {
             return Ok(());
         };
-        let duration = models[&Model::Actor(213)]
+        let duration = parts(&Model::Actor(super::SHIP_WAKE))
             .iter()
             .flat_map(|part| &part.clips)
             .find(|clip| clip.resource_slot == 0)
