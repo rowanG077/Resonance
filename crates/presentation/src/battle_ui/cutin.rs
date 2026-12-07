@@ -46,16 +46,13 @@ impl Artwork {
         );
     }
 
-    pub(crate) fn load_cutins(
+    pub(crate) fn load_cutins<'a>(
         &mut self,
-        files: &resonance_content::prepared::Files,
-        scenes: impl IntoIterator<Item = (u16, resonance_content::battle_scene::document::Kind, u16)>,
+        cutins: impl IntoIterator<Item = (u16, &'a resonance_content::battle_scene::Texture)>,
         materials: &mut Assets<Surface>,
         server: &AssetServer,
     ) -> Result<()> {
-        for (catalogue, kind, id) in scenes {
-            let scene = resonance_content::battle_scene::document::load(files, kind, id)?;
-            let Some(cutin) = scene.cutin else { continue };
+        for (catalogue, cutin) in cutins {
             ensure!(cutin.images.len() == 1, "skill cut-in requires one image");
             let texture = &cutin.images[0];
             self.add_cutin(TechniqueId(catalogue), texture, materials, server, true);
