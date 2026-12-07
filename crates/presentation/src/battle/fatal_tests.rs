@@ -5,7 +5,9 @@
 use super::*;
 use crate::test_support::field_checkpoint;
 use crate::{field_audio::validation, game_over, loading, new_game, saves};
-use resonance_game::{field::FieldCheckpoint, menu::SlotFocus};
+use resonance_game::{
+    battle::encounter::fixtures::native_formation, field::FieldCheckpoint, menu::SlotFocus,
+};
 use resonance_persistence::{Header, Kind, SlotId, Store};
 use std::{
     path::{Path, PathBuf},
@@ -88,7 +90,7 @@ impl Fixture {
         let library = resonance_content::library::Library::open_paths(&root, &mods)?;
         let field = new_game::FieldPackage::capture(
             &library,
-            332,
+            &library.native_key::<resonance_content::field::document::Definition>(332)?,
             &mut Default::default(),
             || false,
             resonance_content::diagnostics::Diagnostics::new(true),
@@ -109,7 +111,6 @@ impl Fixture {
         )?;
         let mut session = finish(loading::Pending::start(
             root.clone(),
-            None,
             Some(bytes.clone()),
             None,
             &resident,
@@ -123,13 +124,12 @@ impl Fixture {
             .field_mut()
             .events
             .world
-            .request_battle(resonance_events::battle::Setup {
-                route: [0; 5],
-                encounter: resonance_events::battle::Encounter::Formation(1),
-                arena: 13,
-                defeat: resonance_events::battle::DefeatPolicy::GameOver,
-                music: None,
-            })
+            .request_battle(native_formation(
+                &library,
+                1,
+                13,
+                resonance_events::battle::DefeatPolicy::GameOver,
+            )?)
             .map_err(anyhow::Error::msg)?;
         let request = session
             .field_mut()
@@ -160,7 +160,7 @@ impl Fixture {
                 ..Default::default()
             },
         ))
-        .register_asset_loader(bevy::image::ImageLoader::new(
+        .register_asset_loader(crate::texture::Loader(
             bevy::image::CompressedImageFormats::NONE,
         ))
         .init_asset::<Image>()
@@ -211,7 +211,6 @@ impl Fixture {
             speculative: false,
             assets: root.clone(),
             mods,
-            script_root: None,
             saves: Default::default(),
             capture: None,
             presentation_start: None,
@@ -387,7 +386,10 @@ impl Fixture {
         Ok(())
     }
 
-    fn sample_battle(&mut self, frames: u32) -> Result<(bool, Option<i16>)> {
+    fn sample_battle(
+        &mut self,
+        frames: u32,
+    ) -> Result<(bool, Option<resonance_content::music::Key>)> {
         self.advance_audio(frames)?;
         self.audio
             .upgrade()
@@ -451,9 +453,15 @@ impl Fixture {
         // The lifecycle test owns defeat recognition and completion. This host
         // starts with that result and live music, then exercises the real transfer.
         let world = self.app.world_mut();
+        let defeat_music = world
+            .resource::<new_game::Session>()
+            .files()
+            .library()
+            .context("fixture namespace absent")?
+            .native_key::<resonance_content::music::Definition>(96)?;
         world
             .resource::<crate::battle_audio::Playback>()
-            .music(Some(96), 0)?;
+            .music(Some(defeat_music.clone()), 0)?;
         let gameplay_random = world
             .resource::<new_game::Session>()
             .field()
@@ -501,7 +509,7 @@ impl Fixture {
         );
         assert_eq!(
             self.sample_battle(1)?,
-            (true, Some(96)),
+            (true, Some(defeat_music)),
             "fatal transfer stopped defeat music"
         );
         let played = self
@@ -847,28 +855,54 @@ fn battle_arte_recorder_owns_function_key_down_and_release_before_host_actions()
             // The shared fixture starts with no learned artes. Its remembered
             // Artes character is Genis; teach a valid entry before preparing
             // the battle so Confirm can open the recorder through normal UI.
-            let technique = session.data().characters[2]
+            let owner = session
+                .files()
+                .library()
+                .unwrap()
+                .native_key::<resonance_content::characters::Entry>(3)
+                .unwrap();
+            let technique = session.data().characters[&owner]
                 .allowed_techniques
-                .iter()
-                .copied()
-                .find(|&technique| technique != 0)
+                .first()
+                .cloned()
                 .expect("Genis has an allowed arte");
-            session.events_mut().world.party.as_mut().unwrap().members[2]
+            session
+                .events_mut()
+                .world
+                .party
+                .as_mut()
+                .unwrap()
+                .members
+                .iter_mut()
+                .find(|member| member.character == owner)
+                .unwrap()
                 .techniques
                 .insert(technique);
         },
         |_, _| {},
     )?;
-    let learned = *fixture
+    let genis = fixture
+        .app
+        .world()
+        .resource::<new_game::Session>()
+        .files()
+        .library()
+        .context("fixture namespace absent")?
+        .native_key::<resonance_content::characters::Entry>(3)?;
+    let learned = fixture
         .scene()
         .candidate
         .as_ref()
         .unwrap()
         .persistent_party()
-        .members[2]
+        .members
+        .iter()
+        .find(|member| member.character == genis)
+        .unwrap()
         .techniques
         .iter()
         .next()
+        .cloned()
         .expect("fixture taught an arte");
     fixture.open_commands(true)?;
     fixture.draw_hud_and_menu()?;
@@ -889,7 +923,7 @@ fn battle_arte_recorder_owns_function_key_down_and_release_before_host_actions()
     else {
         anyhow::bail!("battle Artes page was not opened");
     };
-    assert_eq!(recording.binding_technique, learned);
+    assert_eq!(recording.binding_technique, Some(learned));
 
     let window = fixture
         .app
@@ -1141,11 +1175,30 @@ fn failed_item_selector_hides_previous_actor_and_recovers_input_by_policy() -> R
     use resonance_game::battle::command::{InputKind, View};
     for paranoid in [false, true] {
         let mut fixture = Fixture::with_package(&format!("selector-{paranoid}"), |package| {
-            let first = usize::from(package.party.formation[0] - 1);
-            let second = usize::from(package.party.formation[1] - 1);
-            package.party.members[first].name = Some("Actor A".into());
-            package.party.members[second].name = Some("B\u{10ffff}".into());
-            package.party.items = [(2, 5)].into();
+            let first = package.party.formation[0].clone();
+            let second = package.party.formation[1].clone();
+            package
+                .party
+                .members
+                .iter_mut()
+                .find(|member| member.character == first)
+                .unwrap()
+                .name = Some("Actor A".into());
+            package
+                .party
+                .members
+                .iter_mut()
+                .find(|member| member.character == second)
+                .unwrap()
+                .name = Some("B\u{10ffff}".into());
+            let item = package
+                .assets
+                .files
+                .library()
+                .unwrap()
+                .native_key::<resonance_content::items::Entry>(2)
+                .unwrap();
+            package.party.items = [(item, 5)].into();
         })?;
         fixture.open_commands(paranoid)?;
         for _ in 0..4 {
@@ -1295,7 +1348,7 @@ fn fatal_completion_keeps_request_and_music_then_loads_a_new_field_once() -> Res
             .load(Ordering::Acquire)
     );
     let session = world.resource::<new_game::Session>();
-    assert_eq!(session.map_id(), fixture.saved.map_id);
+    assert_eq!(session.field_key(), Some(&fixture.saved.field));
     ensure!(
         serde_json::to_value(&session.field().events.world.party)?
             == serde_json::to_value(Some(&fixture.saved.progress.party))?,
@@ -1547,7 +1600,7 @@ fn invalid_battle_music_keeps_field_audio_and_state() -> Result<()> {
     let Phase::Scene(scene) = &mut owner.phase else {
         unreachable!()
     };
-    scene.music = u16::MAX;
+    scene.music = resonance_content::music::Key::new("audio/music/missing")?;
     assert!(begin_audio(fixture.app.world_mut(), scene).is_err());
     assert!(
         !fixture

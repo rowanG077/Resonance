@@ -62,7 +62,6 @@ impl Trails {
                                 let handle = server
                                     .load_builder()
                                     .with_settings(|s: &mut ImageLoaderSettings| {
-                                        s.is_srgb = false;
                                         s.sampler = ImageSampler::linear();
                                     })
                                     .load(image.path.clone());

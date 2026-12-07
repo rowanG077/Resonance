@@ -53,7 +53,6 @@ impl LoadedTexture {
                 let handle = server
                     .load_builder()
                     .with_settings(|settings: &mut ImageLoaderSettings| {
-                        settings.is_srgb = false;
                         settings.sampler = ImageSampler::linear();
                     })
                     .load(image.path.clone());
